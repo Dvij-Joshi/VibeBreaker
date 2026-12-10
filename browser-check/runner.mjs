@@ -975,6 +975,11 @@ http.createServer(async (req, res) => {
     return;
   }
 
+  if (process.env.STOREFRONT_ONLY === '1') {
+    res.writeHead(404).end();
+    return;
+  }
+
   if (url.pathname === '/audit' && req.method === 'POST') {
     if (req.headers['x-aether-check'] !== 'audit') {
       res.writeHead(403).end();

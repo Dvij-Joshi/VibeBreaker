@@ -43,7 +43,24 @@
     },
     "portable": {
       "artifactName": "VibeBreaker-${version}-Portable.exe"
-    }
+    },
+    "extraResources": [
+      {
+        "to": "storefront",
+        "filter": [
+          "compose.yaml",
+          "compose.storefront.yaml",
+          "browser-check/Dockerfile",
+          "browser-check/Dockerfile.dockerignore",
+          "browser-check/runner.mjs",
+          "targets/reference-ecommerce/server.mjs",
+          "aethermart-qa/app/server.mjs",
+          "aethermart-qa/app/seed.mjs",
+          "aethermart-qa/app/public/inspection-demo.html"
+        ],
+        "from": "."
+      }
+    ]
   },
   "dependencies": {
     "@fontsource/inter": "^5.3.1",

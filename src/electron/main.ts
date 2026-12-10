@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage } from 'electron';
+import { connectStorefront, storefrontPort, storefrontSetup } from './storefront-docker.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { HttpLLMClient } from '../core/llm.js';
@@ -70,9 +71,11 @@ function createWindow(): void {
 }
 
 function registerIpcHandlers(): void {
+  ipcMain.handle('storefront:setup', () => storefrontSetup());
+  ipcMain.handle('storefront:connect', () => { void connectStorefront(); });
   ipcMain.handle('browser:adapter-registered', () => Boolean(getRegisteredBrowserExecutor()));
   ipcMain.handle('storefront:check', async (_event, start: boolean) => {
-    const response = await fetch('http://127.0.0.1:4179/check', {
+    const response = await fetch(`http://127.0.0.1:${storefrontPort}/check`, {
       method: start === true ? 'POST' : 'GET',
       headers: { 'x-aether-check': 'storefront' },
       signal: AbortSignal.timeout(2500),
@@ -199,6 +202,7 @@ app.whenReady().then(async () => {
 
   registerIpcHandlers();
   createWindow();
+  void connectStorefront();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

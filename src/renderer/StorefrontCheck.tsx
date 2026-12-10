@@ -4,6 +4,7 @@ import { MonitorIcon, PlayTriangleIcon } from './Icons';
 
 export function StorefrontCheck({ api }: { api: AetherDesktopAPI }) {
   const [result, setResult] = useState<Awaited<ReturnType<AetherDesktopAPI['storefrontCheck']>> | null>(null);
+  const [setup, setSetup] = useState({ message: 'Checking Docker...', busy: true });
   const [offline, setOffline] = useState(false);
   const [starting, setStarting] = useState(false);
 
@@ -21,6 +22,9 @@ export function StorefrontCheck({ api }: { api: AetherDesktopAPI }) {
         if (next.phase === 'running') interval = 500;
       } catch {
         if (!active) return;
+        const status = await api.storefrontSetup();
+        if (!active) return;
+        setSetup(status);
         setOffline(true);
         setResult(null);
       }
@@ -65,8 +69,23 @@ export function StorefrontCheck({ api }: { api: AetherDesktopAPI }) {
           <div style={{ padding: 18 }}>
             {offline ? (
               <>
-                Start the browser container from the project folder:
-                <code>docker compose up --build -d</code>
+                <p role="status">
+                  {setup.message === 'Container connected.'
+                    ? 'The browser container disconnected.'
+                    : setup.message}
+                </p>
+                {!setup.busy && (
+                  <button
+                    className="btn"
+                    style={{ marginTop: 10 }}
+                    onClick={async () => {
+                      await api.connectStorefront();
+                      setSetup(await api.storefrontSetup());
+                    }}
+                  >
+                    Retry Docker connection
+                  </button>
+                )}
               </>
             ) : (
               'Chromium preview ready'
@@ -89,7 +108,7 @@ export function StorefrontCheck({ api }: { api: AetherDesktopAPI }) {
       )}
 
       <footer>
-        <div aria-live="polite">{result?.step ?? 'Reference storefront · Docker'}</div>
+        <div aria-live="polite">{result?.step ?? 'Chromium Runner · Docker'}</div>
         <button
           className="btn btn-primary"
           disabled={!result || starting || result.phase === 'running'}

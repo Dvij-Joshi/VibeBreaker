@@ -42,7 +42,7 @@ export function BrowserDiagnostics({ api }: { api: AetherDesktopAPI }) {
         </div>
         <span className={`pill ${adapter === 'ok' ? 'sev-low' : adapter === 'checking' ? '' : 'sev-medium'}`}>
           <MonitorIcon size={13} />
-          {adapter === 'ok' ? 'Adapter Connected' : 'Adapter Check'}
+          {adapter === 'ok' ? 'Adapter Registered' : 'Adapter Check'}
         </span>
       </header>
 

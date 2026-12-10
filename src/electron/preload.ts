@@ -13,6 +13,8 @@ import {
 } from '../shared/types.js';
 
 export interface AetherDesktopAPI {
+  storefrontSetup(): Promise<{ message: string; busy: boolean }>;
+  connectStorefront(): Promise<void>;
   browserAdapterRegistered(): Promise<boolean>;
   storefrontCheck(start: boolean): Promise<{ phase: 'idle' | 'running' | 'passed' | 'failed'; step: string; frame: string | null;
     checks?: Array<{ name: string; status: string; detail: string }> }>;
@@ -39,6 +41,8 @@ export interface AetherDesktopAPI {
 }
 
 const api: AetherDesktopAPI = {
+  storefrontSetup: () => ipcRenderer.invoke('storefront:setup'),
+  connectStorefront: () => ipcRenderer.invoke('storefront:connect'),
   browserAdapterRegistered: () => ipcRenderer.invoke('browser:adapter-registered'),
   storefrontCheck: (start) => ipcRenderer.invoke('storefront:check', start),
   getSettings: () => ipcRenderer.invoke('settings:get'),

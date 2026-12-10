@@ -4,6 +4,7 @@ dist/
 dist-electron/
 dist-test/
 release/
+release-docker-setup/
 .output/
 .nitro/
 .tanstack/

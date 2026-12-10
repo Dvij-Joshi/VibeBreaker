@@ -1,0 +1,11 @@
+services:
+  storefront:
+    build:
+      context: .
+      dockerfile: browser-check/Dockerfile
+    environment:
+      STOREFRONT_ONLY: "1"
+    ports:
+      - "127.0.0.1:4180:4179"
+    init: true
+    shm_size: 256mb
