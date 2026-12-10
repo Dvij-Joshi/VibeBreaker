@@ -43,8 +43,8 @@ export function SplashIntro() {
             <BrandShieldLogo size={38} />
           </div>
         </div>
-        <div className="splash-title">Aether-Breaker</div>
-        <div className="splash-subtitle">Autonomous App Security &amp; Chaos Workbench</div>
+        <div className="splash-title">VibeBreaker</div>
+        <div className="splash-subtitle">Six-Agent App Security &amp; Chaos Workbench</div>
         <div className="splash-bar">
           <div className="splash-bar-fill" />
         </div>

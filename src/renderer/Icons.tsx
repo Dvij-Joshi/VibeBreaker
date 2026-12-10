@@ -23,22 +23,14 @@ function Icon({ size = 16, children, ...rest }: IconProps) {
 
 export function BrandShieldLogo({ size = 22 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden="true">
+    <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
+      <rect width="64" height="64" rx="6" fill="#FFD369" />
       <path
-        d="M16 3L27 7.5V15.4C27 22.1 22.3 27.6 16 29.5C9.7 27.6 5 22.1 5 15.4V7.5L16 3Z"
-        stroke="currentColor"
-        strokeWidth="2.4"
-        strokeLinejoin="round"
+        d="M17 15h-6v34h6M47 15h6v34h-6M38 14 26 50"
+        fill="none"
+        stroke="#222831"
+        strokeWidth="4"
       />
-      <path
-        d="M16 8.5L21.5 16L16 23.5L10.5 16L16 8.5Z"
-        fill="currentColor"
-        fillOpacity="0.18"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinejoin="round"
-      />
-      <circle cx="16" cy="16" r="2.3" fill="currentColor" />
     </svg>
   );
 }
@@ -313,5 +305,62 @@ export function RefreshIcon(p: IconProps) {
       <polyline points="23 4 23 10 17 10" />
       <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
     </Icon>
+  );
+}
+
+export function AgentSymbol({ index, size = 28 }: { index: number; size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 100 100"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="3.2"
+      aria-hidden="true"
+    >
+      {index === 0 && (
+        <>
+          <circle cx="46" cy="44" r="24" />
+          <circle cx="46" cy="44" r="13" />
+          <path d="m64 63 18 18M46 13v11M15 44h11M46 64v11M66 44h11" />
+          <circle cx="46" cy="44" r="3" fill="currentColor" />
+        </>
+      )}
+      {index === 1 && (
+        <>
+          <path d="m50 12 34 20v38L50 90 16 70V32Z" />
+          <path d="m16 32 34 20 34-20M50 52v38M50 12v23M29 23l34 20M29 62l21 12 21-12" />
+        </>
+      )}
+      {index === 2 && (
+        <>
+          <path d="M50 12 80 24v25c0 18-14 30-30 39-16-9-30-21-30-39V24Z" />
+          <path d="m34 49 11 11 23-25" />
+          <path d="M27 28 50 19l23 9" />
+        </>
+      )}
+      {index === 3 && (
+        <>
+          <path d="m53 10-29 45h24l-3 35 31-49H52Z" />
+          <path d="M15 27h16M9 42h12M69 69h17M74 54h17" />
+        </>
+      )}
+      {index === 4 && (
+        <>
+          <circle cx="50" cy="50" r="33" />
+          <path d="M17 50h66M50 17v66M27 27l46 46M27 73l46-46" />
+          <circle cx="50" cy="50" r="16" fill="var(--paper)" />
+          <circle cx="50" cy="50" r="6" fill="currentColor" />
+        </>
+      )}
+      {index === 5 && (
+        <>
+          <path d="M27 14h33l16 17v55H27Z" />
+          <path d="M60 14v18h16M38 47h27M38 58h20M38 69h27" />
+          <path d="m14 32 7 7-7 7" />
+        </>
+      )}
+    </svg>
   );
 }

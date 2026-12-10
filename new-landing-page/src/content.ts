@@ -63,7 +63,8 @@ export const landing = {
   capabilitiesTitle: "Not just a finding.\nThe whole picture.",
   safetyTitle: "Your app.\nYour rules.",
   downloadTitle: "Break it here.\nNot out there.",
-  github: "https://github.com",
+  github: "https://github.com/Dvij-Joshi/VibeBreaker",
+  downloadUrl: "https://github.com/Dvij-Joshi/VibeBreaker/releases/download/Version/VibeBreaker.Setup.0.1.0.exe",
 };
 export const stages = ["Discover", "Design", "Approve", "Execute", "Understand", "Report"];
 export const colophonRules = [

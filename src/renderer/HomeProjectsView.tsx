@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { RunRecord, TargetProject } from '../shared/types';
 import {
+  AgentSymbol,
   ArrowDownIcon,
   ArrowUpIcon,
   ArrowUpRightIcon,
@@ -28,7 +29,24 @@ interface Props {
   onDeleteProject: (projectId: string) => Promise<void>;
   onReorderProjects: (orderedIds: string[]) => Promise<void>;
   onPickManifest: () => Promise<{ fileName: string; content: string } | null>;
+  onInspectRun?: (runId: string) => void;
 }
+
+const BLUEPRINT_AGENTS = [
+  { code: '01', name: 'Recon Agent', stage: 'DISCOVERY', desc: 'Maps live routes, forms, and HTTP 405 auth boundaries.' },
+  { code: '02', name: 'Case Designer', stage: 'PLANNING', desc: 'Builds falsifiable exploit probes across API, CDP, and Chaos.' },
+  { code: '03', name: 'Approval Gate', stage: 'HUMAN LOOP', desc: 'Pauses for plain-English edits before any live payload runs.' },
+  { code: '04', name: 'Swarm Executors', stage: 'EXECUTION', desc: 'Drives isolated Docker Chromium DevTools, HTTP, and Toxiproxy.' },
+  { code: '05', name: 'Analyst Agent', stage: 'TRIAGE', desc: 'Correlates failures and strips runner noise & false 429s.' },
+  { code: '06', name: 'Reporter Agent', stage: 'EVIDENCE', desc: 'Separates Backend, Browser, Frontend, and Manifest findings.' },
+];
+
+const SAFETY_CONTRACTS = [
+  ['01', 'Host Allowlist Enforced'],
+  ['02', 'Dry-Run & Approval Gate'],
+  ['03', 'Bounded 6s Chaos Ceiling'],
+  ['04', 'Zero Cloud Gateway Lock-in'],
+];
 
 function emptyDraft(): TargetProject {
   return {
@@ -57,6 +75,7 @@ export function HomeProjectsView({
   onDeleteProject,
   onReorderProjects,
   onPickManifest,
+  onInspectRun,
 }: Props) {
   const [search, setSearch] = useState('');
   const [tagFilter, setTagFilter] = useState('all');
@@ -176,7 +195,9 @@ export function HomeProjectsView({
         </div>
       </div>
 
-      <div className="panel toolbar-bar">
+      <div className="home-workbench-grid">
+        <div className="home-main-col">
+          <div className="panel toolbar-bar">
         <div className="search-input-wrap">
           <SearchIcon size={14} className="search-input-icon" />
           <input
@@ -359,6 +380,111 @@ export function HomeProjectsView({
           })}
         </motion.div>
       )}
+
+          <section className="panel recent-ledger-panel" aria-label="Recent audit runs">
+            <div className="panel-head">
+              <div className="row gap-xs">
+                <span className="tiny-square" />
+                <span>Recent Audit Dossiers</span>
+              </div>
+              <span className="mono tiny muted">{runs.length} recorded</span>
+            </div>
+
+            {runs.length === 0 ? (
+              <div className="ledger-onboarding-grid">
+                <div className="ledger-step-cell">
+                  <span className="mono tiny muted">01 / ALLOWLIST</span>
+                  <strong>Verify target host &amp; models</strong>
+                  <p className="muted tiny">Check Settings allowlist &amp; per-agent BYOM credentials.</p>
+                </div>
+                <div className="ledger-step-cell">
+                  <span className="mono tiny muted">02 / PLAN GATE</span>
+                  <strong>Review generated attack plan</strong>
+                  <p className="muted tiny">Approve or refine Recon &amp; Designer cases before traffic runs.</p>
+                </div>
+                <div className="ledger-step-cell">
+                  <span className="mono tiny muted">03 / TRIAGE</span>
+                  <strong>Inspect layered evidence</strong>
+                  <p className="muted tiny">Review Backend, CDP DevTools, Frontend, and Manifest drift.</p>
+                </div>
+              </div>
+            ) : (
+              <div className="recent-runs-list">
+                {runs.slice(0, 5).map((run) => (
+                  <div key={run.id} className="recent-run-row">
+                    <div className="recent-run-meta">
+                      <span className={`pill ${run.findings.length > 0 ? 'sev-high' : 'sev-low'}`}>
+                        {run.findings.length} {run.findings.length === 1 ? 'finding' : 'findings'}
+                      </span>
+                      <span className="mono tiny">{run.targetUrl}</span>
+                      <span className="muted tiny">
+                        {run.label || (run.manifestProvided ? 'Manifest run' : 'Exploit-first run')} ·{' '}
+                        {new Date(run.startedAt).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="row gap-xs">
+                      <span className="pill mono">{run.testCases.length} cases</span>
+                      {onInspectRun && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => onInspectRun(run.id)}
+                        >
+                          Open Report
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        <aside className="home-blueprint-col">
+          <section className="panel blueprint-panel" aria-label="Six-agent architecture blueprint">
+            <div className="panel-head">
+              <div className="row gap-xs">
+                <span className="tiny-square" />
+                <span>The VibeBreaker System</span>
+              </div>
+              <span className="pill sun-pill">6 AGENTS</span>
+            </div>
+
+            <div className="blueprint-agent-list">
+              {BLUEPRINT_AGENTS.map((agent, idx) => (
+                <div key={agent.code} className="blueprint-agent-row">
+                  <div className="blueprint-symbol-box">
+                    <AgentSymbol index={idx} size={22} />
+                  </div>
+                  <div className="blueprint-agent-copy">
+                    <div className="row between gap-xs">
+                      <strong>{agent.name}</strong>
+                      <span className="mono tiny muted">{agent.code} / {agent.stage}</span>
+                    </div>
+                    <p className="muted tiny">{agent.desc}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="panel contracts-panel" aria-label="Safety boundaries">
+            <div className="panel-head">
+              <span>Explicit Boundaries</span>
+              <span className="pill">ACTIVE</span>
+            </div>
+            <div className="contracts-list">
+              {SAFETY_CONTRACTS.map(([idx, label]) => (
+                <div key={idx} className="contract-row">
+                  <span className="mono tiny muted">{idx}</span>
+                  <span>{label}</span>
+                </div>
+              ))}
+            </div>
+          </section>
+        </aside>
+      </div>
 
       <AnimatePresence>
         {editing && (

@@ -26,7 +26,7 @@ function Download() {
     </label>
     <div className="mt-8">
       {agreed
-        ? <a href={landing.github} className="button-primary">Download <ArrowUpRight size={19} /></a>
+        ? <a href={landing.downloadUrl} download className="button-primary">Download <ArrowUpRight size={19} /></a>
         : <button type="button" disabled className="button-primary opacity-40 cursor-not-allowed">Download <ArrowUpRight size={19} /></button>}
     </div>
   </main>;

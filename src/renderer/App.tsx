@@ -485,7 +485,7 @@ export function App() {
               </div>
               {!sidebarCollapsed && (
                 <div className="brand-text">
-                  <span className="brand-name">Aether-Breaker</span>
+                  <span className="brand-name">VibeBreaker</span>
                   <span className="brand-sub">Chaos &amp; Security</span>
                 </div>
               )}
@@ -631,6 +631,10 @@ export function App() {
                     setProjects(updated);
                   }}
                   onPickManifest={() => api.pickManifestFile()}
+                  onInspectRun={(runId) => {
+                    setSelectedRunId(runId);
+                    setTab('reports');
+                  }}
                 />
               </motion.div>
             )}
@@ -1029,6 +1033,25 @@ export function App() {
                       )}
                     </div>
                   </div>
+
+                  <div className="preflight-strip" aria-label="Audit execution pipeline summary">
+                    <div className="preflight-cell">
+                      <span className="mono tiny muted">01 / DISCOVERY</span>
+                      <strong>Live Routes + 405 Siblings</strong>
+                    </div>
+                    <div className="preflight-cell">
+                      <span className="mono tiny muted">02 / HUMAN GATE</span>
+                      <strong>{requireApproval ? 'Approval Required' : 'Auto-Execute Queue'}</strong>
+                    </div>
+                    <div className="preflight-cell">
+                      <span className="mono tiny muted">03 / SWARM ENGINE</span>
+                      <strong>{dryRunOverride ? 'Dry-Run Only' : 'HTTP + Docker Chromium CDP'}</strong>
+                    </div>
+                    <div className="preflight-cell">
+                      <span className="mono tiny muted">04 / REPORT ARTIFACT</span>
+                      <strong>Layered Exploits vs Runner Health</strong>
+                    </div>
+                  </div>
                 </section>
               </motion.div>
             )}
@@ -1372,13 +1395,32 @@ export function App() {
                         {latestBrowserFrame ? (
                           <img src={latestBrowserFrame} alt="Latest live browser agent frame" />
                         ) : (
-                          <div className="browser-viewport-empty">
-                            <MonitorIcon size={24} />
-                            <span>
-                              {monitorStatus === 'running'
-                                ? 'Live Chromium DevTools screenshots appear here automatically while the Browser Agent executes web & DevTools probes.'
-                                : 'No active Browser Agent session. Start an audit with Browser Testing enabled to stream live CDP viewport captures.'}
-                            </span>
+                          <div className="browser-wireframe-standby">
+                            <div className="bw-topbar">
+                              <span className="mono tiny muted">○ ○ ○</span>
+                              <span className="mono tiny">{activeProject?.targetUrl || 'http://127.0.0.1:4020'}</span>
+                              <span className="pill sun-pill">ISOLATED CHROMIUM</span>
+                            </div>
+                            <div className="bw-canvas">
+                              <div className="bw-nav" />
+                              <div className="bw-hero-line" />
+                              <div className="bw-sub-line" />
+                              <div className="bw-cols">
+                                <div />
+                                <div />
+                                <div />
+                              </div>
+                              <div className="bw-crosshair" aria-hidden="true">+</div>
+                              <div className="bw-note mono tiny">
+                                {monitorStatus === 'running'
+                                  ? 'CDP LINKING // WAITING FOR FIRST JPEG FRAME'
+                                  : 'SESSION BOUNDARY // READY FOR STORAGE & DOM PROBES'}
+                              </div>
+                            </div>
+                            <div className="bw-foot mono tiny">
+                              <span>DOM · COOKIES · STORAGE · NETWORK</span>
+                              <span>↗ DEVTOOLS CDP</span>
+                            </div>
                           </div>
                         )}
                       </section>

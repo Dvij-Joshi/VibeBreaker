@@ -3,6 +3,7 @@ node_modules/
 dist/
 dist-electron/
 dist-test/
+release/
 .output/
 .nitro/
 .tanstack/

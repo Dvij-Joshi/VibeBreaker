@@ -1,7 +1,9 @@
 {
   "name": "aether-breaker",
+  "productName": "VibeBreaker",
   "version": "0.1.0",
   "description": "Standalone Autonomous Multi-Agent Chaos & Security Testing Desktop Platform",
+  "author": "Dvij",
   "type": "module",
   "main": "dist-electron/main.cjs",
   "scripts": {
@@ -9,9 +11,39 @@
     "build:renderer": "vite build",
     "build:electron": "esbuild src/electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild src/electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs",
     "build": "npm run build:renderer && npm run build:electron",
+    "dist:win": "npm run build && electron-builder --win",
     "start": "npm run build && node scripts/dev.mjs --prod",
     "typecheck": "tsc --noEmit",
     "test": "esbuild tests/core.test.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-test/core.test.mjs && node --test dist-test/core.test.mjs"
+  },
+  "build": {
+    "appId": "com.dvij.vibebreaker",
+    "productName": "VibeBreaker",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "build/**/*"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        "portable",
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico"
+    },
+    "portable": {
+      "artifactName": "VibeBreaker-${version}-Portable.exe"
+    }
   },
   "dependencies": {
     "@fontsource/inter": "^5.3.1",
@@ -31,6 +63,7 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^35.0.0",
+    "electron-builder": "^26.18.0",
     "typescript": "^5.7.3",
     "vite": "^6.0.0"
   }

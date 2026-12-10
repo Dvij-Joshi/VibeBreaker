@@ -43,7 +43,7 @@ export function createDefaultSettings(): AppSettings {
   return {
     agents,
     safety: {
-      allowlist: ['localhost:4010', '127.0.0.1:4010'],
+      allowlist: [],
       maxRequestsPerMinute: 3000,
       dryRun: false,
       browserTestingOptIn: false,
@@ -356,21 +356,7 @@ export class DataStore {
       const parsed = JSON.parse(raw) as TargetProject[];
       return [...parsed].sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.order - b.order);
     } catch {
-      const seed: TargetProject[] = [
-        {
-          id: 'proj_aethermart_ref',
-          name: 'AetherMart Reference Storefront',
-          targetUrl: 'http://localhost:4010',
-          description: 'Built-in local e-commerce target with IDOR, auth bypass, canary reflection, and race-condition test routes.',
-          tag: 'reference',
-          pinned: true,
-          order: 0,
-          defaultLoadRps: 60,
-          defaultLoadDurationSec: 3,
-          createdAt: new Date().toISOString(),
-        },
-      ];
-      return seed;
+      return [];
     }
   }
 

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { HttpLLMClient } from '../core/llm.js';
@@ -22,14 +22,26 @@ let store: DataStore;
 let orchestrator: RunOrchestrator;
 const llmClient = new HttpLLMClient(fetch, async () => (await store.getSettings()).groqLimits);
 
+function resolveAppIcon() {
+  const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  const iconPath = path.resolve(__dirname, '../build', iconFile);
+  const image = nativeImage.createFromPath(iconPath);
+  return image.isEmpty() ? iconPath : image;
+}
+
 function createWindow(): void {
+  if (process.platform === 'win32') {
+    app.setAppUserModelId('com.dvij.vibebreaker');
+  }
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1080,
     minHeight: 700,
     backgroundColor: '#e8eddf',
-    title: 'Aether-Breaker — Autonomous Chaos & Security Platform',
+    icon: resolveAppIcon(),
+    title: 'VibeBreaker — Autonomous Chaos & Security Workbench',
     show: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

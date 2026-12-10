@@ -181,12 +181,13 @@ test('Section 3.5: Orchestrator refuses to start when agents lack configured pro
   const store = new DataStore(tmpDir);
   const orchestrator = new RunOrchestrator(store, new StubBrainLLM());
   const defaultSettings = createDefaultSettings(); // unconfigured agents
+  defaultSettings.safety.allowlist = ['localhost:4010'];
 
   await assert.rejects(
     () =>
       orchestrator.startRun(
         { targetUrl: 'http://localhost:4010' },
-        () => {},
+        () => { },
         defaultSettings
       ),
     MissingAgentConfigError
@@ -230,7 +231,7 @@ test('NFR-5 & NFR-12: Browser slot respects opt-in gates and plugs external adap
     dryRun: false,
     safety,
     signal: new AbortController().signal,
-    emit: () => {},
+    emit: () => { },
     saveArtifact: async () => 'art_1',
     guardedFetch: fetch,
   });
@@ -290,8 +291,8 @@ test('FR-21 & FR-23: ChaosExecutor blocks unpermitted targets and injects/rolls 
     const chaos = new ChaosExecutor(
       llm,
       () => settings.agents.chaos,
-      () => {},
-      () => () => {}
+      () => { },
+      () => () => { }
     );
     const baseCtx = {
       runId: 'r_chaos',
@@ -299,7 +300,7 @@ test('FR-21 & FR-23: ChaosExecutor blocks unpermitted targets and injects/rolls 
       dryRun: false,
       safety: settings.safety,
       signal: new AbortController().signal,
-      emit: () => {},
+      emit: () => { },
       saveArtifact: async () => 'art_c',
       guardedFetch: fetch,
     };
@@ -369,7 +370,7 @@ test('DoD #1-3 & NFR-6 & NFR-7: End-to-end Dry-Run, Exploit-First (no manifest),
     const orch = new RunOrchestrator(store, dryLlm);
     const dryRun = await orch.startRun(
       { targetUrl, dryRun: true, skipLoad: true },
-      () => {}
+      () => { }
     );
     assert.equal(dryRun.status, 'completed');
     assert.equal(targetHitCount, 0);
@@ -413,7 +414,7 @@ test('DoD #1-3 & NFR-6 & NFR-7: End-to-end Dry-Run, Exploit-First (no manifest),
     );
     const run2 = await orch.startRun(
       { targetUrl, manifestYaml, dryRun: false, skipLoad: true },
-      () => {}
+      () => { }
     );
     assert.equal(run2.status, 'completed');
     assert.ok(
@@ -435,14 +436,23 @@ test('DoD #1-3 & NFR-6 & NFR-7: End-to-end Dry-Run, Exploit-First (no manifest),
   }
 });
 
-test('DataStore projects: seeding, saving, pinning, reordering, and deletion', async () => {
+test('DataStore projects: empty default, saving, pinning, reordering, and deletion', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-proj-'));
   const store = new DataStore(tmpDir);
 
   const initial = await store.listProjects();
-  assert.equal(initial.length, 1);
-  assert.equal(initial[0].id, 'proj_aethermart_ref');
+  assert.equal(initial.length, 0);
 
+  await store.saveProject({
+    id: 'proj_api_1',
+    name: 'Storefront Web',
+    targetUrl: 'http://localhost:4010',
+    description: 'Local storefront target',
+    tag: 'local-docker',
+    pinned: true,
+    order: 0,
+    createdAt: new Date().toISOString(),
+  });
   await store.saveProject({
     id: 'proj_api_2',
     name: 'Orders API',
@@ -465,13 +475,13 @@ test('DataStore projects: seeding, saving, pinning, reordering, and deletion', a
   });
 
   const afterSave = await store.listProjects();
-  assert.equal(afterSave.length, 3); // seeded ref + 2 new projects; pinned items sort first
+  assert.equal(afterSave.length, 3); // 3 saved projects; pinned items sort first
   assert.ok(afterSave[0].pinned);
 
-  const reordered = await store.reorderProjects(['proj_api_2', 'proj_api_3', 'proj_aethermart_ref']);
+  const reordered = await store.reorderProjects(['proj_api_2', 'proj_api_3', 'proj_api_1']);
   assert.ok(reordered[0].pinned); // pinned stays prioritized
 
-  await store.saveProject({ ...reordered.find((p) => p.id === 'proj_aethermart_ref')!, pinned: false });
+  await store.saveProject({ ...reordered.find((p) => p.id === 'proj_api_1')!, pinned: false });
   const unpinnedReordered = await store.saveProject({ ...reordered.find((p) => p.id === 'proj_api_3')!, pinned: false });
   assert.equal(unpinnedReordered[0].id, 'proj_api_2');
 
@@ -894,7 +904,7 @@ test('DockerBrowserAdapter awaits running job, relays loopback via outbound HTTP
         dryRun: false,
         safety,
         signal: ks.signal,
-        emit: () => {},
+        emit: () => { },
         saveArtifact: (hint, content, ext) => store.saveArtifact(hint, content, ext),
         guardedFetch: fetch,
       })
@@ -964,7 +974,7 @@ test('Accuracy: ApiExecutor ignores escaped reflections & static HTML shells, Re
       dryRun: false,
       safety: settings.safety,
       signal: new AbortController().signal,
-      emit: () => {},
+      emit: () => { },
       saveArtifact: (h: string, c: string | Buffer, e?: string) => store.saveArtifact(h, c, e),
       guardedFetch: fetch,
     };
@@ -993,7 +1003,7 @@ test('Accuracy: ApiExecutor ignores escaped reflections & static HTML shells, Re
     assert.equal((await api.execute(mkCase('tc_leak', 'GET', '/api/admin/leak'), ctx)).ok, false);
 
     // 3. Recon honors 405 Allow: POST & JS POST fetch rather than inventing GET /api/submit, while preserving 401 /api/private
-    const surface = await runLiveRecon(ctx, new StubBrainLLM(), settings.agents.recon, () => {});
+    const surface = await runLiveRecon(ctx, new StubBrainLLM(), settings.agents.recon, () => { });
     assert.ok(surface.routes.some((r) => r.method === 'POST' && r.path === '/api/submit'));
     assert.ok(!surface.routes.some((r) => r.method === 'GET' && r.path === '/api/submit'));
     const priv = surface.routes.find((r) => r.method === 'GET' && r.path === '/api/private');
@@ -1067,7 +1077,7 @@ test('Accuracy: ApiExecutor ignores escaped reflections & static HTML shells, Re
       findings: [],
       faultEvents: [],
     };
-    const report = await compileFinalReport(syntheticRun, null, new StubBrainLLM(), settings.agents.reporter, () => {});
+    const report = await compileFinalReport(syntheticRun, null, new StubBrainLLM(), settings.agents.reporter, () => { });
     assert.equal(report.stats.executed, 2);
     assert.equal(report.stats.skipped, 1);
     assert.equal(report.rankedFindings.length, 1);
@@ -1190,7 +1200,7 @@ test('DockerBrowserAdapter runs multi-turn interactive browser_decision DevTools
         dryRun: false,
         safety: settings.safety,
         signal: new AbortController().signal,
-        emit: () => {},
+        emit: () => { },
         saveArtifact: (h, c, e) => store.saveArtifact(h, c, e),
         guardedFetch: fetch,
       }
@@ -1293,7 +1303,7 @@ test('ApiExecutor reports open redirect on GET /redirect?next=https://evil.com w
         dryRun: false,
         safety: settings.safety,
         signal: kill.signal,
-        emit: () => {},
+        emit: () => { },
         saveArtifact: (h, c, e) => store.saveArtifact(h, c, e),
         guardedFetch,
       }
@@ -1438,7 +1448,7 @@ test('splitCaseOutcomes and compileFinalReport separate agent errors from target
   assert.deepEqual(split.exploits.map((r) => r.id), ['tc_1']);
   assert.deepEqual(split.agentIssues.map((r) => r.id), ['tc_2', 'tc_3']);
 
-  run.report = await compileFinalReport(run, null, llm, settings.agents.reporter, () => {});
+  run.report = await compileFinalReport(run, null, llm, settings.agents.reporter, () => { });
   assert.equal(run.report.rankedFindings.length, 1);
   assert.equal(run.report.rankedFindings[0].testCaseId, 'tc_1');
   assert.ok(!run.report.rankedFindings[0].title.includes('Failed expectation'));
