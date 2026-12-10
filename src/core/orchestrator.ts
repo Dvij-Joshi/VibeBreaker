@@ -1,0 +1,483 @@
+import {
+  AppSettings,
+  ChaosFaultEvent,
+  ExecutionResult,
+  Executor,
+  ExecutorContext,
+  MonitorEvent,
+  RunRecord,
+  RunStartOptions,
+  SafetyConfig,
+  TestCase,
+} from '../shared/types.js';
+import {
+  analyzeResultsAndAdapt,
+  compileFinalReport,
+  designTestCases,
+  parseManifestYaml,
+  reconcileManifest,
+  reviseTestCases,
+  runLiveRecon,
+} from './agents.js';
+import {
+  ApiExecutor,
+  BrowserExecutorSlot,
+  ChaosExecutor,
+  getRegisteredBrowserExecutor,
+} from './executors.js';
+import { assertAgentsConfigured, HttpLLMClient, LLMClient } from './llm.js';
+import {
+  assertUrlAllowed,
+  createGuardedFetch,
+  GlobalRateLimiter,
+  KillSwitch,
+  KillSwitchTriggeredError,
+  redactValue,
+} from './safety.js';
+import { DataStore } from './store.js';
+
+export class RunOrchestrator {
+  private activeKillSwitch: KillSwitch | null = null;
+  private activeRunId: string | null = null;
+  private pendingApproval: {
+    runId: string;
+    settings: AppSettings;
+    effectiveSafety: SafetyConfig;
+    run: RunRecord;
+    emit: (ev: Omit<MonitorEvent, 'id' | 'runId' | 'timestamp'>) => void;
+    killSwitch: KillSwitch;
+    resolveDecision: (action: { kind: 'approve' | 'abort'; testCases?: TestCase[] }) => void;
+  } | null = null;
+
+  constructor(
+    private readonly store: DataStore,
+    private readonly llm: LLMClient = new HttpLLMClient(),
+    private readonly extraExecutors: Executor[] = [],
+    private readonly fetchImpl: typeof fetch = fetch
+  ) {}
+
+  getActiveRunId(): string | null {
+    return this.activeRunId;
+  }
+
+  async killActiveRun(reason = 'Operator triggered global kill switch'): Promise<boolean> {
+    if (!this.activeKillSwitch) return false;
+    await this.activeKillSwitch.trigger(reason);
+    return true;
+  }
+
+  async revisePendingTestCases(
+    runId: string,
+    feedback: string,
+    editedCases?: TestCase[]
+  ): Promise<TestCase[]> {
+    const pending = this.pendingApproval;
+    if (!pending || pending.runId !== runId) {
+      throw new Error('No run is currently waiting for test-case approval.');
+    }
+    let nextCases =
+      editedCases && editedCases.length > 0
+        ? editedCases.map((tc) => ({ ...tc, runId, status: 'queued' as const }))
+        : pending.run.testCases;
+    if (feedback.trim() && pending.run.attackSurface) {
+      nextCases = await reviseTestCases(
+        runId,
+        nextCases,
+        pending.run.attackSurface,
+        pending.effectiveSafety,
+        feedback.trim(),
+        this.llm,
+        pending.settings.agents.designer,
+        pending.emit,
+        pending.killSwitch.signal
+      );
+    }
+    pending.run.testCases = nextCases;
+    await this.store.saveRun(pending.run);
+    pending.emit({
+      plane: 'system',
+      actor: 'Approval Gate',
+      kind: 'plan_approval',
+      message: `Updated ${nextCases.length} planned test cases awaiting approval.`,
+      data: { phase: 'awaiting_approval', testCases: nextCases },
+    });
+    return nextCases;
+  }
+
+  approvePendingRun(runId: string, approvedCases?: TestCase[]): boolean {
+    const pending = this.pendingApproval;
+    if (!pending || pending.runId !== runId) return false;
+    pending.resolveDecision({ kind: 'approve', testCases: approvedCases });
+    return true;
+  }
+
+  async startRun(
+    options: RunStartOptions,
+    onEvent: (event: MonitorEvent) => void,
+    overrideSettings?: AppSettings
+  ): Promise<RunRecord> {
+    if (this.activeRunId) {
+      throw new Error(`Run "${this.activeRunId}" is already in progress.`);
+    }
+
+    const settings = overrideSettings ?? (await this.store.getSettings());
+    const dryRun = options.dryRun ?? settings.safety.dryRun;
+    const effectiveSafety = { ...settings.safety, dryRun };
+
+    // NFR-1: Validate target host against allowlist before any work begins
+    assertUrlAllowed(options.targetUrl, effectiveSafety.allowlist);
+
+    // Section 3.5: Refuse to start if any required Brain agent lacks configured provider/credentials
+    const requiredRoles: Array<keyof AppSettings['agents']> = [
+      'recon',
+      'designer',
+      'analyst',
+      'reporter',
+    ];
+    if (effectiveSafety.permittedChaosTargets.length > 0) {
+      requiredRoles.push('chaos');
+    }
+    const registeredBrowser = getRegisteredBrowserExecutor() as { requiresLLM?: boolean } | null;
+    if (effectiveSafety.browserTestingOptIn && registeredBrowser?.requiresLLM) {
+      requiredRoles.push('browser_decision');
+    }
+    assertAgentsConfigured(settings, requiredRoles);
+
+    const runId = `run_${Date.now()}`;
+    const killSwitch = new KillSwitch();
+    this.activeKillSwitch = killSwitch;
+    this.activeRunId = runId;
+
+    const rateLimiter = new GlobalRateLimiter(effectiveSafety.maxRequestsPerMinute);
+    const guardedFetch = createGuardedFetch(effectiveSafety, rateLimiter, killSwitch, this.fetchImpl);
+
+    const monitorEvents: MonitorEvent[] = [];
+    const emit = (ev: Omit<MonitorEvent, 'id' | 'runId' | 'timestamp'>) => {
+      const event: MonitorEvent = {
+        id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        runId,
+        timestamp: new Date().toISOString(),
+        ...ev,
+      };
+      if (event.kind !== 'browser_frame') {
+        event.message = redactValue(event.message);
+        if (typeof event.data?.output === 'string') {
+          event.data = { ...event.data, output: redactValue(event.data.output).slice(0, 6000) };
+        }
+        monitorEvents.push({ ...event, data: event.kind.startsWith('model_') ? event.data :
+          { ok: event.data?.ok, level: event.data?.level, skippedReason: event.data?.skippedReason, output: event.data?.output } });
+      }
+      onEvent(event);
+    };
+    const actors = { recon: 'Recon Agent', designer: 'Test Case Designer', analyst: 'Analyst Agent',
+      reporter: 'Reporter Agent', chaos: 'Chaos Agent (Brain)', browser_decision: 'Browser Decision Agent' };
+    this.llm.observeRequests?.(killSwitch.signal, (role, kind, model, message, tokens) =>
+      emit({ plane: 'brain', actor: actors[role], kind, message, data: { model, tokens } }));
+
+    const run: RunRecord = {
+      monitorEvents,
+      id: runId,
+      projectId: options.projectId,
+      label: options.label?.trim() || undefined,
+      targetUrl: options.targetUrl.replace(/\/+$/, ''),
+      status: 'running',
+      dryRun,
+      manifestProvided: Boolean(options.manifestYaml?.trim()),
+      startedAt: new Date().toISOString(),
+      testCases: [],
+      results: [],
+      findings: [],
+      faultEvents: [],
+    };
+    await this.store.saveRun(run);
+    emit({
+      plane: 'system',
+      actor: 'Orchestrator',
+      kind: 'run_status',
+      message: `Started run ${runId} against ${run.targetUrl} (dryRun=${dryRun})`,
+    });
+
+    const ctx: ExecutorContext = {
+      runId,
+      targetBaseUrl: run.targetUrl,
+      dryRun,
+      safety: effectiveSafety,
+      signal: killSwitch.signal,
+      emit,
+      saveArtifact: (nameHint, content, ext) => this.store.saveArtifact(nameHint, content, ext),
+      guardedFetch,
+    };
+
+    const faultEvents: ChaosFaultEvent[] = [];
+    const executors: Executor[] = [
+      new ApiExecutor(),
+      new ChaosExecutor(
+        this.llm,
+        () => settings.agents.chaos,
+        (fe) => {
+          const idx = faultEvents.findIndex((f) => f.id === fe.id);
+          if (idx >= 0) faultEvents[idx] = fe;
+          else faultEvents.push(fe);
+          run.faultEvents = [...faultEvents];
+        },
+        (fn) => killSwitch.onKill(fn)
+      ),
+      new BrowserExecutorSlot(),
+      ...this.extraExecutors,
+    ];
+
+    const runCase = async (tc: TestCase): Promise<ExecutionResult> => {
+      if (killSwitch.isKilled()) throw new KillSwitchTriggeredError();
+      const executor = executors.find((ex) => ex.supports(tc));
+      if (!executor) {
+        tc.status = 'skipped';
+        return {
+          testCaseId: tc.id,
+          runId,
+          executor: 'Unassigned',
+          type: tc.type,
+          ok: true,
+          skippedReason: `No executor registered for platform "${tc.platform}" / type "${tc.type}"`,
+          summary: `Skipped: no executor for ${tc.type}`,
+          latencyMs: 0,
+          evidenceKeys: [],
+          timestamp: new Date().toISOString(),
+        };
+      }
+
+      tc.status = 'running';
+      emit({
+        plane: 'muscle',
+        actor: executor.name,
+        kind: 'executor_start',
+        testCaseId: tc.id,
+        message: `Executing ${tc.id} (${tc.type}): ${tc.target}`,
+      });
+
+      try {
+        const res = await executor.execute(tc, ctx);
+        tc.status = res.skippedReason ? 'skipped' : res.ok ? 'passed' : 'failed';
+        emit({
+          plane: 'muscle',
+          actor: executor.name,
+          kind: 'executor_result',
+          testCaseId: tc.id,
+          message: `${tc.id} [${tc.status.toUpperCase()}]: ${res.summary}`,
+          data: { ok: res.ok, skippedReason: res.skippedReason, metrics: res.metrics },
+        });
+        return res;
+      } catch (err) {
+        if (err instanceof KillSwitchTriggeredError || killSwitch.isKilled()) {
+          tc.status = 'aborted';
+          throw new KillSwitchTriggeredError();
+        }
+        // NFR-10: Isolate single-executor / single-case failure so unrelated cases keep running
+        tc.status = 'error';
+        const errMsg = err instanceof Error ? err.message : String(err);
+        emit({
+          plane: 'muscle',
+          actor: executor.name,
+          kind: 'error',
+          testCaseId: tc.id,
+          message: `Executor error on ${tc.id}: ${errMsg}`,
+        });
+        return {
+          testCaseId: tc.id,
+          runId,
+          executor: executor.name,
+          type: tc.type,
+          ok: false,
+          summary: `Executor error: ${errMsg}`,
+          latencyMs: 0,
+          evidenceKeys: [],
+          timestamp: new Date().toISOString(),
+        };
+      }
+    };
+
+    try {
+      // 1. Exploit-first Live Recon (FR-1)
+      run.attackSurface = await runLiveRecon(ctx, this.llm, settings.agents.recon, emit);
+      await this.store.saveRun(run);
+
+      // 2. Test Case Design & Persist Queue (FR-6..FR-9)
+      run.testCases = await designTestCases(
+        runId,
+        run.attackSurface,
+        options,
+        effectiveSafety,
+        this.llm,
+        settings.agents.designer,
+        emit,
+        killSwitch.signal
+      );
+      await this.store.saveRun(run);
+
+      if (options.requireApproval && !killSwitch.isKilled()) {
+        run.status = 'awaiting_approval';
+        await this.store.saveRun(run);
+        emit({
+          plane: 'system',
+          actor: 'Approval Gate',
+          kind: 'plan_approval',
+          message: `Designed ${run.testCases.length} test cases. Review, ask for AI edits, or approve to start execution.`,
+          data: { phase: 'awaiting_approval', testCases: run.testCases },
+        });
+
+        const decision = await new Promise<{ kind: 'approve' | 'abort'; testCases?: TestCase[] }>(
+          (resolve) => {
+            let settled = false;
+            const finish = (res: { kind: 'approve' | 'abort'; testCases?: TestCase[] }) => {
+              if (settled) return;
+              settled = true;
+              this.pendingApproval = null;
+              resolve(res);
+            };
+            this.pendingApproval = {
+              runId,
+              settings,
+              effectiveSafety,
+              run,
+              emit,
+              killSwitch,
+              resolveDecision: finish,
+            };
+            killSwitch.onKill(async () => {
+              finish({ kind: 'abort' });
+            });
+          }
+        );
+
+        if (decision.kind === 'abort' || killSwitch.isKilled()) {
+          throw new KillSwitchTriggeredError();
+        }
+        if (decision.testCases) {
+          run.testCases = decision.testCases.map((tc) => ({ ...tc, runId, status: 'queued' as const }));
+        }
+        run.status = 'running';
+        await this.store.saveRun(run);
+        emit({
+          plane: 'system',
+          actor: 'Approval Gate',
+          kind: 'run_status',
+          message: `Operator approved ${run.testCases.length} test cases. Starting audit execution.`,
+          data: { phase: 'executing', testCaseCount: run.testCases.length },
+        });
+      }
+
+      // 3. Concurrent execution: Chaos overlaps API load/security, Browser Slot runs web cases
+      const chaosCases = run.testCases.filter((tc) => tc.type === 'chaos');
+      const nonChaosCases = run.testCases.filter((tc) => tc.type !== 'chaos');
+
+      const executeQueue = async (queue: TestCase[]) => {
+        for (const tc of queue) {
+          if (killSwitch.isKilled()) break;
+          const res = await runCase(tc);
+          run.results.push(res);
+          await this.store.saveRun(run);
+        }
+      };
+
+      await Promise.all([executeQueue(nonChaosCases), executeQueue(chaosCases)]);
+
+      // 4. Adaptive Analyst Feedback Loop (FR-24..FR-26)
+      const initialAnalysis = await analyzeResultsAndAdapt(
+        runId,
+        run.results,
+        run.faultEvents,
+        run.testCases,
+        this.llm,
+        settings.agents.analyst,
+        emit,
+        killSwitch.signal
+      );
+      run.findings.push(...initialAnalysis.findings);
+
+      if (initialAnalysis.followUpCases.length > 0 && !killSwitch.isKilled()) {
+        run.testCases.push(...initialAnalysis.followUpCases);
+        await this.store.saveRun(run);
+        const followUpResults: ExecutionResult[] = [];
+        for (const fc of initialAnalysis.followUpCases) {
+          if (killSwitch.isKilled()) break;
+          const res = await runCase(fc);
+          run.results.push(res);
+          followUpResults.push(res);
+        }
+        const followUpAnalysis = await analyzeResultsAndAdapt(
+          runId,
+          followUpResults,
+          run.faultEvents,
+          run.testCases,
+          this.llm,
+          settings.agents.analyst,
+          emit,
+          killSwitch.signal
+        );
+        run.findings.push(...followUpAnalysis.findings);
+      }
+
+      // 5. Manifest Reconciliation AFTER independent execution (FR-3, FR-4)
+      if (options.manifestYaml?.trim() && run.attackSurface) {
+        const parsedManifest = parseManifestYaml(options.manifestYaml);
+        const reconciled = reconcileManifest(
+          runId,
+          run.attackSurface,
+          run.results,
+          parsedManifest
+        );
+        run.attackSurface = reconciled.updatedSurface;
+        run.findings.push(...reconciled.contradictionFindings);
+        emit({
+          plane: 'brain',
+          actor: 'Recon Agent',
+          kind: 'agent_done',
+          message: `Reconciled manifest: found ${reconciled.contradictionFindings.length} manifest contradiction(s).`,
+        });
+      }
+
+      // 6. Compile Ranked, Redacted Final Report (FR-30..FR-33)
+      const priorRun = await this.store.getPriorRunForTarget(run.targetUrl, run.id);
+      run.report = await compileFinalReport(
+        run,
+        priorRun,
+        this.llm,
+        settings.agents.reporter,
+        emit,
+        killSwitch.signal
+      );
+      run.findings = [...run.report.rankedFindings, ...run.report.manifestContradictions];
+      run.status = killSwitch.isKilled() ? 'aborted' : 'completed';
+      run.endedAt = new Date().toISOString();
+      emit({
+        plane: 'system',
+        actor: 'Orchestrator',
+        kind: 'run_status',
+        message: `Run ${run.id} ${run.status}.`,
+      });
+      await this.store.saveRun(run);
+      return run;
+    } catch (err) {
+      const isKill = err instanceof KillSwitchTriggeredError || killSwitch.isKilled();
+      run.status = isKill ? 'aborted' : 'failed';
+      run.error = err instanceof Error ? err.message : String(err);
+      run.endedAt = new Date().toISOString();
+      for (const tc of run.testCases) {
+        if (tc.status === 'queued' || tc.status === 'running') {
+          tc.status = isKill ? 'aborted' : 'error';
+        }
+      }
+      emit({
+        plane: 'system',
+        actor: 'Orchestrator',
+        kind: isKill ? 'kill_switch' : 'error',
+        message: isKill ? `Run ${run.id} halted by global kill switch.` : `Run ${run.id} failed: ${run.error}`,
+      });
+      await this.store.saveRun(run);
+      return run;
+    } finally {
+      this.pendingApproval = null;
+      this.activeKillSwitch = null;
+      this.activeRunId = null;
+    }
+  }
+}

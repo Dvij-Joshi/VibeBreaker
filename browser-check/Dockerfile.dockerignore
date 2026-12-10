@@ -1,0 +1,12 @@
+*
+!targets/
+!targets/reference-ecommerce/
+!targets/reference-ecommerce/server.mjs
+!browser-check/
+!browser-check/runner.mjs
+!aethermart-qa/
+!aethermart-qa/app/
+!aethermart-qa/app/server.mjs
+!aethermart-qa/app/seed.mjs
+!aethermart-qa/app/public/
+!aethermart-qa/app/public/inspection-demo.html

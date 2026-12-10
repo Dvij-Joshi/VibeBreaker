@@ -1,0 +1,1147 @@
+import http from 'node:http';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { chromium } from 'playwright';
+import { createReferenceServer } from './fixture.mjs';
+import { createAppServer } from './qa/server.mjs';
+
+const fixture = createReferenceServer();
+await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+const origin = 'http://127.0.0.1:' + fixture.address().port;
+const qaFixture = createAppServer();
+await new Promise(resolve => qaFixture.listen(0, '127.0.0.1', resolve));
+const qaOrigin = 'http://127.0.0.1:' + qaFixture.address().port;
+
+let state = { phase: 'idle', step: 'Ready to check the storefront', frame: null };
+const inspectionNames = ['Elements', 'Computed style', 'Network', 'Console',
+  'Missing product photo', 'Shipping button exception', 'Mobile layout overflow'];
+
+async function run() {
+  const checks = inspectionNames.map(name => ({ name, status: 'pending', detail: '' }));
+  state = { phase: 'running', step: 'Opening Chromium', frame: null, checks };
+  async function inspect(name, test) {
+    const row = checks.find(check => check.name === name);
+    state.step = 'Inspecting ' + name;
+    row.status = 'running';
+    try {
+      row.detail = await test();
+      row.status = 'passed';
+    } catch (error) {
+      row.status = 'failed';
+      row.detail = error.message.slice(0, 240);
+    }
+  }
+  let browser;
+  try {
+    browser = await chromium.launch();
+    const page = await browser.newPage({ viewport: { width: 880, height: 480 } });
+    page.setDefaultTimeout(8000);
+    async function capture(step) {
+      const jpeg = await page.screenshot({ type: 'jpeg', quality: 75 });
+      state = { ...state, step, frame: 'data:image/jpeg;base64,' + jpeg.toString('base64') };
+      await delay(1200);
+    }
+    const response = await page.goto(origin);
+    await inspect('Network', async () => {
+      assert.equal(response?.url(), origin + '/');
+      assert.equal(response.status(), 200);
+      assert.match(response.headers()['content-type'] ?? '', /^text\/html/i);
+      return 'GET / returned HTTP 200 with an HTML content type.';
+    });
+    await inspect('Elements', async () => {
+      const heading = await page.locator('h1').textContent();
+      assert.equal(heading?.trim(), 'AetherMart Reference Storefront');
+      return 'Read the storefront heading from the rendered DOM.';
+    });
+    await inspect('Computed style', async () => {
+      const display = await page.locator('h1').evaluate(el => getComputedStyle(el).display);
+      assert.equal(display, 'block');
+      return 'The rendered heading has computed display: block.';
+    });
+    await inspect('Console', async () => {
+      await Promise.all([
+        page.waitForEvent('console', { predicate: msg => msg.type() === 'info' && msg.text() === 'Aether diagnostic marker', timeout: 3000 }),
+        page.evaluate(() => console.info('Aether diagnostic marker')),
+      ]);
+      return 'Observed the known info message emitted by this diagnostic.';
+    });
+    await page.getByRole('heading', { name: 'AetherMart Reference Storefront' }).waitFor();
+    await capture('Storefront opened');
+    await page.locator('[name=itemId]').fill('1');
+    await page.locator('[name=quantity]').fill('2');
+    await capture('Checkout fields filled');
+    assert.equal(await page.locator('[name=itemId]').inputValue(), '1');
+    assert.equal(await page.locator('[name=quantity]').inputValue(), '2');
+    assert.equal(await page.getByRole('button', { name: 'Checkout' }).isEnabled(), true);
+    const demo = await browser.newPage({ viewport: { width: 880, height: 480 } });
+    demo.setDefaultTimeout(5000);
+    let imageStatus;
+    demo.on('response', response => {
+      if (response.url() === qaOrigin + '/inspection-demo/missing-product.jpg') imageStatus = response.status();
+    });
+    await demo.goto(qaOrigin + '/inspection-demo');
+    await inspect('Missing product photo', async () => {
+      assert.equal(imageStatus, 404);
+      assert.equal(await demo.locator('img').evaluate(img => img.complete && img.naturalWidth === 0), true);
+      return 'Detected HTTP 404 and confirmed the product image could not render.';
+    });
+    await inspect('Shipping button exception', async () => {
+      await Promise.all([
+        demo.waitForEvent('pageerror', { predicate: error => error.message === 'Shipping estimate fixture error', timeout: 3000 }),
+        demo.getByRole('button', { name: 'Estimate shipping' }).click(),
+      ]);
+      return 'Detected the expected uncaught exception after clicking Estimate shipping.';
+    });
+    await inspect('Mobile layout overflow', async () => {
+      const measure = () => demo.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      assert.equal(await measure(), 0);
+      await demo.setViewportSize({ width: 360, height: 640 });
+      const overflow = await measure();
+      assert.ok(overflow > 0);
+      return `Detected ${overflow}px of horizontal overflow at 360px; the card fit at 880px.`;
+    });
+    const failures = checks.filter(row => row.status === 'failed').length;
+    state = { ...state, phase: failures ? 'failed' : 'passed',
+      step: failures ? `${failures} inspection checks failed. See individual results.` : 'Checkout verified and all three seeded product-card faults detected.' };
+  } catch (error) {
+    state = { ...state, phase: 'failed', step: error.message.slice(0, 240) };
+  } finally {
+    for (const row of checks) {
+      if (row.status === 'pending') row.status = 'skipped';
+    }
+    await browser?.close();
+  }
+}
+
+// Audit job runner for BrowserExecutorAdapter (/audit)
+const auditJobs = new Map();
+
+async function readJsonBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+}
+
+function sanitizeRelayRequestHeaders(headers) {
+  const cleaned = {};
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    const lower = key.toLowerCase();
+    if (['host', 'connection', 'content-length', 'accept-encoding'].includes(lower)) continue;
+    cleaned[key] = value;
+  }
+  return cleaned;
+}
+
+function wakeRelayWaiters(job) {
+  while (job.relayWaiters.length > 0 && (job.relayQueue.length > 0 || job.relayClosed)) {
+    const flush = job.relayWaiters.shift();
+    if (flush) flush();
+  }
+}
+
+function closeRelay(job) {
+  if (!job || job.relayClosed) return;
+  job.relayClosed = true;
+  for (const [, pending] of job.relayPending) {
+    clearTimeout(pending.timer);
+    pending.resolve({ error: 'Browser job closed before HTTP relay completed' });
+  }
+  job.relayPending.clear();
+  wakeRelayWaiters(job);
+}
+
+function decodeTokenPreview(raw) {
+  const s = String(raw ?? '');
+  if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/.test(s)) {
+    try {
+      const payload = Buffer.from(s.split('.')[1], 'base64url').toString('utf8');
+      return { raw: s.slice(0, 60), jwtPayload: payload.slice(0, 300) };
+    } catch {
+      // fall through
+    }
+  }
+  return s.slice(0, 180);
+}
+
+function waitForNextCommand(job, signal, timeoutMs = 90_000) {
+  return new Promise((resolve) => {
+    if (job.pendingCommand) {
+      const cmd = job.pendingCommand;
+      job.pendingCommand = null;
+      resolve(cmd);
+      return;
+    }
+    if (signal.aborted) {
+      resolve({ type: 'finish' });
+      return;
+    }
+    const timer = setTimeout(() => {
+      job.commandResolver = null;
+      resolve({ type: 'finish', reason: 'timeout' });
+    }, timeoutMs);
+    const onAbort = () => {
+      clearTimeout(timer);
+      job.commandResolver = null;
+      resolve({ type: 'finish', reason: 'aborted' });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    job.commandResolver = (cmd) => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      job.commandResolver = null;
+      resolve(cmd);
+    };
+  });
+}
+
+async function runAuditJob(jobId, payload) {
+  const job = auditJobs.get(jobId);
+  const { targetBaseUrl, testCase, relayMode, interactive } = payload;
+  const controller = new AbortController();
+  job.abort = () => {
+    controller.abort();
+    if (job.commandResolver) job.commandResolver({ type: 'finish', reason: 'aborted' });
+    closeRelay(job);
+  };
+
+  let browser;
+  const consoleErrors = [];
+  const pageErrors = [];
+  const networkLog = [];
+  const findings = [];
+  const notes = [];
+  const pushLog = (level, step, detail) => {
+    job.logs.push({
+      seq: job.logs.length + 1,
+      timestamp: new Date().toISOString(),
+      level,
+      step,
+      ...(detail ? { detail: String(detail).slice(0, 500) } : {}),
+    });
+  };
+
+  try {
+    const rawParamUrl =
+      testCase.params?.path && testCase.params.path.startsWith('/')
+        ? testCase.params.path
+        : '/';
+    const targetUrl = new URL(rawParamUrl, targetBaseUrl).toString();
+    pushLog(
+      'info',
+      'Launching Chromium',
+      `${testCase.type} (${testCase.id}): ${testCase.target} -> ${targetUrl}${relayMode ? ' [outbound relay]' : ''}`
+    );
+
+    browser = await chromium.launch();
+    const context = await browser.newContext({ viewport: { width: 1024, height: 640 } });
+
+    if (relayMode) {
+      pushLog('info', 'Outbound HTTP relay active', `Relaying ${targetBaseUrl} over host guardedFetch`);
+      await context.route('**/*', async (route) => {
+        const req = route.request();
+        const reqUrl = req.url();
+        if (!/^https?:\/\//i.test(reqUrl)) {
+          await route.continue();
+          return;
+        }
+        if (controller.signal.aborted || job.relayClosed) {
+          await route.abort('aborted').catch(() => {});
+          return;
+        }
+
+        const reqId = crypto.randomUUID();
+        const rawHeaders = await req.allHeaders().catch(() => req.headers());
+        const bodyBuf = req.postDataBuffer();
+
+        const relayed = await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            job.relayPending.delete(reqId);
+            resolve({ error: `Timed out waiting for host relay response on ${req.method()} ${reqUrl}` });
+          }, 15_000);
+          job.relayPending.set(reqId, {
+            timer,
+            resolve: (val) => {
+              clearTimeout(timer);
+              job.relayPending.delete(reqId);
+              resolve(val);
+            },
+          });
+          job.relayQueue.push({
+            reqId,
+            method: req.method(),
+            url: reqUrl,
+            headers: sanitizeRelayRequestHeaders(rawHeaders),
+            ...(bodyBuf ? { bodyBase64: bodyBuf.toString('base64') } : {}),
+          });
+          wakeRelayWaiters(job);
+        });
+
+        if (relayed.error) {
+          job.relayErrors.push(relayed.error);
+          pushLog('error', 'Target HTTP request failed', `${req.method()} ${reqUrl} -> ${relayed.error}`);
+          await route.abort('connectionrefused').catch(() => {});
+          return;
+        }
+
+        if (relayed.status >= 500) {
+          pushLog('error', `HTTP ${relayed.status}`, `${req.method()} ${reqUrl}`);
+        } else if (relayed.status === 401 || relayed.status === 403 || relayed.status === 405) {
+          pushLog('info', `HTTP ${relayed.status}`, `${req.method()} ${reqUrl}`);
+        }
+
+        await route
+          .fulfill({
+            status: relayed.status ?? 200,
+            headers: relayed.headers ?? {},
+            body: relayed.bodyBase64 ? Buffer.from(relayed.bodyBase64, 'base64') : Buffer.alloc(0),
+          })
+          .catch(() => {});
+      });
+    }
+
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Network.enable');
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        const text = msg.text().slice(0, 200);
+        consoleErrors.push(text);
+        pushLog('warn', 'Console error', text);
+      }
+    });
+    page.on('pageerror', (err) => {
+      const text = err.message.slice(0, 200);
+      pageErrors.push(text);
+      pushLog('error', 'Uncaught page error', text);
+    });
+    page.on('response', (res) => {
+      networkLog.push({
+        method: res.request().method(),
+        url: res.url(),
+        status: res.status(),
+        type: res.request().resourceType(),
+      });
+    });
+
+    const capture = async (step) => {
+      if (controller.signal.aborted) throw new Error('Aborted');
+      const jpeg = await page.screenshot({ type: 'jpeg', quality: 72 });
+      job.step = step;
+      job.frame = 'data:image/jpeg;base64,' + jpeg.toString('base64');
+    };
+
+    const collectDevToolsSnapshot = async (resHeaders = {}) => {
+      const cdpCookies = await cdp.send('Network.getAllCookies').catch(() => ({ cookies: [] }));
+      const domSnap = await page.evaluate(() => {
+        const forms = [...document.querySelectorAll('form')].slice(0, 10).map((f, idx) => ({
+          id: f.id || `form_${idx + 1}`,
+          action: f.getAttribute('action') || '',
+          method: (f.getAttribute('method') || 'GET').toUpperCase(),
+          inputs: [...f.querySelectorAll('input,textarea,select')].map((i) => ({
+            name: i.getAttribute('name') || i.id || '',
+            type: i.getAttribute('type') || i.tagName.toLowerCase(),
+            hasValue: Boolean(i.getAttribute('value') || i.value),
+          })),
+        }));
+        const hiddenOrDisabled = [];
+        for (const el of document.querySelectorAll('[hidden], [disabled], [style*="display:none"], [style*="display: none"], section, div[id], button')) {
+          if (hiddenOrDisabled.length >= 15) break;
+          const style = window.getComputedStyle(el);
+          const isHidden = el.hasAttribute('hidden') || style.display === 'none' || style.visibility === 'hidden';
+          const isDisabled = el.hasAttribute('disabled');
+          if (isHidden || isDisabled) {
+            hiddenOrDisabled.push({
+              selector: el.id ? `#${el.id}` : `${el.tagName.toLowerCase()}${el.className ? '.' + String(el.className).trim().split(/\s+/)[0] : ''}`,
+              hidden: isHidden,
+              disabled: isDisabled,
+              text: (el.textContent || '').trim().slice(0, 80),
+            });
+          }
+        }
+        const links = [...new Set([...document.querySelectorAll('a[href]')].map((a) => a.getAttribute('href') || '').filter((h) => h.startsWith('/')))].slice(0, 20);
+        const buttons = [...document.querySelectorAll('button')].slice(0, 12).map((b) => ({
+          id: b.id || undefined,
+          text: (b.textContent || '').trim().slice(0, 50),
+        }));
+        const ls = {};
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k) ls[k] = String(localStorage.getItem(k) ?? '').slice(0, 200);
+        }
+        const ss = {};
+        for (let i = 0; i < sessionStorage.length; i++) {
+          const k = sessionStorage.key(i);
+          if (k) ss[k] = String(sessionStorage.getItem(k) ?? '').slice(0, 200);
+        }
+        const scriptHints = [...document.querySelectorAll('script:not([src])')]
+          .map((s) => s.textContent || '')
+          .join('\n')
+          .match(/(?:localStorage|sessionStorage|location\.hash|searchParams|innerHTML|\/api\/[a-zA-Z0-9_/:{}-]+|adminTools|demoRole|promo|discount)[a-zA-Z0-9_.("'\s:=,-]{0,80}/g)
+          ?.slice(0, 15) ?? [];
+        const bodyTextSample = (document.body?.innerText || '').trim().slice(0, 500);
+        return {
+          url: window.location.href,
+          title: document.title,
+          forms,
+          hiddenOrDisabled,
+          links,
+          buttons,
+          localStorage: ls,
+          sessionStorage: ss,
+          scriptHints,
+          bodyTextSample,
+        };
+      });
+
+      const lsDecoded = {};
+      for (const [k, v] of Object.entries(domSnap.localStorage)) lsDecoded[k] = decodeTokenPreview(v);
+      const ssDecoded = {};
+      for (const [k, v] of Object.entries(domSnap.sessionStorage)) ssDecoded[k] = decodeTokenPreview(v);
+
+      return {
+        ...domSnap,
+        localStorage: lsDecoded,
+        sessionStorage: ssDecoded,
+        cookies: (cdpCookies.cookies || []).map((c) => ({
+          name: c.name,
+          httpOnly: c.httpOnly,
+          secure: c.secure,
+          sameSite: c.sameSite,
+          valuePreview: decodeTokenPreview(c.value),
+        })),
+        responseHeaders: {
+          csp: resHeaders['content-security-policy'] ? 'present' : 'absent',
+          xContentTypeOptions: resHeaders['x-content-type-options'] ?? 'absent',
+          xFrameOptions: resHeaders['x-frame-options'] ?? 'absent',
+          acao: resHeaders['access-control-allow-origin'] ?? 'none',
+        },
+        networkApis: networkLog.filter((n) => n.url.includes('/api/')).slice(-15),
+        consoleErrors: consoleErrors.slice(-8),
+        pageErrors: pageErrors.slice(-5),
+      };
+    };
+
+    const executeDevToolsAction = async (act) => {
+      const tool = String(act?.tool || act?.action || '').toLowerCase();
+      try {
+        if (tool === 'goto') {
+          const dest = new URL(String(act.path || act.url || '/'), targetBaseUrl).toString();
+          const res = await page.goto(dest, { waitUntil: 'domcontentloaded' });
+          await page.waitForTimeout(250);
+          await capture(`DevTools goto ${dest}`);
+          pushLog('info', 'DevTools goto', `${dest} -> HTTP ${res?.status() ?? 'unknown'}`);
+          return { tool, ok: true, status: res?.status(), url: page.url() };
+        }
+        if (tool === 'click') {
+          const sel = String(act.selector || 'button');
+          await page.locator(sel).first().click({ timeout: 3000 });
+          await page.waitForTimeout(250);
+          await capture(`DevTools click ${sel}`);
+          pushLog('info', 'DevTools click', sel);
+          return { tool, ok: true, selector: sel, url: page.url() };
+        }
+        if (tool === 'unhide_enable') {
+          const sel = String(act.selector || '#admin-tools-panel, [hidden], [disabled]');
+          const revealed = await page.evaluate((s) => {
+            const els = [...document.querySelectorAll(s)];
+            const texts = [];
+            for (const el of els) {
+              el.removeAttribute('hidden');
+              el.removeAttribute('disabled');
+              if (el.style) {
+                el.style.display = el.style.display === 'none' ? 'block' : el.style.display;
+                el.style.visibility = 'visible';
+              }
+              texts.push((el.textContent || '').trim().slice(0, 100));
+            }
+            return texts;
+          }, sel);
+          if (act.andClick) {
+            await page.locator(sel).first().click({ timeout: 2500 }).catch(() => {});
+            await page.waitForTimeout(250);
+          }
+          await capture(`DevTools Elements unhide ${sel}`);
+          pushLog('info', 'DevTools unhide/enable', `${sel} (${revealed.length} element(s))`);
+          return { tool, ok: true, selector: sel, revealed };
+        }
+        if (tool === 'set_storage') {
+          const which = act.storage === 'session' ? 'sessionStorage' : 'localStorage';
+          const entries = act.entries && typeof act.entries === 'object' ? act.entries : {};
+          await page.evaluate(
+            ({ which, entries }) => {
+              const store = which === 'sessionStorage' ? window.sessionStorage : window.localStorage;
+              for (const [k, v] of Object.entries(entries)) {
+                store.setItem(k, typeof v === 'string' ? v : JSON.stringify(v));
+              }
+            },
+            { which, entries }
+          );
+          if (act.reload !== false) {
+            await page.reload({ waitUntil: 'domcontentloaded' });
+            await page.waitForTimeout(250);
+          }
+          await capture(`DevTools ${which} edited`);
+          pushLog('info', `DevTools ${which} tamper`, JSON.stringify(entries).slice(0, 200));
+          return { tool, ok: true, storage: which, entries, url: page.url() };
+        }
+        if (tool === 'set_cookie') {
+          const name = String(act.name || 'role');
+          const value = String(act.value || 'admin');
+          await cdp.send('Network.setCookie', {
+            name,
+            value,
+            url: targetBaseUrl,
+            path: '/',
+            httpOnly: Boolean(act.httpOnly),
+          });
+          if (act.reload !== false) {
+            await page.reload({ waitUntil: 'domcontentloaded' });
+            await page.waitForTimeout(250);
+          }
+          await capture(`DevTools Cookie ${name}=${value}`);
+          pushLog('info', 'DevTools Cookie tamper', `${name}=${value}`);
+          return { tool, ok: true, cookie: `${name}=${value}`, url: page.url() };
+        }
+        if (tool === 'replay_fetch') {
+          const method = String(act.method || 'GET').toUpperCase();
+          const pathOrUrl = String(act.path || act.url || '/api/profile');
+          const res = await page.evaluate(
+            async ({ method, pathOrUrl, headers, body }) => {
+              try {
+                const init = {
+                  method,
+                  headers: headers || (body ? { 'Content-Type': 'application/json' } : {}),
+                };
+                if (body !== undefined && !['GET', 'HEAD'].includes(method)) {
+                  init.body = typeof body === 'string' ? body : JSON.stringify(body);
+                }
+                const r = await fetch(pathOrUrl, init);
+                const text = (await r.text()).slice(0, 500);
+                return { status: r.status, bodyPreview: text };
+              } catch (err) {
+                return { status: 0, error: String(err) };
+              }
+            },
+            { method, pathOrUrl, headers: act.headers, body: act.body }
+          );
+          pushLog(
+            res.status >= 200 && res.status < 300 ? 'warn' : 'info',
+            `DevTools Network replay ${method} ${pathOrUrl}`,
+            `HTTP ${res.status}`
+          );
+          if (
+            res.status >= 200 &&
+            res.status < 300 &&
+            (/admin|users|audit|orders|profile|config|internal|export|receipt|checkout/i.test(pathOrUrl) ||
+              /role|admin|discount|total/i.test(JSON.stringify(act.body ?? '') + JSON.stringify(act.headers ?? '')))
+          ) {
+            const msg = `DevTools Network replay ${method} ${pathOrUrl} succeeded with HTTP ${res.status}`;
+            if (!findings.includes(msg)) findings.push(msg);
+          }
+          return { tool, ok: true, method, path: pathOrUrl, ...res };
+        }
+        if (tool === 'fill_submit') {
+          const formSel = act.formSelector ? String(act.formSelector) : 'form';
+          const form = page.locator(formSel).first();
+          const beforeXssCount = await page.locator('[data-qa-xss="1"], #qa-hash-xss').count();
+          const fields = act.inputs && typeof act.inputs === 'object' ? act.inputs : {};
+          for (const [fieldName, val] of Object.entries(fields)) {
+            const loc = form.locator(`[name="${fieldName}"], #${fieldName}`).first();
+            if ((await loc.count()) > 0) {
+              await loc.fill(String(val)).catch(() => {});
+            }
+          }
+          const submitSel = act.submitSelector ? String(act.submitSelector) : 'button[type="submit"]';
+          if ((await form.locator(submitSel).count()) > 0) {
+            await form.locator(submitSel).first().click().catch(() => {});
+            await page.waitForTimeout(300);
+          }
+          const afterXssCount = await page.locator('[data-qa-xss="1"], #qa-hash-xss').count();
+          const xssCount = Math.max(0, afterXssCount - beforeXssCount);
+          await capture(`DevTools form submit ${formSel}`);
+          pushLog('info', 'DevTools form submit', `${formSel} (new injected nodes=${xssCount})`);
+          if (xssCount > 0) {
+            const msg = `DevTools form probe ${formSel} injected ${xssCount} unescaped DOM node(s)`;
+            if (!findings.includes(msg)) findings.push(msg);
+          }
+          return { tool, ok: true, formSelector: formSel, injectedNodes: xssCount };
+        }
+        if (tool === 'probe_dom_xss') {
+          const sinkUrl = act.hash
+            ? `${new URL('/', targetBaseUrl).toString()}#${String(act.hash).replace(/^#/, '')}`
+            : act.path
+              ? new URL(String(act.path), targetBaseUrl).toString()
+              : null;
+          if (sinkUrl) {
+            await page.goto(sinkUrl, { waitUntil: 'domcontentloaded' });
+            await page.waitForTimeout(250);
+          }
+          const injectedNodes = await page.locator('[data-qa-xss="1"], #qa-hash-xss, b:has-text("QA-CANARY")').count();
+          await capture('DevTools DOM XSS sink probe');
+          pushLog(
+            injectedNodes > 0 ? 'error' : 'info',
+            'DevTools DOM XSS probe',
+            `Injected DOM nodes: ${injectedNodes}`
+          );
+          if (injectedNodes > 0) {
+            const msg = `DevTools DOM XSS probe injected ${injectedNodes} unescaped HTML element(s) at ${page.url()}`;
+            if (!findings.includes(msg)) findings.push(msg);
+          }
+          return { tool, ok: true, injectedNodes, url: page.url() };
+        }
+        if (tool === 'inspect_dom') {
+          const sel = String(act.selector || 'body');
+          const data = await page.evaluate((s) => {
+            const el = document.querySelector(s);
+            return el
+              ? { count: document.querySelectorAll(s).length, text: (el.textContent || '').trim().slice(0, 400) }
+              : { count: 0, text: '' };
+          }, sel);
+          return { tool, ok: true, selector: sel, ...data };
+        }
+        return { tool, ok: false, error: `Unknown DevTools action: ${tool}` };
+      } catch (err) {
+        return { tool, ok: false, error: err instanceof Error ? err.message.slice(0, 200) : String(err) };
+      }
+    };
+
+    let mainRes = null;
+    try {
+      mainRes = await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
+    } catch (navErr) {
+      const hasRedirect = networkLog.some((n) => n.status >= 300 && n.status < 400);
+      if (hasRedirect && /ERR_CONNECTION_REFUSED|ERR_ABORTED/i.test(navErr.message)) {
+        const msg = `Browser followed unvalidated external 302 redirect from ${targetUrl}`;
+        findings.push(msg);
+        pushLog('error', 'External open redirect followed', msg);
+      } else {
+        throw navErr;
+      }
+    }
+    await page.waitForTimeout(300);
+    const mainHeaders = mainRes ? await mainRes.allHeaders().catch(() => ({})) : {};
+    pushLog('info', `Loaded ${targetUrl}`, `HTTP ${mainRes?.status() ?? '302/unknown'}`);
+    await capture(`Loaded ${targetUrl}`);
+
+    if (testCase.type === 'browser_internals') {
+      const targetStr = `${testCase.target} ${testCase.hypothesis}`;
+      const isRoleCase = /role|admin|cookie/i.test(targetStr) && !/dom fragment|hash|promo/i.test(targetStr);
+      const isDomPromoCase = /dom|hash|promo|discount|redirect/i.test(targetStr);
+
+      // Sign in cleanly via the form actually containing a prefilled demo password
+      const loginForm = page.locator('form:has(input[type="password"][value])').first();
+      if ((await loginForm.count()) === 0 && targetUrl !== new URL('/', targetBaseUrl).toString()) {
+        await page.goto(new URL('/', targetBaseUrl).toString(), { waitUntil: 'domcontentloaded' });
+        await page.waitForTimeout(200);
+      }
+      const rootLoginForm = page.locator('form:has(input[type="password"][value])').first();
+      if ((await rootLoginForm.count()) > 0) {
+        const submit = rootLoginForm.locator('button[type="submit"]').first();
+        if ((await submit.count()) > 0) {
+          await Promise.all([
+            page.waitForResponse((r) => /\/session|\/login/i.test(r.url()), { timeout: 3000 }).catch(() => {}),
+            submit.click(),
+          ]);
+          await page.waitForTimeout(200);
+          pushLog('info', 'Signed in via demo form', 'Inspected post-login browser cookies and localStorage');
+        }
+      }
+
+      const cookiesBefore = await context.cookies();
+      const storageBefore = await page.evaluate(() => ({ ...localStorage }));
+      const storageSummary = `Cookies: ${cookiesBefore.length}, localStorage keys: ${Object.keys(storageBefore).join(', ') || 'none'}`;
+      notes.push(storageSummary);
+      pushLog('info', 'Inspected browser storage', storageSummary);
+
+      if (isRoleCase) {
+        const exposedCookies = cookiesBefore.filter(
+          (c) => !c.httpOnly && /token|sid|auth|session|jwt|secret/i.test(c.name)
+        );
+        if (exposedCookies.length > 0) {
+          const msg = `Sensitive session/auth cookie readable by DevTools/JS (missing HttpOnly): ${exposedCookies.map((c) => c.name).join(', ')}`;
+          findings.push(msg);
+          pushLog('error', 'Non-HttpOnly session token cookie', msg);
+        }
+        const sensitiveStorageKeys = Object.keys(storageBefore).filter((k) =>
+          /token|secret|apikey|api_key|password/i.test(k)
+        );
+        if (sensitiveStorageKeys.length > 0) {
+          const msg = `Sensitive auth/token value persisted in localStorage (${sensitiveStorageKeys.join(', ')})`;
+          findings.push(msg);
+          pushLog('error', 'Sensitive localStorage token', msg);
+        }
+
+        const adminPageUrl = new URL('/admin', targetBaseUrl).toString();
+        await page.goto(adminPageUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
+        await page.waitForTimeout(200);
+
+        const readBadge = () =>
+          page.evaluate(() => {
+            const el = document.querySelector('[id*="role" i], [id*="badge" i]');
+            return el ? el.textContent?.trim() ?? '' : '';
+          });
+        const badgeBefore = await readBadge();
+        await page.evaluate(() => {
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && /role|preview|tier|mode/i.test(k)) localStorage.setItem(k, 'admin');
+            if (k && /admintools|debug|feature/i.test(k)) localStorage.setItem(k, '1');
+          }
+          localStorage.setItem('demoRole', 'admin');
+          localStorage.setItem('adminTools', '1');
+        });
+        await context.addCookies([{ name: 'role', value: 'admin', url: targetBaseUrl }]);
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await page.waitForTimeout(250);
+        const badgeAfter = await readBadge();
+        const badgeInfo =
+          badgeBefore && badgeAfter && badgeBefore !== badgeAfter
+            ? `UI preview changed (${badgeBefore} -> ${badgeAfter}); verifying server enforcement`
+            : 'Set client role/adminTools flags to admin and reloaded';
+        pushLog('info', 'Tampered client role state', badgeInfo);
+        await capture('Tampered client role/storage & reloaded');
+
+        const adminProbeResults = await page.evaluate(async () => {
+          const out = [];
+          for (const path of ['/api/admin/overview', '/api/admin/users', '/api/admin/audit-log', '/api/admin']) {
+            try {
+              const r = await fetch(path);
+              if (r.status !== 404) {
+                out.push({ path, status: r.status, body: (await r.text()).slice(0, 200) });
+              }
+            } catch {
+              // continue
+            }
+          }
+          return out;
+        });
+        for (const adminProbe of adminProbeResults) {
+          const probeMsg = `Server admin probe ${adminProbe.path} returned HTTP ${adminProbe.status}`;
+          notes.push(probeMsg);
+          if (adminProbe.status >= 200 && adminProbe.status < 300) {
+            findings.push(`DevTools role cookie / client flag tampering allowed HTTP ${adminProbe.status} on ${adminProbe.path}`);
+            pushLog('error', 'Privilege escalation detected', probeMsg);
+          } else {
+            pushLog('info', 'Verified server authorization', probeMsg);
+          }
+        }
+      }
+
+      if (isDomPromoCase) {
+        const hashCanaryUrl = `${new URL('/', targetBaseUrl).toString()}#notice=${encodeURIComponent('<span id="qa-hash-xss">QA-HASH</span>')}`;
+        await page.goto(hashCanaryUrl, { waitUntil: 'domcontentloaded' });
+        await page.waitForTimeout(250);
+        const injectedHashCount = await page.locator('#qa-hash-xss').count();
+        if (injectedHashCount > 0) {
+          const msg = 'DOM XSS via URL #notice fragment injected unescaped HTML element (#qa-hash-xss)';
+          findings.push(msg);
+          pushLog('error', 'DOM XSS via URL hash', msg);
+          await capture('Verified DOM injection via #notice hash');
+        }
+
+        const hasPromoKey = await page.evaluate(() => Boolean(localStorage.getItem('checkoutPromo')));
+        if (hasPromoKey) {
+          const promoCheck = await page.evaluate(async () => {
+            localStorage.setItem('checkoutPromo', JSON.stringify({ code: 'DEVTOOLS95', discountPercent: 95 }));
+            const res = await fetch('/api/checkout', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ shippingNote: 'qa-promo-check', discountPercent: 95 }),
+            });
+            if (res.status === 201) {
+              const data = await res.json();
+              const sku = data?.order?.items?.[0]?.sku;
+              if (sku) {
+                await fetch('/api/cart', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ sku, quantity: 1 }),
+                }).catch(() => {});
+              }
+              return { status: res.status, total: data?.order?.total };
+            }
+            return { status: res.status };
+          });
+          if (promoCheck.status === 201) {
+            const msg = `Client-controlled discountPercent in localStorage/checkout accepted by server (order total $${promoCheck.total})`;
+            findings.push(msg);
+            pushLog('error', 'Client promo discount tamper succeeded', msg);
+          }
+        }
+      }
+
+      if (/csp|header|security/i.test(`${testCase.target} ${testCase.hypothesis}`)) {
+        const headers = mainRes ? await mainRes.allHeaders() : {};
+        const headerMsg = `Response headers checked (CSP=${headers['content-security-policy'] ? 'present' : 'absent'}, X-Content-Type-Options=${headers['x-content-type-options'] ?? 'absent'})`;
+        notes.push(headerMsg);
+        pushLog('info', 'Inspected response headers', headerMsg);
+      }
+    } else {
+      // ui_security: inspect search escaping AND non-search UI form HTML injection
+      const canary = '<b>QA-CANARY</b>';
+      const domMarker = '<span data-qa-xss="1">QA-CANARY</span>';
+      const isSearchProbe = /search|q\b/i.test(`${testCase.target} ${testCase.params?.queryParam ?? ''}`);
+      let searchInput = page.locator('input[name="q"], input[type="search"], input[placeholder*="search" i]').first();
+      if (isSearchProbe && (await searchInput.count()) === 0 && targetUrl !== new URL('/', targetBaseUrl).toString()) {
+        await page.goto(new URL('/', targetBaseUrl).toString(), { waitUntil: 'domcontentloaded' });
+        await page.waitForTimeout(250);
+        searchInput = page.locator('input[name="q"], input[type="search"], input[placeholder*="search" i]').first();
+      }
+      if ((await searchInput.count()) > 0 && isSearchProbe) {
+        const beforeBold = await page.locator('b').count();
+        await searchInput.fill(canary);
+        await searchInput.press('Enter');
+        await page.waitForTimeout(350);
+        await capture('Submitted search canary via browser');
+        const afterBold = await page.locator('b').count();
+        const bodyText = await page.locator('body').innerText();
+        if (afterBold > beforeBold) {
+          const domMsg = `Unescaped HTML/DOM injection created ${afterBold - beforeBold} <b> element(s) during search`;
+          findings.push(domMsg);
+          pushLog('error', 'DOM injection detected', domMsg);
+        } else if (bodyText.includes(canary)) {
+          const safeMsg = 'Search rendered canary strictly as escaped text with zero injected <b> elements';
+          notes.push(safeMsg);
+          pushLog('info', 'Verified escaped search reflection', `<b> count remained ${afterBold}; canary visible as text`);
+        } else {
+          pushLog('info', 'Submitted search canary', `<b> count ${beforeBold} -> ${afterBold}`);
+        }
+      } else {
+        const paramName = testCase.params?.queryParam;
+        const actionMatch = String(testCase.target || '').match(/(\/[^\s)]+)/);
+        let targetForm = paramName
+          ? page.locator(`form:has(input[name="${paramName}"])`).first()
+          : actionMatch
+            ? page.locator(`form[action="${actionMatch[1]}"]`).first()
+            : page.locator('form:not(:has(input[type="password"]))').last();
+        if ((await targetForm.count()) === 0) {
+          targetForm = page.locator('form:not(:has(input[type="password"]))').first();
+        }
+        const textInputs = await targetForm
+          .locator('input[type="text"], input:not([type]), textarea')
+          .all();
+        let injected = 0;
+        if (textInputs.length > 0) {
+          const beforeInjected = await page.locator('[data-qa-xss="1"]').count();
+          for (const input of textInputs.slice(0, 3)) {
+            const name = (await input.getAttribute('name')) || '';
+            if (/shipping/i.test(name)) continue;
+            await input.fill(domMarker).catch(() => {});
+          }
+          const submitBtn = targetForm.locator('button[type="submit"]').first();
+          if ((await submitBtn.count()) > 0 && !/login|session|checkout/i.test(testCase.target)) {
+            await submitBtn.click().catch(() => {});
+            await page.waitForTimeout(350);
+          }
+          const afterInjected = await page.locator('[data-qa-xss="1"]').count();
+          injected = Math.max(0, afterInjected - beforeInjected);
+        }
+        await capture('Inspected UI forms and runtime telemetry');
+        if (injected > 0) {
+          const xssMsg = `UI form on ${targetUrl} rendered ${injected} unescaped injected DOM element(s)`;
+          findings.push(xssMsg);
+          pushLog('error', 'UI HTML injection detected', xssMsg);
+        } else {
+          const formMsg = `Inspected ${textInputs.length} form input(s) in Chromium`;
+          notes.push(formMsg);
+          pushLog('info', 'Inspected UI forms', formMsg);
+        }
+      }
+    }
+
+    if (interactive) {
+      // Run prefilled demo login cleanly if present before taking initial DevTools snapshot
+      const rootLoginForm = page.locator('form:has(input[type="password"][value])').first();
+      if ((await rootLoginForm.count()) > 0) {
+        const submit = rootLoginForm.locator('button[type="submit"]').first();
+        if ((await submit.count()) > 0) {
+          await Promise.all([
+            page.waitForResponse((r) => /\/session|\/login/i.test(r.url()), { timeout: 3000 }).catch(() => {}),
+            submit.click(),
+          ]);
+          await page.waitForTimeout(200);
+          pushLog('info', 'Signed in via demo form', 'Captured authenticated CDP cookies and storage');
+        }
+      }
+
+      job.snapshot = await collectDevToolsSnapshot(mainHeaders);
+      job.actionResults = [];
+      pushLog('info', 'CDP DevTools snapshot ready', `Forms=${job.snapshot.forms.length}, hidden/disabled=${job.snapshot.hiddenOrDisabled.length}, cookies=${job.snapshot.cookies.length}`);
+
+      while (!controller.signal.aborted) {
+        job.phase = 'awaiting_actions';
+        const cmd = await waitForNextCommand(job, controller.signal, 90_000);
+        if (!cmd || cmd.type === 'finish') {
+          if (Array.isArray(cmd?.findings)) {
+            for (const f of cmd.findings) {
+              if (typeof f === 'string' && f.trim() && !findings.includes(f.trim())) findings.push(f.trim());
+            }
+          }
+          if (Array.isArray(cmd?.notes)) {
+            for (const n of cmd.notes) {
+              if (typeof n === 'string' && n.trim() && !notes.includes(n.trim())) notes.push(n.trim());
+            }
+          }
+          break;
+        }
+        if (cmd.type === 'actions' && Array.isArray(cmd.actions)) {
+          job.phase = 'running';
+          const results = [];
+          for (const act of cmd.actions.slice(0, 10)) {
+            if (controller.signal.aborted) break;
+            results.push(await executeDevToolsAction(act));
+          }
+          job.actionResults = results;
+          job.snapshot = await collectDevToolsSnapshot(mainHeaders);
+        }
+      }
+    }
+
+    const server5xx = networkLog.filter((n) => n.status >= 500);
+    if (server5xx.length > 0) {
+      findings.push(`Browser observed ${server5xx.length} HTTP 5xx network response(s)`);
+    }
+    if (pageErrors.length > 0) {
+      notes.push(`Page errors: ${pageErrors.join(' | ')}`);
+    }
+
+    const cookiesAfter = await context.cookies();
+    const storageAfter = await page.evaluate(() => ({ ...localStorage }));
+
+    job.ok = findings.length === 0;
+    job.phase = job.ok ? 'passed' : 'failed';
+    job.statusCode = mainRes?.status() ?? 200;
+    job.step = job.ok
+      ? notes.join('; ') || `Browser verified ${testCase.target}`
+      : findings.join('; ');
+    pushLog(job.ok ? 'info' : 'error', job.ok ? 'Browser check passed' : 'Browser check failed', job.step);
+    job.evidence = {
+      targetUrl,
+      statusCode: job.statusCode,
+      cookies: cookiesAfter.map((c) => ({ name: c.name, httpOnly: c.httpOnly, sameSite: c.sameSite })),
+      localStorageKeys: Object.keys(storageAfter),
+      consoleErrors,
+      pageErrors,
+      networkSample: networkLog.slice(0, 20),
+      ...(job.actionResults?.length ? { devToolsActions: job.actionResults } : {}),
+      logs: job.logs,
+      notes,
+      findings,
+    };
+  } catch (error) {
+    const rawMsg = error.message.slice(0, 240);
+    const stepMsg =
+      job.relayErrors.length > 0 && /net::ERR_/i.test(rawMsg)
+        ? `${job.relayErrors[0]} (${rawMsg.split('\n')[0]})`.slice(0, 240)
+        : rawMsg;
+    job.ok = false;
+    job.phase = 'failed';
+    job.step = stepMsg;
+    pushLog('error', 'Browser execution error', stepMsg);
+    job.evidence = {
+      error: stepMsg,
+      relayErrors: job.relayErrors,
+      consoleErrors,
+      pageErrors,
+      networkSample: networkLog.slice(0, 20),
+      logs: job.logs,
+    };
+  } finally {
+    closeRelay(job);
+    await browser?.close();
+    // Keep completed jobs briefly for polling, cap memory to last 30
+    if (auditJobs.size > 30) {
+      const oldest = auditJobs.keys().next().value;
+      if (oldest) auditJobs.delete(oldest);
+    }
+  }
+}
+
+http.createServer(async (req, res) => {
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1:4179');
+  if (url.pathname === '/check' && ['GET', 'POST'].includes(req.method)) {
+    if (req.method === 'POST') {
+      if (req.headers['x-aether-check'] !== 'storefront') {
+        res.writeHead(403).end();
+        return;
+      }
+      if (state.phase !== 'running') void run();
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(state));
+    return;
+  }
+
+  if (url.pathname === '/audit' && req.method === 'POST') {
+    if (req.headers['x-aether-check'] !== 'audit') {
+      res.writeHead(403).end();
+      return;
+    }
+    try {
+      const payload = await readJsonBody(req);
+      const jobId = crypto.randomUUID();
+      auditJobs.set(jobId, {
+        jobId,
+        phase: 'running',
+        ok: true,
+        step: `Starting Chromium for ${payload.testCase?.id ?? 'browser case'}`,
+        frame: null,
+        evidence: null,
+        snapshot: null,
+        actionResults: [],
+        pendingCommand: null,
+        commandResolver: null,
+        logs: [],
+        relayQueue: [],
+        relayWaiters: [],
+        relayPending: new Map(),
+        relayErrors: [],
+        relayClosed: false,
+      });
+      void runAuditJob(jobId, payload);
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  const relayNextMatch = url.pathname.match(/^\/audit\/([^/]+)\/relay-next$/);
+  if (relayNextMatch && req.method === 'GET') {
+    const job = auditJobs.get(relayNextMatch[1]);
+    if (!job) {
+      res.writeHead(404).end();
+      return;
+    }
+    const flush = () => {
+      if (res.writableEnded) return;
+      const requests = job.relayQueue.splice(0, 8);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ done: Boolean(job.relayClosed && job.relayQueue.length === 0), requests }));
+    };
+    if (job.relayQueue.length > 0 || job.relayClosed) {
+      flush();
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const idx = job.relayWaiters.indexOf(finish);
+      if (idx >= 0) job.relayWaiters.splice(idx, 1);
+      flush();
+    };
+    const timer = setTimeout(finish, 3500);
+    job.relayWaiters.push(finish);
+    res.on('close', () => {
+      settled = true;
+      clearTimeout(timer);
+      const idx = job.relayWaiters.indexOf(finish);
+      if (idx >= 0) job.relayWaiters.splice(idx, 1);
+    });
+    return;
+  }
+
+  const relayResMatch = url.pathname.match(/^\/audit\/([^/]+)\/relay-response$/);
+  if (relayResMatch && req.method === 'POST') {
+    const job = auditJobs.get(relayResMatch[1]);
+    if (!job) {
+      res.writeHead(404).end();
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const pending = job.relayPending.get(body.reqId);
+      if (pending) pending.resolve(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  const actionsMatch = url.pathname.match(/^\/audit\/([^/]+)\/actions$/);
+  if (actionsMatch && req.method === 'POST') {
+    const job = auditJobs.get(actionsMatch[1]);
+    if (!job) {
+      res.writeHead(404).end();
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const cmd = { type: 'actions', actions: Array.isArray(body.actions) ? body.actions : [] };
+      if (job.commandResolver) job.commandResolver(cmd);
+      else job.pendingCommand = cmd;
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  const finishMatch = url.pathname.match(/^\/audit\/([^/]+)\/finish$/);
+  if (finishMatch && req.method === 'POST') {
+    const job = auditJobs.get(finishMatch[1]);
+    if (!job) {
+      res.writeHead(404).end();
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const cmd = { type: 'finish', findings: body.findings, notes: body.notes };
+      if (job.commandResolver) job.commandResolver(cmd);
+      else job.pendingCommand = cmd;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  const abortMatch = url.pathname.match(/^\/audit\/([^/]+)\/abort$/);
+  if (abortMatch && req.method === 'POST') {
+    const job = auditJobs.get(abortMatch[1]);
+    if (job?.abort) job.abort();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: Boolean(job) }));
+    return;
+  }
+
+  const statusMatch = url.pathname.match(/^\/audit\/([^/]+)$/);
+  if (statusMatch && req.method === 'GET') {
+    const job = auditJobs.get(statusMatch[1]);
+    if (!job) {
+      res.writeHead(404).end();
+      return;
+    }
+    const publicState = {
+      jobId: job.jobId,
+      phase: job.phase,
+      ok: job.ok,
+      step: job.step,
+      statusCode: job.statusCode,
+      frame: job.frame,
+      snapshot: job.snapshot,
+      actionResults: job.actionResults,
+      logs: job.logs,
+      evidence: job.evidence,
+    };
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(publicState));
+    return;
+  }
+
+  res.writeHead(404).end();
+}).listen(4179, '0.0.0.0');

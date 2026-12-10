@@ -1,0 +1,27 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+dist-electron/
+dist-test/
+.output/
+.nitro/
+.tanstack/
+.vinxi/
+.oj-cache/
+
+# Local Environment, Data & Secrets
+.env
+.env.*
+.data/
+*.log
+security_audit.breaker
+
+# Dummy Targets, QA Fixtures & Previous Experiments
+aethermart-qa/
+targets/
+vibekiller-landing/
+motion.md/
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db

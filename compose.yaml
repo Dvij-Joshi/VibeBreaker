@@ -1,0 +1,9 @@
+services:
+  browser-check:
+    build:
+      context: .
+      dockerfile: browser-check/Dockerfile
+    ports:
+      - "127.0.0.1:4179:4179"
+    init: true
+    shm_size: 256mb

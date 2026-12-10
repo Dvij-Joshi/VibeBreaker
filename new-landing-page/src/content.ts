@@ -1,0 +1,111 @@
+export type Agent = { n: string; t: string; d: string; err: string; x: number; y: number; sx: string; sy: string; sr: string; items: string[]; log: string[] };
+
+// Hero graph: x/y are % positions; sx/sy/sr are where each node starts as a production error.
+export const agents: Agent[] = [
+  { n: "01", t: "Recon", d: "Maps your app's surface", err: "500 · /api/orders crashed", x: 8, y: 30, sx: "18vw", sy: "-34vh", sr: "-8deg",
+    items: ["API endpoints", "Routes & forms", "Auth boundaries", "OpenAPI + browser discovery"], log: ["GET /openapi.json  200", "found 42 routes · 7 forms", "auth boundary: /admin/*"] },
+  { n: "02", t: "Test Designer", d: "Turns the map into a plan", err: "/admin reachable without auth", x: 30, y: 70, sx: "40vw", sy: "-48vh", sr: "6deg",
+    items: ["Scenarios by category", "Expected behavior", "Verification criteria"], log: ["drafted 64 test cases", "categories: api · browser · chaos"] },
+  { n: "03", t: "Human Review", d: "You approve before anything runs", err: "Token leaked in localStorage", x: 50, y: 22, sx: "-30vw", sy: "8vh", sr: "-5deg",
+    items: ["Inspect cases", "Remove scenarios", "Request revisions", "Approve plan"], log: ["awaiting approval…", "✓ 58 approved · 6 removed"] },
+  { n: "04", t: "Executors", d: "API · Browser · Chaos", err: "payments-db timeout · 30s", x: 70, y: 70, sx: "-46vw", sy: "-40vh", sr: "9deg",
+    items: ["API validation & load", "Isolated Chromium", "Bounded fault simulation"], log: ["api: 212 req · p95 180ms", "browser: cookie flags checked", "chaos: +400ms latency on redis"] },
+  { n: "05", t: "Analyst", d: "Separates real bugs from noise", err: "CORS * on /api/user", x: 90, y: 30, sx: "-12vw", sy: "28vh", sr: "-10deg",
+    items: ["Correlates metrics", "Flags false positives", "Root-cause hypotheses"], log: ["3 issues correlated", "2 marked infra noise"] },
+  { n: "06", t: "Reporter", d: "Evidence you can act on", err: "No rate limit on /login", x: 50, y: 84, sx: "-4vw", sy: "-82vh", sr: "4deg",
+    items: ["Severity & confidence", "Remediation", "Run-vs-run diff"], log: ["report.md · report.json · report.pdf", "regressions: 0 · fixed: 4"] },
+];
+
+export const noise = [
+  ["Uncaught TypeError: cannot read 'user'", 6, 12], ["502 Bad Gateway", 74, 8], ["SQLSTATE[42601] syntax error", 58, 40],
+  ["ECONNRESET redis:6379", 14, 62], ["Session cookie missing HttpOnly", 70, 52], ["PROD DOWN · 37 alerts", 36, 4],
+  ["Unvalidated redirect → evil.example", 4, 86], ["Dependency CVE · severity high", 62, 84], ["Rate limit exceeded · 429", 82, 26],
+  ["Stack trace exposed to client", 28, 46],
+] as const;
+
+export const proof = ["Bring your own models", "Built-in safety controls", "Evidence-based findings"];
+
+export const problems = [
+  { t: "Runtime, not just static", d: "See how your app actually behaves, not only what the code says." },
+  { t: "Browser-level visibility", d: "Storage, sessions and DOM inspected in isolated Chromium." },
+  { t: "Less noise", d: "Infra hiccups are kept apart from real application findings." },
+];
+
+export const deep = [
+  { tag: "Browser inspection", t: "See your app through the browser's eyes.", items: ["Playwright + DevTools Protocol", "Cookie & storage inspection", "Live viewport stream"], code: "cookie session  HttpOnly ✓  Secure ✓  SameSite=Lax" },
+  { tag: "Developer control", t: "Automation without losing control.", items: ["Editable plans", "Per-scenario approval", "Full history"], code: "plan v3 · 58/64 approved · awaiting you" },
+  { tag: "Manifest reconciliation", t: "Docs that match reality.", items: ["security_audit.breaker (YAML)", "Expected vs observed", "Prompts for Cursor, Claude Code, Windsurf"], code: "/admin  expected: auth  observed: auth ✓" },
+  { tag: "Bounded chaos", t: "What happens when dependencies fail?", items: ["Latency & outages via Toxiproxy", "Fault windows", "Auto rollback"], code: "redis +400ms · 60s window · recovered ✓" },
+  { tag: "Findings & history", t: "Sessions become improvements.", items: ["Severity + confidence", "Run-to-run diff", "Markdown · JSON · PDF"], code: "run #14 vs #13  fixed 4  new 0" },
+];
+
+export const safety = ["Target allowlist", "Emergency stop", "Request limits", "Dry-run mode", "Isolated browser", "Secrets redacted"];
+
+export const providers = ["Groq", "Anthropic", "OpenAI-compatible", "Ollama", "vLLM"];
+
+export const faq = [
+  { q: "Does it upload my code or reports?", a: "No. Everything runs and is stored locally. It only talks to the targets and model providers you configure." },
+  { q: "Do I need a security manifest?", a: "No, it's optional. Discovery finds routes and endpoints on its own." },
+  { q: "Why does browser testing use Docker?", a: "To keep automated sessions isolated from your own desktop browser." },
+  { q: "Can it hit production by accident?", a: "It only tests hosts and ports on your allowlist, and redirects are checked against it." },
+  { q: "Which models are supported?", a: "Groq, Anthropic, OpenAI-compatible endpoints, Ollama and vLLM — a different model per agent if you like." },
+  { q: "Is it a replacement for security tools?", a: "No. It complements established tools with one transparent multi-agent workflow." },
+];
+
+export const landing = {
+  eyebrow: "LOCAL-FIRST / MULTI-AGENT SECURITY",
+  headline: "Find the cracks.",
+  headlineEnd: "Before they find you.",
+  description: "Six agents. One clear view of your application's security. On your machine. Under your control.",
+  introTitle: "Something slipped through.",
+  introFixed: "Let’s put things in order.",
+  architectureTitle: "Different minds.\nOne mission.",
+  capabilitiesTitle: "Not just a finding.\nThe whole picture.",
+  safetyTitle: "Your app.\nYour rules.",
+  downloadTitle: "Break it here.\nNot out there.",
+  github: "https://github.com",
+};
+export const stages = ["Discover", "Design", "Approve", "Execute", "Understand", "Report"];
+export const colophonRules = [
+  ["An engineering field guide", "Paper-grey, charcoal ink and warm yellow. No gradients, glass, or decorative card grids."],
+  ["Agents with character", "Each agent has its own geometric symbol. The workflow is a connected system, not a collection of boxes."],
+  ["Motion with a purpose", "Errors become agents in the opening. As you scroll, the workflow follows the hand-off from discovery to reporting."],
+  ["Always readable", "Real HTML, fluid typography and a complete, still page for visitors who prefer reduced motion."],
+];
+
+// Terms text supplied verbatim by the owner; "## " lines are section headings, "- " lines are list items.
+export const termsTitle = "Terms and Conditions — VibeKiller by Dvij";
+export const termsUpdated = "Last Updated: December 10, 2026";
+export const terms = `By downloading, installing, or running VibeKiller by Dvij (“VibeKiller”, “the Software”), you agree to be bound by these Terms and Conditions. If you do not agree, do not download or use the Software.
+## 1. Authorized Use Only (Strict Scope & Host Allowlist)
+VibeKiller is an autonomous security, browser inspection, and chaos engineering workbench designed exclusively for testing applications, APIs, and infrastructure that you own or have explicit written authorization to test (such as localhost, local Docker environments, or authorized staging servers).
+You agree that you will NOT use VibeKiller to:
+- Probe, fuzz, scrape, exploit, or inject latency/faults into any third-party website, API, or production system without prior written permission from the system owner.
+- Bypass rate limits, access controls, or anti-bot mechanisms on systems you do not control.
+- Conduct denial-of-service attacks, unauthorized data exfiltration, or any activity that violates applicable local, national, or international laws (including computer misuse and anti-hacking statutes).
+You are solely responsible for verifying that every target URL configured in your host allowlist is authorized for active testing.
+## 2. Nature of Automated Security & Chaos Testing
+VibeKiller executes real HTTP requests, headless Chrome DevTools Protocol (CDP) actions (including cookie, localStorage, and DOM inspection/manipulation), and bounded fault-injection tests (such as Toxiproxy latency spikes and simulated service resets).
+- Potential for Side Effects: Even when using Dry-Run planning, Human Approval Gates, or bounded fault caps, active testing can mutate test databases, trigger alerts, create test records, or temporarily degrade staging services.
+- User Responsibility: You are responsible for backing up data, isolating test databases, and reviewing proposed test cases at the Approval Gate before execution.
+## 3. Bring Your Own Model (BYOM) & Third-Party Providers
+VibeKiller operates locally on your machine with zero proprietary cloud gateway dependency. When you configure third-party or local LLM providers (such as Groq, Anthropic, OpenAI-compatible endpoints, or Ollama):
+- Your prompts, observed route schemas, redacted HTTP/DOM snippets, and agent traces may be transmitted directly to the endpoint you configure.
+- You are responsible for complying with your chosen AI provider’s terms of service, rate limits, billing, and data-privacy policies, as well as securing your own API keys.
+## 4. Local Artifacts, Redaction & Intellectual Property
+- Your Outputs: You retain full ownership of all audit reports (.md, .json), security_audit.breaker manifests, and evidence logs generated by VibeKiller on your machine.
+- Redaction Disclaimer: While VibeKiller includes automatic credential/token redaction patterns for generated exports, you are responsible for reviewing exported reports before sharing them externally to ensure no sensitive secrets, PII, or proprietary payloads remain.
+- Software Ownership: All rights, title, and interest in VibeKiller’s source code, branding, UI, and documentation remain with Dvij (unless otherwise licensed under an accompanying open-source or commercial license).
+## 5. No Security Guarantee (Disclaimer of Warranties)
+VibeKiller is provided “AS IS” and “AS AVAILABLE”, without warranty of any kind, express or implied, including merchantability, fitness for a particular purpose, or non-infringement.
+Passing a VibeKiller audit or achieving zero reported contradictions in security_audit.breaker does not guarantee that your application is free from vulnerabilities, zero-day exploits, or production outages.
+Automated agents (including LLM-assisted Recon, Designer, Browser Decision, Analyst, and Reporter roles) may produce false positives, miss edge cases, or fail to execute certain browser flows.
+## 6. Limitation of Liability
+To the maximum extent permitted by law, Dvij and any contributors shall not be liable for any direct, indirect, incidental, consequential, or special damages—including loss of data, revenue, uptime, or reputational harm—arising from:
+- Authorized or unauthorized use or misuse of VibeKiller against any target system;
+- Service disruptions caused by chaos fault injection, load tests, or browser automation;
+- Actions taken (or not taken) based on VibeKiller reports or remediation suggestions.
+## 7. Updates & Termination
+Features, default safety caps, and prompt pipelines may change in future releases. Your license to use VibeKiller terminates automatically if you breach Section 1 (Authorized Use Only), upon which you must cease all use and delete copies of the Software.
+## 8. Acceptance
+By clicking Download or launching VibeKiller by Dvij, you confirm that you have read these Terms and Conditions, hold proper authorization for every target you test, and accept full responsibility for your audit runs.`;
