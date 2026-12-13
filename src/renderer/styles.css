@@ -2222,6 +2222,20 @@ table tr:last-child td {
   margin-bottom: 12px;
 }
 
+.alert-warn {
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  margin-bottom: 12px;
+}
+
+.alert-warn span {
+  flex: 1 1 280px;
+}
+
 .alert-ok {
   border: 1px solid var(--safe-border);
   background: var(--safe-soft);

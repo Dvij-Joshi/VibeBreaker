@@ -318,6 +318,8 @@ export interface RunStartOptions {
   loadDurationSec?: number;
   skipLoad?: boolean;
   requireApproval?: boolean;
+  browserTestingOptIn?: boolean;
+  browserInternalsOptIn?: boolean;
 }
 
 export interface ExecutorContext {

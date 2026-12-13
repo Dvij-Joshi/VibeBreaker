@@ -122,7 +122,12 @@ export class RunOrchestrator {
 
     const settings = overrideSettings ?? (await this.store.getSettings());
     const dryRun = options.dryRun ?? settings.safety.dryRun;
-    const effectiveSafety = { ...settings.safety, dryRun };
+    const effectiveSafety = {
+      ...settings.safety,
+      dryRun,
+      browserTestingOptIn: options.browserTestingOptIn ?? settings.safety.browserTestingOptIn,
+      browserInternalsOptIn: options.browserInternalsOptIn ?? settings.safety.browserInternalsOptIn,
+    };
 
     // NFR-1: Validate target host against allowlist before any work begins
     assertUrlAllowed(options.targetUrl, effectiveSafety.allowlist);

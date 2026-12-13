@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage } from 'electron';
-import { connectStorefront, storefrontPort, storefrontSetup } from './storefront-docker.js';
+import { connectStorefront, ensureBrowserRunnerReady, storefrontPort, storefrontSetup } from './storefront-docker.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { HttpLLMClient } from '../core/llm.js';
@@ -196,6 +196,7 @@ app.whenReady().then(async () => {
     createDockerBrowserAdapter({
       llm: llmClient,
       getDecisionConfig: async () => (await store.getSettings()).agents.browser_decision,
+      ensureRunnerReady: (signal) => ensureBrowserRunnerReady(signal),
     })
   );
   orchestrator = new RunOrchestrator(store, llmClient);

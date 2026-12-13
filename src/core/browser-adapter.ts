@@ -109,6 +109,7 @@ export interface DockerBrowserAdapterOptions {
   maxWaitMs?: number;
   llm?: LLMClient;
   getDecisionConfig?: () => Promise<AgentLLMConfig> | AgentLLMConfig;
+  ensureRunnerReady?: (signal: AbortSignal) => Promise<string | void>;
 }
 
 export function createDockerBrowserAdapter(
@@ -120,6 +121,7 @@ export function createDockerBrowserAdapter(
   const maxWaitMs = options.maxWaitMs ?? 60_000;
   const llm = options.llm;
   const getDecisionConfig = options.getDecisionConfig;
+  const ensureRunnerReady = options.ensureRunnerReady;
 
   return {
     name: 'Docker Playwright Executor',
@@ -145,6 +147,7 @@ export function createDockerBrowserAdapter(
       }
       const interactive = Boolean(decisionCfg);
       const started = performance.now();
+      let activeRunnerUrl = runnerUrl;
       let jobId: string | null = null;
 
       const relayAbort = new AbortController();
@@ -173,7 +176,7 @@ export function createDockerBrowserAdapter(
             signal: relayAbort.signal,
           });
           const buf = Buffer.from(await upstreamRes.arrayBuffer());
-          await fetchImpl(`${runnerUrl}/audit/${encodeURIComponent(activeJobId)}/relay-response`, {
+          await fetchImpl(`${activeRunnerUrl}/audit/${encodeURIComponent(activeJobId)}/relay-response`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -187,7 +190,7 @@ export function createDockerBrowserAdapter(
         } catch (err) {
           if (relayAbort.signal.aborted || ctx.signal.aborted) return;
           const detail = describeFetchError(err, req.url);
-          await fetchImpl(`${runnerUrl}/audit/${encodeURIComponent(activeJobId)}/relay-response`, {
+          await fetchImpl(`${activeRunnerUrl}/audit/${encodeURIComponent(activeJobId)}/relay-response`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ reqId: req.reqId, error: detail }),
@@ -200,7 +203,7 @@ export function createDockerBrowserAdapter(
           let nextRes: Response;
           try {
             nextRes = await fetchImpl(
-              `${runnerUrl}/audit/${encodeURIComponent(activeJobId)}/relay-next`,
+              `${activeRunnerUrl}/audit/${encodeURIComponent(activeJobId)}/relay-next`,
               { signal: relayAbort.signal }
             );
           } catch {
@@ -219,13 +222,31 @@ export function createDockerBrowserAdapter(
       };
 
       try {
+        if (ensureRunnerReady) {
+          const waitNotice = setTimeout(() => {
+            emitLog(
+              'info',
+              'Starting Docker Chromium container',
+              'Waiting for isolated Playwright Chromium runner to finish starting...'
+            );
+          }, 350);
+          try {
+            const resolvedUrl = await ensureRunnerReady(ctx.signal);
+            if (typeof resolvedUrl === 'string' && resolvedUrl.trim()) {
+              activeRunnerUrl = resolvedUrl.trim().replace(/\/+$/, '');
+            }
+          } finally {
+            clearTimeout(waitNotice);
+          }
+        }
+
         emitLog(
           'info',
           `Submitting ${tc.id} (${tc.type})`,
           `Target ${parsedTarget.origin}${relayMode ? ' via outbound host relay (no firewall listener)' : ''}`
         );
 
-        const startRes = await fetchImpl(`${runnerUrl}/audit`, {
+        const startRes = await fetchImpl(`${activeRunnerUrl}/audit`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -278,7 +299,7 @@ export function createDockerBrowserAdapter(
         while (finalState.phase === 'running' || finalState.phase === 'awaiting_actions') {
           if (ctx.signal.aborted) throw new KillSwitchTriggeredError();
           if (Date.now() > deadline) {
-            await fetchImpl(`${runnerUrl}/audit/${encodeURIComponent(jobId)}/abort`, {
+            await fetchImpl(`${activeRunnerUrl}/audit/${encodeURIComponent(jobId)}/abort`, {
               method: 'POST',
             }).catch(() => {});
             throw new Error(`Timed out waiting for Docker browser job ${jobId}`);
@@ -288,7 +309,7 @@ export function createDockerBrowserAdapter(
             throw new KillSwitchTriggeredError();
           });
 
-          const pollRes = await fetchImpl(`${runnerUrl}/audit/${encodeURIComponent(jobId)}`, {
+          const pollRes = await fetchImpl(`${activeRunnerUrl}/audit/${encodeURIComponent(jobId)}`, {
             signal: ctx.signal,
           });
           if (!pollRes.ok) {
@@ -333,7 +354,7 @@ export function createDockerBrowserAdapter(
                 deadline = Date.now() + maxWaitMs;
                 const actions = filterBrowserActionsForScope(tc, plan.actions).slice(0, 8);
                 if (actions.length > 0) {
-                  await fetchImpl(`${runnerUrl}/audit/${encodeURIComponent(jobId)}/actions`, {
+                  await fetchImpl(`${activeRunnerUrl}/audit/${encodeURIComponent(jobId)}/actions`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ actions }),
@@ -367,7 +388,7 @@ export function createDockerBrowserAdapter(
                 deadline = Date.now() + maxWaitMs;
                 const moreActions = filterBrowserActionsForScope(tc, verdict.moreActions).slice(0, 4);
                 if (allowMore && !verdict.done && moreActions.length > 0) {
-                  await fetchImpl(`${runnerUrl}/audit/${encodeURIComponent(jobId)}/actions`, {
+                  await fetchImpl(`${activeRunnerUrl}/audit/${encodeURIComponent(jobId)}/actions`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ actions: moreActions }),
@@ -385,7 +406,7 @@ export function createDockerBrowserAdapter(
               emitLog('warn', 'Browser Decision fallback', `${msg}; using deterministic Chromium checks`);
             }
             deadline = Date.now() + maxWaitMs;
-            await fetchImpl(`${runnerUrl}/audit/${encodeURIComponent(jobId)}/finish`, {
+            await fetchImpl(`${activeRunnerUrl}/audit/${encodeURIComponent(jobId)}/finish`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ findings: finishFindings, notes: finishNotes }),
@@ -452,17 +473,17 @@ export function createDockerBrowserAdapter(
         relayAbort.abort();
         if (err instanceof KillSwitchTriggeredError || ctx.signal.aborted) {
           if (jobId) {
-            await fetchImpl(`${runnerUrl}/audit/${encodeURIComponent(jobId)}/abort`, {
+            await fetchImpl(`${activeRunnerUrl}/audit/${encodeURIComponent(jobId)}/abort`, {
               method: 'POST',
             }).catch(() => {});
           }
           throw new KillSwitchTriggeredError();
         }
-        const detail = describeFetchError(err, runnerUrl);
+        const detail = describeFetchError(err, activeRunnerUrl);
         emitLog(
           'error',
           'Docker Browser Executor failed',
-          `${detail}. Ensure container is running via "docker compose up --build -d".`
+          `${detail}. Check Docker Desktop is running or review Browser Diagnostics.`
         );
         return {
           testCaseId: tc.id,
@@ -470,7 +491,7 @@ export function createDockerBrowserAdapter(
           executor: this.name,
           type: tc.type,
           ok: false,
-          summary: `Docker Browser Executor failed (${runnerUrl}): ${detail}. Ensure container is running via "docker compose up --build -d".`,
+          summary: `Docker Browser Executor failed (${activeRunnerUrl}): ${detail}. Check Docker Desktop is running or review Browser Diagnostics.`,
           latencyMs: Number((performance.now() - started).toFixed(1)),
           evidenceKeys: [],
           timestamp: new Date().toISOString(),

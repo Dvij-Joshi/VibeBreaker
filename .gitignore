@@ -3,7 +3,8 @@ node_modules/
 dist/
 dist-electron/
 dist-test/
-release/
+release/*
+!release/vibebreaker_explainer_v3.mp4
 release-docker-setup/
 .output/
 .nitro/

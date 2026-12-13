@@ -164,6 +164,8 @@ export function App() {
   const [showIdePrompt, setShowIdePrompt] = useState(false);
   const [idePromptCopied, setIdePromptCopied] = useState(false);
   const [dryRunOverride, setDryRunOverride] = useState(false);
+  const [browserTesting, setBrowserTesting] = useState(false);
+  const [browserInternals, setBrowserInternals] = useState(false);
   const [loadRps, setLoadRps] = useState(60);
   const [loadDurationSec, setLoadDurationSec] = useState(3);
   const [skipLoad, setSkipLoad] = useState(false);
@@ -194,6 +196,8 @@ export function App() {
     ]);
     setSettings(loadedSettings);
     setDryRunOverride(loadedSettings.safety.dryRun);
+    setBrowserTesting(loadedSettings.safety.browserTestingOptIn);
+    setBrowserInternals(loadedSettings.safety.browserInternalsOptIn);
     setRuns(loadedRuns);
     setProjects(loadedProjects);
     if (loadedProjects.length > 0 && projects.length === 0) {
@@ -301,6 +305,16 @@ export function App() {
   );
   const latestBrowserFrame =
     showingMonitorRun && !monitorCleared ? bufferedBrowserFrame : null;
+  const browserSkippedOptIn = useMemo(
+    () =>
+      browserLogs.some(
+        (e) =>
+          e.data?.skippedReason === 'opt_in_required' ||
+          e.data?.skippedReason === 'browser_internals_opt_in_required' ||
+          /opt-in is disabled/i.test(e.message ?? '')
+      ),
+    [browserLogs]
+  );
   const recentError = events.find((event) => event.kind === 'error');
   const monitorError =
     monitorStatus === 'failed'
@@ -321,6 +335,76 @@ export function App() {
       </div>
     );
   }
+
+  const updateBrowserOptIns = async (patch: {
+    browserTestingOptIn?: boolean;
+    browserInternalsOptIn?: boolean;
+  }) => {
+    const nextTesting =
+      patch.browserTestingOptIn ?? (patch.browserInternalsOptIn ? true : browserTesting);
+    const nextInternals =
+      patch.browserInternalsOptIn ?? (nextTesting ? browserInternals : false);
+    setBrowserTesting(nextTesting);
+    setBrowserInternals(nextInternals);
+    if (!api || !settings) return;
+    try {
+      const nextSettings: AppSettings = {
+        ...settings,
+        safety: {
+          ...settings.safety,
+          browserTestingOptIn: nextTesting,
+          browserInternalsOptIn: nextInternals,
+        },
+      };
+      await api.saveSettings(nextSettings);
+      setSettings(nextSettings);
+    } catch (err) {
+      setErrorMsg(
+        `Could not save browser opt-in setting. ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  };
+
+  const parseHttpHost = (rawUrl: string): { host: string; hostname: string } | null => {
+    try {
+      const u = new URL(rawUrl.trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      return { host: u.host.toLowerCase(), hostname: u.hostname.toLowerCase() };
+    } catch {
+      return null;
+    }
+  };
+
+  const isHostInAllowlist = (rawUrl: string, allowlist: string[] | undefined): boolean => {
+    const target = parseHttpHost(rawUrl);
+    if (!target || !allowlist?.length) return false;
+    return allowlist.some((entry) => {
+      const clean = entry.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
+      if (!clean) return false;
+      return clean.includes(':') ? target.host === clean : target.hostname === clean;
+    });
+  };
+
+  const authorizeTargetHost = async (rawUrl: string) => {
+    const target = parseHttpHost(rawUrl);
+    if (!target || !api || !settings) return;
+    if (isHostInAllowlist(rawUrl, settings.safety.allowlist)) return;
+    try {
+      const nextSettings: AppSettings = {
+        ...settings,
+        safety: {
+          ...settings.safety,
+          allowlist: [...settings.safety.allowlist, target.host],
+        },
+      };
+      await api.saveSettings(nextSettings);
+      setSettings(nextSettings);
+    } catch (err) {
+      setErrorMsg(
+        `Could not update target host allowlist. ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  };
 
   const launchAudit = async (override?: {
     projectId?: string;
@@ -348,6 +432,8 @@ export function App() {
         targetUrl: (override?.targetUrl ?? targetUrl).trim(),
         manifestYaml: (override ? override.manifestYaml : manifestYaml)?.trim() || undefined,
         dryRun: dryRunOverride,
+        browserTestingOptIn: browserTesting,
+        browserInternalsOptIn: browserInternals,
         loadRps: override?.loadRps ?? loadRps,
         loadDurationSec: override?.loadDurationSec ?? loadDurationSec,
         skipLoad,
@@ -461,6 +547,17 @@ export function App() {
   const filteredQueue = (activeRun?.testCases ?? []).filter(
     (tc) => queueFilter === 'all' || tc.type === queueFilter
   );
+
+  const runnerTargetHost = parseHttpHost(targetUrl);
+  const runnerHostAllowlisted = isHostInAllowlist(targetUrl, settings?.safety.allowlist);
+  const isAgentReady = (role: keyof AppSettings['agents']) => {
+    const cfg = settings?.agents[role];
+    return Boolean(cfg?.model?.trim() && (cfg.provider === 'local' || cfg.apiKey?.trim()));
+  };
+  const missingCoreAgents = settings
+    ? (['recon', 'designer', 'analyst', 'reporter'] as const).some((r) => !isAgentReady(r))
+    : false;
+  const browserDecisionReady = settings ? isAgentReady('browser_decision') : true;
 
   const navItems: Array<{ id: Tab; label: string; badge?: number }> = [
     { id: 'home', label: 'Home Projects', badge: projects.length },
@@ -610,9 +707,12 @@ export function App() {
                       loadDurationSec: proj.defaultLoadDurationSec,
                     });
                   }}
-                  onSaveProject={async (proj) => {
+                  onSaveProject={async (proj, authorizeHost) => {
                     const updated = await api.saveProject(proj);
                     setProjects(updated);
+                    if (authorizeHost) {
+                      await authorizeTargetHost(proj.targetUrl);
+                    }
                   }}
                   onDeleteProject={async (id) => {
                     const updated = await api.deleteProject(id);
@@ -750,6 +850,26 @@ export function App() {
                         <label className="checkbox-row">
                           <input
                             type="checkbox"
+                            checked={browserTesting}
+                            onChange={(e) =>
+                              void updateBrowserOptIns({ browserTestingOptIn: e.target.checked })
+                            }
+                          />
+                          Browser Security Probes (Chromium Preview)
+                        </label>
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={browserInternals}
+                            onChange={(e) =>
+                              void updateBrowserOptIns({ browserInternalsOptIn: e.target.checked })
+                            }
+                          />
+                          DevTools Storage, Cookie &amp; DOM Tampering
+                        </label>
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
                             checked={skipLoad}
                             onChange={(e) => setSkipLoad(e.target.checked)}
                           />
@@ -764,6 +884,65 @@ export function App() {
                           Review &amp; Approve Plan Before Execution
                         </label>
                       </div>
+
+                      {!dryRunOverride && (!browserTesting || !browserInternals) && (
+                        <div className="alert-warn row between gap-sm wrap">
+                          <span>
+                            {!browserTesting
+                              ? 'Browser security & DevTools tests will be skipped (no Chromium preview or Browser Findings) until Browser Security Probes is enabled.'
+                              : 'DevTools storage, cookie & localStorage tampering probes will be skipped until DevTools Tampering is enabled.'}
+                          </span>
+                          <button
+                            type="button"
+                            className="ghost-btn small"
+                            onClick={() =>
+                              void updateBrowserOptIns({
+                                browserTestingOptIn: true,
+                                browserInternalsOptIn: true,
+                              })
+                            }
+                          >
+                            Enable Browser &amp; DevTools
+                          </button>
+                        </div>
+                      )}
+
+                      {missingCoreAgents && (
+                        <div className="alert-warn row between gap-sm wrap">
+                          <span>
+                            Agent credentials required: configure Recon, Designer, Analyst, and Reporter in Settings before launching an audit.
+                          </span>
+                          <button type="button" className="ghost-btn small" onClick={() => setTab('settings')}>
+                            Open Settings
+                          </button>
+                        </div>
+                      )}
+
+                      {!dryRunOverride && settings && runnerTargetHost && !runnerHostAllowlisted && (
+                        <div className="alert-warn row between gap-sm wrap">
+                          <span>
+                            Host <code>{runnerTargetHost.host}</code> is not yet authorized in the Target Allowlist (NFR-1).
+                          </span>
+                          <button
+                            type="button"
+                            className="ghost-btn small"
+                            onClick={() => void authorizeTargetHost(targetUrl)}
+                          >
+                            Authorize {runnerTargetHost.host}
+                          </button>
+                        </div>
+                      )}
+
+                      {!missingCoreAgents && settings && browserTesting && !browserDecisionReady && (
+                        <div className="alert-warn row between gap-sm wrap">
+                          <span>
+                            Browser Decision Agent has no model/API key yet — deterministic Chromium checks will run, or configure it in Settings for adaptive AI DevTools probing.
+                          </span>
+                          <button type="button" className="ghost-btn small" onClick={() => setTab('settings')}>
+                            Configure Browser Agent
+                          </button>
+                        </div>
+                      )}
 
                       <div className="field" style={{ marginBottom: 0 }}>
                         <div className="row between wrap gap-xs mb-xs">
@@ -1412,9 +1591,11 @@ export function App() {
                               </div>
                               <div className="bw-crosshair" aria-hidden="true">+</div>
                               <div className="bw-note mono tiny">
-                                {monitorStatus === 'running'
-                                  ? 'CDP LINKING // WAITING FOR FIRST JPEG FRAME'
-                                  : 'SESSION BOUNDARY // READY FOR STORAGE & DOM PROBES'}
+                                {browserSkippedOptIn || (showingMonitorRun && !browserTesting)
+                                  ? 'OPT-IN DISABLED // ENABLE BROWSER & DEVTOOLS IN AUDIT RUNNER'
+                                  : monitorStatus === 'running'
+                                    ? 'CDP LINKING // WAITING FOR FIRST JPEG FRAME'
+                                    : 'SESSION BOUNDARY // READY FOR STORAGE & DOM PROBES'}
                               </div>
                             </div>
                             <div className="bw-foot mono tiny">

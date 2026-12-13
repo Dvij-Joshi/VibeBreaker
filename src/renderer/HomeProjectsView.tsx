@@ -25,7 +25,7 @@ interface Props {
   running: boolean;
   onSelectProject: (project: TargetProject, goToRunner?: boolean) => void;
   onQuickRun: (project: TargetProject) => void;
-  onSaveProject: (project: TargetProject) => Promise<void>;
+  onSaveProject: (project: TargetProject, authorizeHost?: boolean) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onReorderProjects: (orderedIds: string[]) => Promise<void>;
   onPickManifest: () => Promise<{ fileName: string; content: string } | null>;
@@ -81,6 +81,7 @@ export function HomeProjectsView({
   const [tagFilter, setTagFilter] = useState('all');
   const [layout, setLayout] = useState<'grid' | 'list'>('grid');
   const [editing, setEditing] = useState<TargetProject | null>(null);
+  const [authorizeHostOnSave, setAuthorizeHostOnSave] = useState(true);
   const [dragId, setDragId] = useState<string | null>(null);
 
   const tags = useMemo(
@@ -152,7 +153,10 @@ export function HomeProjectsView({
         <motion.button
           whileTap={{ scale: 0.97 }}
           className="btn btn-dark"
-          onClick={() => setEditing(emptyDraft())}
+          onClick={() => {
+            setAuthorizeHostOnSave(true);
+            setEditing(emptyDraft());
+          }}
         >
           <PlusIcon size={15} />
           New Project
@@ -352,7 +356,7 @@ export function HomeProjectsView({
                     >
                       {isSelected ? 'Selected' : 'Select'}
                     </button>
-                    <button className="btn" onClick={() => setEditing({ ...proj })}>
+                    <button className="btn" onClick={() => { setAuthorizeHostOnSave(true); setEditing({ ...proj }); }}>
                       Edit
                     </button>
                     <button
@@ -538,7 +542,7 @@ export function HomeProjectsView({
               </div>
 
               <div className="field">
-                <label>Target Base URL (Include host in Settings Allowlist)</label>
+                <label>Target Base URL</label>
                 <input
                   type="text"
                   value={editing.targetUrl}
@@ -610,14 +614,24 @@ export function HomeProjectsView({
               </div>
 
               <div className="row" style={{ justifyContent: 'space-between', marginTop: 6 }}>
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={editing.pinned}
-                    onChange={(e) => setEditing({ ...editing, pinned: e.target.checked })}
-                  />
-                  Pin to top of workspace
-                </label>
+                <div className="row wrap" style={{ gap: 14 }}>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={editing.pinned}
+                      onChange={(e) => setEditing({ ...editing, pinned: e.target.checked })}
+                    />
+                    Pin to top of workspace
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={authorizeHostOnSave}
+                      onChange={(e) => setAuthorizeHostOnSave(e.target.checked)}
+                    />
+                    Authorize host in Allowlist (NFR-1)
+                  </label>
+                </div>
 
                 <div className="row">
                   <button className="btn" onClick={() => setEditing(null)}>
@@ -628,11 +642,14 @@ export function HomeProjectsView({
                     className="btn btn-primary"
                     disabled={!editing.name.trim() || !editing.targetUrl.trim()}
                     onClick={async () => {
-                      await onSaveProject({
-                        ...editing,
-                        name: editing.name.trim(),
-                        targetUrl: editing.targetUrl.trim(),
-                      });
+                      await onSaveProject(
+                        {
+                          ...editing,
+                          name: editing.name.trim(),
+                          targetUrl: editing.targetUrl.trim(),
+                        },
+                        authorizeHostOnSave
+                      );
                       setEditing(null);
                     }}
                   >

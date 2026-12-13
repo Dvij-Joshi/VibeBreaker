@@ -236,8 +236,20 @@ test('NFR-5 & NFR-12: Browser slot respects opt-in gates and plugs external adap
     guardedFetch: fetch,
   });
 
-  const resNoOpt = await slot.execute(tc, makeCtx());
+  assert.equal(baseSafety.browserTestingOptIn, true);
+  assert.equal(baseSafety.browserInternalsOptIn, true);
+
+  const resNoOpt = await slot.execute(
+    tc,
+    makeCtx({ ...baseSafety, browserTestingOptIn: false, browserInternalsOptIn: false })
+  );
   assert.equal(resNoOpt.skippedReason, 'opt_in_required');
+
+  const resInternalsDisabled = await slot.execute(
+    tc,
+    makeCtx({ ...baseSafety, browserTestingOptIn: true, browserInternalsOptIn: false })
+  );
+  assert.equal(resInternalsDisabled.skippedReason, 'browser_internals_opt_in_required');
 
   const resAwaiting = await slot.execute(
     tc,
@@ -1559,4 +1571,255 @@ test('RunOrchestrator approval gate pauses after test design, applies Designer r
   } finally {
     srv.close();
   }
+});
+
+test('RunOrchestrator.startRun defaults browser opt-ins on fresh installs and honors per-run overrides both ways', async () => {
+  const srv = createReferenceServer();
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+  const targetUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-optin-'));
+  const store = new DataStore(tmpDir);
+  await store.init();
+  const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+  assert.equal(settings.safety.browserTestingOptIn, true);
+  assert.equal(settings.safety.browserInternalsOptIn, true);
+
+  const llm: LLMClient = {
+    async complete(role) {
+      if (role === 'designer') {
+        return JSON.stringify({
+          testCases: [
+            {
+              type: 'ui_security',
+              platform: 'web',
+              target: 'GET /',
+              hypothesis: 'DOM XSS check',
+              expected_safe_behavior: 'Input is escaped',
+              steps: ['Open /'],
+              params: { path: '/' },
+            },
+            {
+              type: 'browser_internals',
+              platform: 'web',
+              target: 'localStorage',
+              hypothesis: 'Storage tampering check',
+              expected_safe_behavior: 'Server validates role',
+              steps: ['Inspect localStorage'],
+              params: { path: '/' },
+            },
+          ],
+        });
+      }
+      if (role === 'analyst') return JSON.stringify({ findings: [], followUpRequests: [] });
+      if (role === 'reporter') return JSON.stringify({ chaosRecoverySummary: 'Opt-in override test.' });
+      return JSON.stringify({ routes: [], authBoundaries: [], inferredDbModels: [] });
+    },
+    async testConnectivity(role: AgentRole) {
+      return { role, ok: true, latencyMs: 1, message: 'ok' };
+    },
+  };
+
+  try {
+    const orchestrator = new RunOrchestrator(store, llm);
+
+    // Fresh-install defaults run browser & DevTools cases automatically
+    const runDefaultEnabled = await orchestrator.startRun(
+      { targetUrl, skipLoad: true, requireApproval: false },
+      () => {},
+      settings
+    );
+    assert.equal(
+      runDefaultEnabled.results.find((r) => r.type === 'ui_security')?.skippedReason,
+      'awaiting_browser_agent'
+    );
+    assert.equal(
+      runDefaultEnabled.results.find((r) => r.type === 'browser_internals')?.skippedReason,
+      'awaiting_browser_agent'
+    );
+
+    // Explicit per-run disable skips cleanly
+    const runDisabledOverride = await orchestrator.startRun(
+      {
+        targetUrl,
+        skipLoad: true,
+        requireApproval: false,
+        browserTestingOptIn: false,
+        browserInternalsOptIn: false,
+      },
+      () => {},
+      settings
+    );
+    assert.equal(
+      runDisabledOverride.results.find((r) => r.type === 'ui_security')?.skippedReason,
+      'opt_in_required'
+    );
+    assert.equal(
+      runDisabledOverride.results.find((r) => r.type === 'browser_internals')?.skippedReason,
+      'opt_in_required'
+    );
+
+    // Existing saved opt-out settings can still be overridden per run to true
+    const legacySettings = {
+      ...settings,
+      safety: { ...settings.safety, browserTestingOptIn: false, browserInternalsOptIn: false },
+    };
+    const runWithOverride = await orchestrator.startRun(
+      {
+        targetUrl,
+        skipLoad: true,
+        requireApproval: false,
+        browserTestingOptIn: true,
+        browserInternalsOptIn: true,
+      },
+      () => {},
+      legacySettings
+    );
+    assert.equal(
+      runWithOverride.results.find((r) => r.type === 'ui_security')?.skippedReason,
+      'awaiting_browser_agent'
+    );
+    assert.equal(
+      runWithOverride.results.find((r) => r.type === 'browser_internals')?.skippedReason,
+      'awaiting_browser_agent'
+    );
+  } finally {
+    srv.close();
+  }
+});
+
+test('DockerBrowserAdapter awaits ensureRunnerReady and uses resolved runner URL', async () => {
+  let ensureCalls = 0;
+  let hitAudit = false;
+
+  const runnerSrv = http.createServer((req, res) => {
+    const url = req.url ?? '/';
+    if (req.method === 'POST' && url === '/audit') {
+      hitAudit = true;
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: 'job_ready' }));
+      return;
+    }
+    if (req.method === 'GET' && url === '/audit/job_ready') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: 'job_ready', phase: 'passed', ok: true, step: 'Ready' }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => runnerSrv.listen(0, '127.0.0.1', r));
+  const port = (runnerSrv.address() as { port: number }).port;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-ready-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    const settings = makeConfiguredSettings(['127.0.0.1:4020']);
+    const adapter = createDockerBrowserAdapter({
+      runnerBaseUrl: 'http://127.0.0.1:1',
+      pollIntervalMs: 15,
+      ensureRunnerReady: async () => {
+        ensureCalls += 1;
+        return `http://127.0.0.1:${port}`;
+      },
+    });
+    const res = await adapter.execute(
+      {
+        id: 'tc_ready_1',
+        runId: 'r_ready',
+        type: 'ui_security',
+        platform: 'web',
+        target: 'GET /',
+        hypothesis: 'check ready hook',
+        expected_safe_behavior: 'ok',
+        steps: ['open'],
+        lineage: { source: 'recon', refId: '1' },
+        status: 'queued',
+        createdAt: new Date().toISOString(),
+      },
+      {
+        runId: 'r_ready',
+        targetBaseUrl: 'http://127.0.0.1:4020',
+        dryRun: false,
+        safety: settings.safety,
+        signal: new AbortController().signal,
+        emit: () => {},
+        saveArtifact: (h, c, e) => store.saveArtifact(h, c, e),
+        guardedFetch: fetch,
+      }
+    );
+    assert.equal(ensureCalls, 1);
+    assert.equal(hitAudit, true);
+    assert.equal(res.ok, true);
+  } finally {
+    runnerSrv.close();
+  }
+});
+
+test('HttpLLMClient caches Groq jsonMode rejection across calls and separates pacing waits from 429 retries', async () => {
+  const seenResponseFormats: Array<boolean> = [];
+  let reqCount = 0;
+
+  const client = new HttpLLMClient(
+    (async (_url, init) => {
+      reqCount += 1;
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const hasJsonFormat = Boolean(body.response_format);
+      seenResponseFormats.push(hasJsonFormat);
+
+      if (hasJsonFormat) {
+        return new Response(
+          JSON.stringify({
+            error: { message: 'Failed to validate JSON', code: 'json_validate_failed' },
+            usage: { total_tokens: 400 },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (reqCount <= 3) {
+        return new Response('{"error":"rate_limit_exceeded"}', {
+          status: 429,
+          headers: { 'retry-after': '1' },
+        });
+      }
+
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"routes":[{"method":"GET","path":"/ok"}]}' } }],
+          usage: { total_tokens: 500 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch,
+    async () => ({ requestsPerMinute: 30, tokensPerMinute: 8000 })
+  );
+
+  const groqCfg: AgentLLMConfig = {
+    provider: 'groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    apiKey: 'gsk_retry_test_key',
+    model: 'openai/gpt-oss-120b',
+    temperature: 0.2,
+    maxTokens: 1024,
+  };
+
+  const first = await callAgentJson<{ routes: Array<{ method: string; path: string }> }>(
+    client,
+    'analyst',
+    groqCfg,
+    'Return strict JSON',
+    'Analyze findings'
+  );
+  assert.equal(first.routes[0].path, '/ok');
+  assert.deepEqual(seenResponseFormats, [true, false, false, false]);
+
+  const second = await callAgentJson<{ routes: Array<{ method: string; path: string }> }>(
+    client,
+    'reporter',
+    groqCfg,
+    'Return strict JSON',
+    'Summarize findings'
+  );
+  assert.equal(second.routes[0].path, '/ok');
+  assert.deepEqual(seenResponseFormats, [true, false, false, false, false]);
 });

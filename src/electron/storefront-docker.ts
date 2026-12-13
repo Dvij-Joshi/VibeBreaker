@@ -54,12 +54,10 @@ async function connect() {
     }
     return;
   }
-  for (const port of [4179, 4180]) {
-    if (await available(port)) {
-      storefrontPort = port;
-      message = 'Container connected.';
-      return;
-    }
+  if (await available(4179)) {
+    storefrontPort = 4179;
+    message = 'Container connected.';
+    return;
   }
   try {
     await exec(docker, ['info', '--format', '{{.ServerVersion}}'], { windowsHide: true, timeout: 12000 });
@@ -69,10 +67,10 @@ async function connect() {
   }
   message = 'Starting headless Chromium container (first build may take several minutes)…';
   const cwd = app.isPackaged ? path.join(process.resourcesPath, 'storefront') : app.getAppPath();
-  await exec(docker, ['compose', '-p', 'vibebreaker-browser', '-f', 'compose.yaml', 'up', '-d'],
+  await exec(docker, ['compose', '-p', 'vibebreaker-browser', '-f', 'compose.yaml', 'up', '-d', '--build'],
     { cwd, windowsHide: true, timeout: 900000, maxBuffer: 8 * 1024 * 1024 });
   storefrontPort = 4179;
-  for (let attempt = 0; attempt < 30; attempt++) {
+  for (let attempt = 0; attempt < 60; attempt++) {
     if (await available(storefrontPort)) {
       message = 'Container connected.';
       return;
@@ -88,6 +86,36 @@ export function connectStorefront() {
     message = 'Docker setup failed. ' + (lastLine || 'Check Docker Desktop and retry.');
   }).finally(() => { pending = undefined; });
   return pending;
+}
+
+export async function ensureBrowserRunnerReady(signal?: AbortSignal): Promise<string> {
+  if (await available(4179)) {
+    storefrontPort = 4179;
+    return 'http://127.0.0.1:4179';
+  }
+  if (signal?.aborted) {
+    throw new Error('Cancelled waiting for browser container.');
+  }
+  const setupPromise = connectStorefront();
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(new Error('Cancelled waiting for browser container.'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    setupPromise.then(
+      () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      (err) => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+  if (await available(4179)) {
+    storefrontPort = 4179;
+    return 'http://127.0.0.1:4179';
+  }
+  throw new Error(message || 'Docker browser container on port 4179 is unavailable.');
 }
 
 export const storefrontSetup = () => ({ message, busy: Boolean(pending) });

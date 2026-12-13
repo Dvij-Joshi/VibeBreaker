@@ -23,6 +23,14 @@ export interface LLMMessage {
 
 export interface CompleteOptions {
   jsonMode?: boolean;
+  noInlineJsonFallback?: boolean;
+}
+
+class JsonModeRejectedError extends Error {
+  constructor(detail: string) {
+    super(`Provider rejected json_object mode: ${detail.slice(0, 240)}`);
+    this.name = 'JsonModeRejectedError';
+  }
 }
 
 export interface LLMClient {
@@ -129,6 +137,9 @@ async function callOpenAICompatible(
     res.status === 400 &&
     /response_format|json_object|json_validate_failed|output_parse_failed|failed_generation/i.test(text)
   ) {
+    if (options?.noInlineJsonFallback) {
+      throw new JsonModeRejectedError(text);
+    }
     ({ res, text } = await sendReq(false));
   }
 
@@ -237,6 +248,7 @@ export class HttpLLMClient implements LLMClient {
   }
   private readonly usage = new Map<string, { at: number; tokens: number }[]>();
   private readonly cooldown = new Map<string, number>();
+  private readonly disableJsonMode = new Set<string>();
 
   constructor(
     private readonly fetchImpl: typeof fetch = fetch,
@@ -298,7 +310,13 @@ export class HttpLLMClient implements LLMClient {
     const outputReserve = Math.min(maxTokens, Math.max(256, Math.floor(limits.tokensPerMinute * 0.25)));
     const reserveTokens = Math.min(limits.tokensPerMinute, inputReserve + outputReserve);
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const max429Retries = 4;
+    const maxPacingWaits = 12;
+    let upstream429Retries = 0;
+    let pacingWaits = 0;
+    let jsonFallbackUsed = false;
+
+    while (true) {
       signal?.throwIfAborted();
       const now = Date.now();
       const retryAt = this.cooldown.get(bucketKey) ?? 0;
@@ -307,7 +325,13 @@ export class HttpLLMClient implements LLMClient {
         if (waitMs > 65_000) {
           throw new Error(`Groq requested a cooldown. Try again in ${Math.ceil(waitMs / 1000)} seconds.`);
         }
-        await sleepWithSignal(waitMs, signal);
+        if (pacingWaits >= maxPacingWaits) {
+          throw new Error(
+            `Shared Groq limit for ${model} exceeded after waiting. Increase Tokens per minute in Settings.`
+          );
+        }
+        pacingWaits += 1;
+        await sleepWithSignal(waitMs + 100, signal);
         continue;
       }
 
@@ -318,6 +342,12 @@ export class HttpLLMClient implements LLMClient {
         reserved -= records[expired++].tokens;
       }
       if (expired > 0) {
+        if (pacingWaits >= maxPacingWaits) {
+          throw new Error(
+            `Shared Groq limit for ${model} exceeded after retries. Increase Tokens per minute in Settings.`
+          );
+        }
+        pacingWaits += 1;
         const waitMs = Math.max(250, records[expired - 1].at + 60_050 - Date.now());
         this.usage.set(bucketKey, records);
         await sleepWithSignal(waitMs, signal);
@@ -327,6 +357,8 @@ export class HttpLLMClient implements LLMClient {
       const reservation = { at: Date.now(), tokens: reserveTokens };
       records.push(reservation);
       this.usage.set(bucketKey, records);
+
+      const useJsonForAttempt = Boolean(options?.jsonMode) && !this.disableJsonMode.has(bucketKey);
 
       try {
         const reply = await driver(
@@ -339,6 +371,23 @@ export class HttpLLMClient implements LLMClient {
               this.cooldown.set(bucketKey, Math.max(this.cooldown.get(bucketKey) ?? 0, Date.now() + seconds * 1000));
               throw new Error(`GROQ_429:${seconds}`);
             }
+            if (response.status === 400 && useJsonForAttempt) {
+              const preview = await response.clone().text().catch(() => '');
+              if (/response_format|json_object|json_validate_failed|output_parse_failed|failed_generation/i.test(preview)) {
+                this.disableJsonMode.add(bucketKey);
+                let parsed400: { usage?: { total_tokens?: number } } | null = null;
+                try {
+                  parsed400 = JSON.parse(preview);
+                } catch {
+                  parsed400 = null;
+                }
+                const billed = parsed400?.usage?.total_tokens;
+                reservation.tokens =
+                  Number.isSafeInteger(billed) && billed! > 0
+                    ? billed!
+                    : Math.min(limits.tokensPerMinute, inputReserve + 256);
+              }
+            }
             if (response.ok) {
               const body = await response.clone().json().catch(() => null);
               const actual = body?.usage?.total_tokens;
@@ -347,26 +396,30 @@ export class HttpLLMClient implements LLMClient {
             return response;
           },
           signal,
-          options
+          { ...options, jsonMode: useJsonForAttempt, noInlineJsonFallback: true }
         );
         return reply;
       } catch (err) {
+        if (err instanceof JsonModeRejectedError && !jsonFallbackUsed) {
+          this.disableJsonMode.add(bucketKey);
+          jsonFallbackUsed = true;
+          continue;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.startsWith('GROQ_429:')) {
           const list = this.usage.get(bucketKey) ?? [];
           this.usage.set(bucketKey, list.filter((r) => r !== reservation));
           const sec = Number(msg.slice('GROQ_429:'.length)) || 15;
-          if (attempt < 2) {
-            await sleepWithSignal(sec * 1000, signal);
+          upstream429Retries += 1;
+          if (upstream429Retries <= max429Retries) {
+            await sleepWithSignal(sec * 1000 + 100, signal);
             continue;
           }
-          throw new Error(`Groq rate limit reached. Try again in ${Math.ceil(sec)} seconds.`);
+          throw new Error(`Groq rate limit reached after retries. Try again in ${Math.ceil(sec)} seconds.`);
         }
         throw err;
       }
     }
-
-    throw new Error(`Shared Groq limit for ${model} exceeded after retries. Increase Tokens per minute in Settings.`);
   }
 
   async testConnectivity(role: AgentRole, rawConfig: AgentLLMConfig): Promise<ConnectivityResult> {
