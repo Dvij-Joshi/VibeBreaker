@@ -9,6 +9,7 @@ import {
   type ErrorComponentProps,
 } from "@tanstack/react-router";
 import { type ReactNode } from "react";
+import { Analytics } from "@vercel/analytics/react";
 
 import appCss from "../styles.css?url";
 
@@ -133,6 +134,7 @@ function RootComponent() {
       {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
       <Outlet />
       <footer className="site-footer section-wrap"><Link to="/" className="wordmark">VibeBreaker.</Link><span>Built for understanding. Not just operating.</span><nav style={{display:"flex",gap:20,fontSize:11}}><Link to="/download">Download</Link><Link to="/terms">Terms</Link><Link to="/colophon">Behind the design</Link></nav></footer>
+      <Analytics />
     </QueryClientProvider>
   );
 }
