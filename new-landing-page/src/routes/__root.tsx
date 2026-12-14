@@ -78,15 +78,29 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "VibeBreaker — Local multi-agent security workbench" },
-      { name: "description", content: "A standalone multi-agent desktop workbench for testing the security and resilience of your own applications." },
-      { name: "author", content: "Dvij" },
-      { property: "og:title", content: "VibeBreaker" },
-      { property: "og:description", content: "A standalone multi-agent desktop workbench for testing the security and resilience of your own applications." },
+      { title: "Fix & Audit Vibe-Coded Websites Locally | VibeBreaker" },
+      { name: "description", content: "Find and fix runtime security bugs in vibe-coded websites. Run six local agents across HTTP APIs, Chrome DevTools, cookies, DOM XSS, and chaos testing." },
+      { name: "keywords", content: "fix vibe coded website, vibe coding security, secure vibe coded app, AI generated app security audit, Cursor security audit, Lovable security fix, Bolt security testing, Replit app vulnerabilities, IDOR, DOM XSS, VibeBreaker" },
+      { name: "robots", content: "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" },
+      { name: "theme-color", content: "#FFD369" },
+      { name: "author", content: "Dvij Joshi" },
+      { property: "og:site_name", content: "VibeBreaker" },
+      { property: "og:title", content: "Fix & Audit Vibe-Coded Websites Locally | VibeBreaker" },
+      { property: "og:description", content: "Local-first multi-agent security and Chrome DevTools workbench built to expose and fix runtime cracks in vibe-coded web apps." },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],
     scripts: [
+      {
+        type: "application/ld+json",
+        children: JSON.stringify({
+          "@context": "https://schema.org",
+          "@type": "WebSite",
+          name: "VibeBreaker",
+          url: "https://vibebreaker.vercel.app",
+          description: "Local-first autonomous multi-agent security and chaos testing workbench for vibe-coded websites and web applications.",
+        }),
+      },
       {
         children:
           "if(location.pathname==='/'&&!matchMedia('(prefers-reduced-motion: reduce)').matches){document.documentElement.classList.add('intro');setTimeout(function(){document.documentElement.classList.remove('intro')},7000)}",
@@ -133,7 +147,7 @@ function RootComponent() {
     <QueryClientProvider client={queryClient}>
       {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
       <Outlet />
-      <footer className="site-footer section-wrap"><Link to="/" className="wordmark">VibeBreaker.</Link><span>Built for understanding. Not just operating.</span><nav style={{display:"flex",gap:20,fontSize:11}}><Link to="/download">Download</Link><Link to="/terms">Terms</Link><Link to="/colophon">Behind the design</Link></nav></footer>
+      <footer className="site-footer section-wrap"><Link to="/" className="wordmark">VibeBreaker.</Link><span>Built for understanding. Not just operating.</span><nav style={{display:"flex",gap:20,fontSize:11,flexWrap:"wrap"}}><Link to="/fix-vibe-coded-apps">Fix guide</Link><Link to="/download">Download</Link><Link to="/terms">Terms</Link><Link to="/colophon">Behind the design</Link></nav></footer>
       <Analytics />
     </QueryClientProvider>
   );

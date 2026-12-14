@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ColophonRouteImport } from './routes/colophon'
 import { Route as DownloadRouteImport } from './routes/download'
+import { Route as FixVibeCodedAppsRouteImport } from './routes/fix-vibe-coded-apps'
 import { Route as TermsRouteImport } from './routes/terms'
 
 const IndexRoute = IndexRouteImport.update({
@@ -29,6 +30,11 @@ const DownloadRoute = DownloadRouteImport.update({
   path: '/download',
   getParentRoute: () => rootRouteImport,
 } as any)
+const FixVibeCodedAppsRoute = FixVibeCodedAppsRouteImport.update({
+  id: '/fix-vibe-coded-apps',
+  path: '/fix-vibe-coded-apps',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const TermsRoute = TermsRouteImport.update({
   id: '/terms',
   path: '/terms',
@@ -39,12 +45,14 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/colophon': typeof ColophonRoute
   '/download': typeof DownloadRoute
+  '/fix-vibe-coded-apps': typeof FixVibeCodedAppsRoute
   '/terms': typeof TermsRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/colophon': typeof ColophonRoute
   '/download': typeof DownloadRoute
+  '/fix-vibe-coded-apps': typeof FixVibeCodedAppsRoute
   '/terms': typeof TermsRoute
 }
 export interface FileRoutesById {
@@ -52,20 +60,28 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/colophon': typeof ColophonRoute
   '/download': typeof DownloadRoute
+  '/fix-vibe-coded-apps': typeof FixVibeCodedAppsRoute
   '/terms': typeof TermsRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/colophon' | '/download' | '/terms'
+  fullPaths: '/' | '/colophon' | '/download' | '/fix-vibe-coded-apps' | '/terms'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/colophon' | '/download' | '/terms'
-  id: '__root__' | '/' | '/colophon' | '/download' | '/terms'
+  to: '/' | '/colophon' | '/download' | '/fix-vibe-coded-apps' | '/terms'
+  id:
+    | '__root__'
+    | '/'
+    | '/colophon'
+    | '/download'
+    | '/fix-vibe-coded-apps'
+    | '/terms'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   ColophonRoute: typeof ColophonRoute
   DownloadRoute: typeof DownloadRoute
+  FixVibeCodedAppsRoute: typeof FixVibeCodedAppsRoute
   TermsRoute: typeof TermsRoute
 }
 
@@ -92,6 +108,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DownloadRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/fix-vibe-coded-apps': {
+      id: '/fix-vibe-coded-apps'
+      path: '/fix-vibe-coded-apps'
+      fullPath: '/fix-vibe-coded-apps'
+      preLoaderRoute: typeof FixVibeCodedAppsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/terms': {
       id: '/terms'
       path: '/terms'
@@ -106,6 +129,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   ColophonRoute: ColophonRoute,
   DownloadRoute: DownloadRoute,
+  FixVibeCodedAppsRoute: FixVibeCodedAppsRoute,
   TermsRoute: TermsRoute,
 }
 export const routeTree = rootRouteImport

@@ -3,7 +3,14 @@ import { termsTitle, termsUpdated } from "@/content";
 import { TermsBody } from "@/components/TermsBody";
 
 export const Route = createFileRoute("/terms")({
-  head: () => ({ meta: [{ title: "Terms and Conditions — VibeBreaker" }, { name: "description", content: "Terms for downloading and using the desktop workbench." }] }),
+  head: () => ({
+    meta: [
+      { title: "Terms and Conditions — VibeBreaker" },
+      { name: "description", content: "Authorized use terms and safety responsibilities for downloading and running VibeBreaker Desktop." },
+      { property: "og:url", content: "https://vibebreaker.vercel.app/terms" },
+    ],
+    links: [{ rel: "canonical", href: "https://vibebreaker.vercel.app/terms" }],
+  }),
   component: Terms,
 });
 

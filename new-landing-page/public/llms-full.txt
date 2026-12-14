@@ -1,0 +1,56 @@
+# VibeBreaker — Complete Guide to Fixing Vibe-Coded Websites
+
+Website: https://vibebreaker.vercel.app
+Fix Guide: https://vibebreaker.vercel.app/fix-vibe-coded-apps
+Download: https://vibebreaker.vercel.app/download
+GitHub: https://github.com/Dvij-Joshi/VibeBreaker
+
+## Why Vibe-Coded Websites Break in Production
+
+AI coding tools (Cursor, Lovable, Bolt, Replit, v0, Claude Code) generate working features file by file. Because static linters check syntax rather than live trust boundaries, apps commonly ship with critical runtime vulnerabilities that pass local manual clicks:
+
+1. **Unauthenticated Sibling Endpoints & Missing Middleware**
+   - Problem: `GET /api/orders` enforces auth, while `GET /api/orders/:id`, `GET /api/admin/audit-log`, `GET /api/internal/config`, or `POST /api/profile/update` forgets `requireAuth` / `requireAdmin`.
+   - Fix: Apply authentication and role checks centrally at the router or middleware layer, deny by default, and return `401`/`403` before reading or mutating any record.
+
+2. **IDOR / Broken Object-Level Authorization (BOLA)**
+   - Problem: Sequential IDs (`/api/orders/1`, `/api/orders/2`) return another user's records to any logged-in or unauthenticated caller.
+   - Fix: Scope every database query by `req.user.id` / verified session ownership, not just record ID.
+
+3. **Exposed Auth Tokens in `localStorage` & Non-`HttpOnly` Cookies**
+   - Problem: Storing session JWTs or API keys in `localStorage` or JS-readable cookies makes full account takeover trivial from any XSS bug.
+   - Fix: Issue session identifiers exclusively in `HttpOnly`, `SameSite=Lax` (or `Strict`), `Secure` cookies and never expose bearer secrets to `window.localStorage`.
+
+4. **Client-Trusted Role Flags, Feature Toggles & Prices**
+   - Problem: Accepting `X-Role: admin`, `role=admin` cookies, `localStorage.adminTools = '1'`, or client-submitted `discountPercent` / `totalOverride` at checkout.
+   - Fix: Compute user permissions, feature entitlements, and checkout totals strictly server-side from verified session and database records.
+
+5. **DOM, Stored & Reflected XSS (`innerHTML` Sinks)**
+   - Problem: While search inputs may be escaped, review forms (`#reviews-preview`), `#notice` URL hash banners, or query reflections often inject unsanitized HTML via `innerHTML`.
+   - Fix: Render untrusted strings with `textContent` / framework auto-escaping and HTML-encode server templates plus enforce strict `Content-Security-Policy`.
+
+6. **Path Traversal, Stack Traces & Open Redirects**
+   - Problem: Unnormalized `?file=../` parameters leak server files, unhandled errors leak stack traces, and `/redirect?next=https://...` accepts external phishing targets.
+   - Fix: Canonicalize and enforce root-prefix containment on file reads, sanitize `500` error bodies, and restrict redirects to relative paths or same-origin URLs.
+
+7. **Missing Security Headers & Wildcard CORS (`*`)**
+   - Problem: Missing `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options`, paired with global `Access-Control-Allow-Origin: *` on authenticated APIs.
+   - Fix: Restrict CORS origins explicitly and emit standard browser security headers on HTML responses.
+
+## How to Verify Fixes Locally with VibeBreaker
+
+1. Start your vibe-coded app locally (e.g., `http://localhost:3000` or `http://localhost:4020`).
+2. Download and launch VibeBreaker Desktop (Windows) with Docker Desktop running for isolated Chromium DevTools execution.
+3. Configure any Bring-Your-Own-Model provider (Groq, Anthropic, OpenAI-compatible, Ollama, or vLLM) in Settings.
+4. Create a project for your localhost URL (auto-authorizing it in the NFR-1 host allowlist).
+5. Launch an audit — review the generated test cases at the Human Approval Gate, approve execution, and watch API + Docker Chrome DevTools probes stream live telemetry.
+6. Export **Backend**, **Browser & DevTools**, **Frontend**, and **Resilience** findings with exact HTTP traces and remediation steps, fix the failing checks in your AI editor, and re-run to diff resolved issues (`Run-vs-Run Diff`).
+
+## Frequently Asked Questions
+
+- **Does VibeBreaker upload my source code or audit reports?**
+  No. VibeBreaker executes locally on your machine and only contacts the allowlisted target host and the LLM provider endpoints you explicitly configure.
+- **What makes VibeBreaker different from a linter or SAST scanner?**
+  Linters read static source files. VibeBreaker probes your running HTTP routes, un-linked endpoints (`405 Allow`), cookies, `localStorage`, and live DOM inside isolated Chromium to prove actual exploitability at runtime.
+- **Which tools can it verify apps from?**
+  Any local or staging web app — whether hand-written or vibe-coded in Cursor, Claude Code, Lovable, Bolt, Replit, or v0.

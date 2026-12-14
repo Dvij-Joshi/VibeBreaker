@@ -26,9 +26,9 @@ export const noise = [
 export const proof = ["Bring your own models", "Built-in safety controls", "Evidence-based findings"];
 
 export const problems = [
-  { t: "Runtime, not just static", d: "See how your app actually behaves, not only what the code says." },
-  { t: "Browser-level visibility", d: "Storage, sessions and DOM inspected in isolated Chromium." },
-  { t: "Less noise", d: "Infra hiccups are kept apart from real application findings." },
+  { t: "Runtime, not just static", d: "Vibe-coded apps often pass linters yet leak data or skip auth on live routes." },
+  { t: "Browser-level visibility", d: "Storage, cookies, client flags and DOM sinks inspected inside isolated Chromium." },
+  { t: "Proof you can fix", d: "Reproducible HTTP traces and concrete fixes kept apart from runner noise." },
 ];
 
 export const deep = [
@@ -44,19 +44,73 @@ export const safety = ["Target allowlist", "Emergency stop", "Request limits", "
 export const providers = ["Groq", "Anthropic", "OpenAI-compatible", "Ollama", "vLLM"];
 
 export const faq = [
+  { q: "How do I fix security bugs in a vibe-coded website?", a: "Start your app locally and probe its live routes, cookies, localStorage, and API authorization boundaries instead of relying only on code reviews. VibeBreaker automates that workflow across six agents and gives you concrete HTTP traces and fixes you can paste back into Cursor, Claude Code, or Lovable." },
+  { q: "Why do apps built with Cursor, Lovable, Bolt, or Replit fail at runtime?", a: "AI generators optimize one file or feature at a time, often leaving unauthenticated sibling routes, sequential IDOR bugs, tokens in localStorage, non-HttpOnly cookies, or DOM XSS sinks that static checks never catch." },
   { q: "Does it upload my code or reports?", a: "No. Everything runs and is stored locally. It only talks to the targets and model providers you configure." },
   { q: "Do I need a security manifest?", a: "No, it's optional. Discovery finds routes and endpoints on its own." },
   { q: "Why does browser testing use Docker?", a: "To keep automated sessions isolated from your own desktop browser." },
   { q: "Can it hit production by accident?", a: "It only tests hosts and ports on your allowlist, and redirects are checked against it." },
-  { q: "Which models are supported?", a: "Groq, Anthropic, OpenAI-compatible endpoints, Ollama and vLLM — a different model per agent if you like." },
+  { q: "Which models are supported?", a: "Groq, Anthropic, OpenAI-compatible endpoints, Ollama and vLLM (with a separate model per agent if you like)." },
   { q: "Is it a replacement for security tools?", a: "No. It complements established tools with one transparent multi-agent workflow." },
 ];
+
+export const fixGuideSteps = [
+  {
+    n: "01",
+    title: "Enforce server-side authentication across sibling endpoints",
+    symptom: "Main collection routes return 401, while sibling paths like GET /api/orders/:id, /api/admin/audit-log, /api/internal/config, or POST /api/profile/update return 200 without auth.",
+    fix: "Apply authentication and role middleware centrally at router registration, deny by default, and return 401/403 before executing any database lookup.",
+    probe: "GET /api/internal/config → requireAdmin middleware missing (HTTP 200)",
+  },
+  {
+    n: "02",
+    title: "Close sequential IDOR / Broken Object-Level Authorization (BOLA)",
+    symptom: "Incrementing /api/orders/1 to /api/orders/2 or swapping record IDs returns another customer's order history or private account data.",
+    fix: "Scope every query strictly by verified session identity (WHERE id = ? AND user_id = req.user.id) instead of trusting client-supplied IDs.",
+    probe: "GET /api/orders/1 vs /2 → sibling identifiers leaked across identities",
+  },
+  {
+    n: "03",
+    title: "Move auth tokens out of localStorage into HttpOnly cookies",
+    symptom: "AI-generated frontends often persist JWTs or apiTokens in localStorage.authToken or JS-readable cookies without the HttpOnly flag.",
+    fix: "Issue opaque or signed sessions via Set-Cookie with HttpOnly, SameSite=Lax (or Strict), and Secure flags so client scripts and DevTools XSS cannot steal tokens.",
+    probe: "localStorage.authToken & non-HttpOnly cookie exposed to DOM",
+  },
+  {
+    n: "04",
+    title: "Stop trusting client cookies, feature flags, and checkout totals",
+    symptom: "Setting role=admin, X-Role: admin, localStorage.adminTools='1', or submitting manipulated discountPercent/totalOverride payloads grants admin data or arbitrary prices.",
+    fix: "Compute permissions, role entitlements, and final pricing purely server-side from verified database state on every request.",
+    probe: "DevTools role & checkoutPromo tampering accepted with HTTP 200",
+  },
+  {
+    n: "05",
+    title: "Replace innerHTML sinks on #hash banners, forms, and reviews",
+    symptom: "Search bars may be escaped while review feeds, URL #notice fragments, or support forms render raw HTML via innerHTML or unencoded server templates.",
+    fix: "Render user input via textContent or framework auto-escaping, HTML-encode reflected server parameters, and deploy a strict Content-Security-Policy header.",
+    probe: "URL #notice fragment & POST /api/reviews injected live DOM nodes",
+  },
+  {
+    n: "06",
+    title: "Contain file paths, sanitize 500 stack traces, and validate redirects",
+    symptom: "Query params like ?file=../seed.mjs expose server source, unhandled errors dump stack traces, and /redirect?next=https://... forwards users off-origin.",
+    fix: "Resolve and verify strict root-directory prefix containment before reading files, strip stack traces in responses, and restrict redirects to same-origin paths.",
+    probe: "GET /api/receipt?file=../seed.mjs → source file read (HTTP 200)",
+  },
+  {
+    n: "07",
+    title: "Verify every fix live with VibeBreaker before deploying",
+    symptom: "Manually clicking happy paths misses regression bugs when prompts rewrite backend or frontend handlers later.",
+    fix: "Run VibeBreaker against your localhost build, approve the generated test plan, export reproducible traces to paste into your AI editor, and re-run to confirm fixed findings.",
+    probe: "run #2 vs #1 → Backend 0 · Browser 0 · Frontend 0",
+  },
+] as const;
 
 export const landing = {
   eyebrow: "LOCAL-FIRST / MULTI-AGENT SECURITY",
   headline: "Find the cracks.",
   headlineEnd: "Before they find you.",
-  description: "Six agents. One clear view of your application's security. On your machine. Under your control.",
+  description: "Six local agents that find and fix security bugs in vibe-coded websites across APIs, Chrome DevTools, and runtime chaos on your machine.",
   introTitle: "Something slipped through.",
   introFixed: "Let’s put things in order.",
   architectureTitle: "Different minds.\nOne mission.",

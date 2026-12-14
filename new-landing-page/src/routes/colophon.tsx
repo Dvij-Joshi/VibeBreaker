@@ -2,13 +2,19 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { colophonRules } from "@/content";
 
 export const Route = createFileRoute("/colophon")({
-  head: () => ({ meta: [
-    { title: "Behind the design — VibeBreaker" },
-    { name: "description", content: "The palette, agent symbols, typography and motion behind the VibeBreaker field guide." },
-    { property: "og:title", content: "Behind the design — VibeBreaker" },
-    { property: "og:description", content: "A light engineering field guide with bespoke agents and purposeful motion." },
-    { property: "og:type", content: "article" }, { name: "twitter:card", content: "summary" },
-  ] }), component: Colophon,
+  head: () => ({
+    meta: [
+      { title: "Behind the design — VibeBreaker" },
+      { name: "description", content: "The palette, agent symbols, typography and motion behind the VibeBreaker field guide." },
+      { property: "og:title", content: "Behind the design — VibeBreaker" },
+      { property: "og:description", content: "A light engineering field guide with bespoke agents and purposeful motion." },
+      { property: "og:type", content: "article" },
+      { property: "og:url", content: "https://vibebreaker.vercel.app/colophon" },
+      { name: "twitter:card", content: "summary" },
+    ],
+    links: [{ rel: "canonical", href: "https://vibebreaker.vercel.app/colophon" }],
+  }),
+  component: Colophon,
 });
 function Colophon() {
   return <main className="section-wrap" style={{maxWidth:1000,paddingTop:60,paddingBottom:90}}>

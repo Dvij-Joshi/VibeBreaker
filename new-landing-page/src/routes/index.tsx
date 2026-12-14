@@ -4,13 +4,60 @@ import { ArrowUpRight, ArrowRight, Plus, Minus, Check, ShieldCheck } from "lucid
 import { agents, deep, faq, landing, problems, providers, safety, stages } from "@/content";
 
 export const Route = createFileRoute("/")({
-  head: () => ({ meta: [
-    { title: "VibeBreaker — Find the cracks. Before production." },
-    { name: "description", content: "Six agents. One locally operated security and resilience workbench for your own applications." },
-    { property: "og:title", content: "VibeBreaker — Find the cracks." },
-    { property: "og:description", content: "Your machine. Your models. Your control. A local multi-agent application security workbench." },
-    { property: "og:type", content: "website" }, { name: "twitter:card", content: "summary_large_image" },
-  ] }), component: Index,
+  head: () => ({
+    meta: [
+      { title: "Fix & Audit Vibe-Coded Websites Locally | VibeBreaker" },
+      { name: "description", content: "Find and fix runtime security bugs in vibe-coded websites. Run six local agents across HTTP APIs, Chrome DevTools, cookies, DOM XSS, and chaos testing." },
+      { property: "og:title", content: "Fix & Audit Vibe-Coded Websites Locally | VibeBreaker" },
+      { property: "og:description", content: "Six local agents that find runtime cracks in vibe-coded websites: broken auth, IDOR, localStorage tokens, and DOM XSS on your machine." },
+      { property: "og:image", content: "https://vibebreaker.vercel.app/og-card.png" },
+      { name: "twitter:image", content: "https://vibebreaker.vercel.app/og-card.png" },
+      { property: "og:type", content: "website" },
+      { property: "og:url", content: "https://vibebreaker.vercel.app/" },
+      { name: "twitter:card", content: "summary_large_image" },
+    ],
+    links: [{ rel: "canonical", href: "https://vibebreaker.vercel.app/" }],
+    scripts: [
+      {
+        type: "application/ld+json",
+        children: JSON.stringify({
+          "@context": "https://schema.org",
+          "@graph": [
+            {
+              "@type": "SoftwareApplication",
+              name: "VibeBreaker",
+              applicationCategory: "SecurityApplication",
+              operatingSystem: "Windows",
+              url: "https://vibebreaker.vercel.app/",
+              image: "https://vibebreaker.vercel.app/og-card.png",
+              downloadUrl: "https://vibebreaker.vercel.app/download",
+              codeRepository: "https://github.com/Dvij-Joshi/VibeBreaker",
+              softwareVersion: "0.1.1",
+              author: { "@type": "Person", name: "Dvij Joshi" },
+              description: "Local-first multi-agent security and chaos testing desktop workbench to find and fix vulnerabilities in vibe-coded web applications.",
+              featureList: [
+                "Live API and sibling-endpoint auth boundary probing",
+                "Isolated Docker Chromium DevTools cookie, localStorage, and DOM XSS inspection",
+                "Human-in-the-loop Approval Gate before traffic runs",
+                "Bounded Toxiproxy latency and fault injection",
+                "Bring Your Own Model (Groq, Anthropic, OpenAI-compatible, Ollama, vLLM)",
+              ],
+              offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+            },
+            {
+              "@type": "FAQPage",
+              mainEntity: faq.map((item) => ({
+                "@type": "Question",
+                name: item.q,
+                acceptedAnswer: { "@type": "Answer", text: item.a },
+              })),
+            },
+          ],
+        }),
+      },
+    ],
+  }),
+  component: Index,
 });
 
 function AgentSymbol({ index }: { index: number }) {
@@ -101,7 +148,7 @@ function Index() {
       <section id="capabilities" className="capabilities section-wrap"><div className="section-kicker"><span>03 / UNDER THE SURFACE</span><span>BUILT TO SHOW ITS WORK</span></div><h2 data-reveal>{landing.capabilitiesTitle}</h2><div className="capability-feature" data-reveal><div className="browser-drawing" aria-label="Illustrative browser inspection"><div className="browser-bar"><span>○ ○ ○</span><span>localhost / your-app</span><Plus size={14}/></div><div className="browser-inner"><span className="inspection-tag">ISOLATED CHROMIUM</span><div className="wireframe-nav"/><div className="wireframe-head"/><div className="wireframe-line"/><div className="wireframe-columns"><div/><div/><div/></div><div className="inspection-cross">+</div><div className="inspection-note">SESSION BOUNDARY<br/><Check size={14}/> Evidence captured</div></div><div className="browser-foot">DOM · STORAGE · NETWORK <span>↗ DEVTOOLS</span></div></div><div className="capability-copy"><span className="eyebrow">01 / {deep[0]?.tag}</span><h3>{deep[0]?.t}</h3><p>Follow the session, inspect the boundaries, and see the evidence—not just a red flag.</p><ul>{deep[0]?.items.map(x=><li key={x}><Check size={16}/>{x}</li>)}</ul></div></div><div className="capability-ledger">{deep.slice(1).map((f,i)=><details key={f.tag} data-reveal><summary><span className="ledger-number">0{i+2}</span><span><small>{f.tag}</small><strong>{f.t}</strong></span><Plus className="expand-plus" size={24}/><Minus className="expand-minus" size={24}/></summary><div className="ledger-body"><ul>{f.items.map(x=><li key={x}>{x}</li>)}</ul><code>{f.code}</code><span className="demo-label">ILLUSTRATIVE EXAMPLE</span></div></details>)}</div></section>
       <section id="safety" className="safety"><div className="band-inner"><div className="section-kicker"><span>04 / EXPLICIT BOUNDARIES</span><ShieldCheck size={21}/></div><div className="safety-layout"><div><h2 data-reveal>{landing.safetyTitle}</h2><p>Only for applications you own<br/>or are authorized to test.</p></div><ul>{safety.map((s,i)=><li key={s} data-reveal><span>0{i+1}</span>{s}<Check size={20}/></li>)}</ul></div></div></section>
       <section className="models section-wrap"><span className="eyebrow">LOCAL-FIRST. NEVER LOCKED IN.</span><h2 data-reveal>Bring your own intelligence.</h2><p>A different model for every agent. No required SaaS backend.</p><ul>{providers.map(p=><li key={p}>{p}<span>↗</span></li>)}</ul></section>
-      <section id="faq" className="faq section-wrap"><div><span className="eyebrow">A FEW GOOD QUESTIONS</span><h2>Before you<br/>break anything.</h2></div><div>{faq.map(f=><details key={f.q}><summary>{f.q}<Plus size={18}/></summary><p>{f.a}</p></details>)}</div></section>
+      <section id="faq" className="faq section-wrap"><div><span className="eyebrow">A FEW GOOD QUESTIONS</span><h2>Before you<br/>break anything.</h2><Link to="/fix-vibe-coded-apps" className="text-link mt-6">How to fix a vibe-coded website <ArrowRight size={17}/></Link></div><div>{faq.map(f=><details key={f.q}><summary>{f.q}<Plus size={18}/></summary><p>{f.a}</p></details>)}</div></section>
       <section id="download" className="download"><div className="band-inner"><span className="eyebrow">THE NEXT STEP IS YOURS</span><h2 data-reveal>{landing.downloadTitle}</h2><div className="actions"><Link to="/download" className="button-primary">Get VibeBreaker <ArrowUpRight size={20}/></Link><a href={landing.github} className="text-link">View on GitHub <ArrowUpRight size={18}/></a></div><p>Desktop workbench · Local-first · Bring your own models</p></div></section>
     </main>
   </div>;

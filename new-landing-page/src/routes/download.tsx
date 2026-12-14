@@ -5,7 +5,17 @@ import { landing, termsTitle, termsUpdated } from "@/content";
 import { TermsBody } from "@/components/TermsBody";
 
 export const Route = createFileRoute("/download")({
-  head: () => ({ meta: [{ title: "Download — VibeBreaker" }, { name: "description", content: "Accept the terms and download the desktop workbench." }] }),
+  head: () => ({
+    meta: [
+      { title: "Download VibeBreaker Desktop (Windows) | VibeBreaker" },
+      { name: "description", content: "Accept authorized testing terms and download the VibeBreaker desktop workbench for Windows to test and fix vibe-coded websites on localhost." },
+      { property: "og:title", content: "Download VibeBreaker Desktop (Windows) | VibeBreaker" },
+      { property: "og:image", content: "https://vibebreaker.vercel.app/og-card.png" },
+      { name: "twitter:image", content: "https://vibebreaker.vercel.app/og-card.png" },
+      { property: "og:url", content: "https://vibebreaker.vercel.app/download" },
+    ],
+    links: [{ rel: "canonical", href: "https://vibebreaker.vercel.app/download" }],
+  }),
   component: Download,
 });
 
