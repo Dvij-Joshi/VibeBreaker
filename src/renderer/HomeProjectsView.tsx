@@ -592,7 +592,7 @@ export function HomeProjectsView({
 
               <div className="field">
                 <div className="row" style={{ justifyContent: 'space-between' }}>
-                  <label>Optional Saved Manifest (`security_audit.breaker`)</label>
+                  <label>Target Blueprint &amp; Features (`security_audit.breaker` — Optional)</label>
                   <button
                     className="btn"
                     type="button"

@@ -1,10 +1,19 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage } from 'electron';
-import { connectStorefront, ensureBrowserRunnerReady, storefrontPort, storefrontSetup } from './storefront-docker.js';
+import {
+  connectStorefront,
+  ensureBrowserRunnerReady,
+  ensureSimulationReady,
+  simulationStatus,
+  storefrontPort,
+  storefrontSetup,
+} from './storefront-docker.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { HttpLLMClient } from '../core/llm.js';
 import { listModels } from '../core/llm.js';
 import { RunOrchestrator } from '../core/orchestrator.js';
+import { runLighthouseAudit } from '../core/lighthouse.js';
+import { executeFullSimulation } from '../core/population.js';
 import { createDockerBrowserAdapter } from '../core/browser-adapter.js';
 import { getRegisteredBrowserExecutor, registerBrowserExecutor } from '../core/executors.js';
 import { redactValue } from '../core/safety.js';
@@ -13,7 +22,9 @@ import {
   AgentLLMConfig,
   AgentRole,
   AppSettings,
+  LighthousePreset,
   RunStartOptions,
+  SimulationPreset,
   TargetProject,
   TestCase,
 } from '../shared/types.js';
@@ -21,6 +32,7 @@ import {
 let mainWindow: BrowserWindow | null = null;
 let store: DataStore;
 let orchestrator: RunOrchestrator;
+let standaloneSimAbort: AbortController | null = null;
 const llmClient = new HttpLLMClient(fetch, async () => (await store.getSettings()).groqLimits);
 
 function resolveAppIcon() {
@@ -96,6 +108,96 @@ function registerIpcHandlers(): void {
     }
     return result;
   });
+  ipcMain.handle(
+    'lighthouse:run',
+    async (_event, targetUrl: string, preset: LighthousePreset = 'desktop') => {
+      try {
+        const settings = await store.getSettings();
+        return await runLighthouseAudit({
+          targetUrl,
+          preset,
+          allowlist: settings.safety.allowlist,
+          ensureRunnerReady: (sig) => ensureBrowserRunnerReady(sig),
+          saveArtifact: (nameHint, content, ext) => store.saveArtifact(nameHint, content, ext),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          url: targetUrl,
+          preset,
+          fetchedAt: new Date().toISOString(),
+          scores: { performance: 0, accessibility: 0, bestPractices: 0, seo: 0 },
+          metrics: {},
+          issues: [],
+          summary: `Lighthouse audit failed: ${msg}`,
+          error: msg,
+        };
+      }
+    }
+  );
+  ipcMain.handle('simulation:status', () => simulationStatus());
+  ipcMain.handle(
+    'simulation:run',
+    async (
+      _ev,
+      options: { targetUrl: string; preset?: SimulationPreset; containerName?: string }
+    ) => {
+      const preset: SimulationPreset = options.preset ?? 'smoke_mix';
+      const controller = new AbortController();
+      standaloneSimAbort?.abort();
+      standaloneSimAbort = controller;
+      try {
+        const settings = await store.getSettings();
+        return await executeFullSimulation({
+          targetUrl: options.targetUrl,
+          preset,
+          allowlist: settings.safety.allowlist,
+          containerName: options.containerName,
+          llm: llmClient,
+          designerConfig: settings.agents.designer,
+          ensureSimulationReady: (sig) => ensureSimulationReady(sig),
+          signal: controller.signal,
+          saveArtifact: (nameHint, content, ext) => store.saveArtifact(nameHint, content, ext),
+          emit: (event) => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('monitor:event', {
+                ...event,
+                id: `sim_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                runId: 'standalone_sim',
+                timestamp: new Date().toISOString(),
+              });
+            }
+          },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          preset,
+          targetUrl: options.targetUrl,
+          startedAt: new Date().toISOString(),
+          endedAt: new Date().toISOString(),
+          durationSec: 0,
+          targetUsers: 0,
+          spawnRatePerSec: 0,
+          totalRequests: 0,
+          totalFailures: 0,
+          failRatePct: 0,
+          peakRps: 0,
+          avgRps: 0,
+          p50Ms: 0,
+          p95Ms: 0,
+          p99Ms: 0,
+          toxiproxyUsed: false,
+          verdict: `Simulation failed: ${msg}`,
+          personas: [],
+          timeline: [],
+          error: msg,
+        };
+      } finally {
+        if (standaloneSimAbort === controller) standaloneSimAbort = null;
+      }
+    }
+  );
   ipcMain.handle('settings:get', () => store.getSettings());
   ipcMain.handle('settings:save', (_ev, settings: AppSettings) => store.saveSettings(settings));
   ipcMain.handle('settings:test', (_ev, role: AgentRole, config: AgentLLMConfig) =>
@@ -123,7 +225,10 @@ function registerIpcHandlers(): void {
     orchestrator.revisePendingTestCases(runId, feedback, editedCases)
   );
 
-  ipcMain.handle('run:kill', () => orchestrator.killActiveRun());
+  ipcMain.handle('run:kill', () => {
+    standaloneSimAbort?.abort();
+    return orchestrator.killActiveRun();
+  });
   ipcMain.handle('run:list', () => store.listRuns());
   ipcMain.handle('run:get', (_ev, runId: string) => store.getRun(runId));
   ipcMain.handle('run:delete', async (_ev, runId: string) => {
@@ -199,7 +304,14 @@ app.whenReady().then(async () => {
       ensureRunnerReady: (signal) => ensureBrowserRunnerReady(signal),
     })
   );
-  orchestrator = new RunOrchestrator(store, llmClient);
+  orchestrator = new RunOrchestrator(
+    store,
+    llmClient,
+    [],
+    fetch,
+    (signal) => ensureBrowserRunnerReady(signal),
+    (signal) => ensureSimulationReady(signal)
+  );
 
   registerIpcHandlers();
   createWindow();

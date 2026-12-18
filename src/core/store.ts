@@ -335,6 +335,66 @@ export class DataStore {
 
     lines.push(`## Infrastructure Fault Recovery Behavior`, safeReport.chaosRecoverySummary, ``);
 
+    if (safeReport.endpointMetrics.length > 0) {
+      lines.push(`## Load & Concurrency Telemetry (autocannon)`);
+      lines.push(`| Target | Requests | RPS | Avg (ms) | p95 (ms) | p99 (ms) | KB/s | 429 | Failures |`);
+      lines.push(`| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`);
+      for (const m of safeReport.endpointMetrics) {
+        lines.push(
+          `| \`${m.target}\` | ${m.requests} | ${m.rps ?? '-'} | ${m.avgLatencyMs} | ${m.p95Ms ?? '-'} | ${m.p99Ms ?? '-'} | ${m.throughputKBps ?? '-'} | ${m.statusCounts?.s429 ?? 0} | ${m.failures} |`
+        );
+      }
+      lines.push(``);
+    }
+
+    if (run.lighthouseReport) {
+      const lh = redactValue(run.lighthouseReport);
+      lines.push(`## Lighthouse Web Audit (${lh.preset})`);
+      if (lh.error) {
+        lines.push(`Audit failed: ${lh.error}`, ``);
+      } else {
+        lines.push(
+          `- **Scores**: Performance **${lh.scores.performance}**/100 · Accessibility **${lh.scores.accessibility}**/100 · Best Practices **${lh.scores.bestPractices}**/100 · SEO **${lh.scores.seo}**/100`,
+          `- **Core Web Vitals**: LCP ${lh.metrics.lcpDisplay ?? 'n/a'} · CLS ${lh.metrics.clsDisplay ?? 'n/a'} · FCP ${lh.metrics.fcpDisplay ?? 'n/a'} · TBT ${lh.metrics.tbtDisplay ?? 'n/a'} · TTFB ${lh.metrics.ttfbDisplay ?? 'n/a'}`,
+          lh.htmlArtifactKey ? `- **HTML Report Artifact**: \`${lh.htmlArtifactKey}\`` : '',
+          lh.issues.length > 0
+            ? `- **Top Issues (${lh.issues.length})**: ${lh.issues.slice(0, 6).map((i) => `[${i.category}] ${i.title}`).join('; ')}`
+            : `- **Issues**: None flagged below score 0.90.`,
+          ``
+        );
+      }
+    }
+
+    if (run.simulationReport) {
+      const sim = redactValue(run.simulationReport);
+      lines.push(`## Population & Network Chaos Simulation (${sim.preset})`);
+      if (sim.error) {
+        lines.push(`Simulation failed: ${sim.error}`, ``);
+      } else {
+        lines.push(
+          `- **Summary**: ${sim.verdict}`,
+          `- **Throughput & Latency**: ${sim.totalRequests} requests · ${sim.avgRps} avg RPS (peak ${sim.peakRps}) · p50=${sim.p50Ms}ms · p95=${sim.p95Ms}ms · p99=${sim.p99Ms}ms · Failures=${sim.failRatePct}%`,
+          sim.breakpointUsers ? `- **Detected Breakpoint**: ~${sim.breakpointUsers} concurrent virtual users` : `- **Detected Breakpoint**: None observed up to ${sim.targetUsers} VUs`,
+          sim.resources
+            ? `- **Resource Telemetry**: ${sim.resources.containerName ?? 'Process'} · Peak CPU ${sim.resources.peakCpuPct ?? 'n/a'}% · Peak Mem ${sim.resources.peakMemMb ?? sim.resources.processRssMb ?? 'n/a'} MB`
+            : '',
+          sim.slowUxProbe ? `- **Slow-3G UX Probe**: ${sim.slowUxProbe.summary}` : '',
+          sim.locustScriptArtifactKey ? `- **Locust Script Artifact**: \`${sim.locustScriptArtifactKey}\`` : '',
+          ``
+        );
+        if (sim.personas.length > 0) {
+          lines.push(`| Persona | Network Tier | Requests | Failures | Fail % | p50 (ms) | p95 (ms) |`);
+          lines.push(`| --- | --- | ---: | ---: | ---: | ---: | ---: |`);
+          for (const p of sim.personas) {
+            lines.push(
+              `| ${p.personaName} | \`${p.networkProfile}\` | ${p.requests} | ${p.failures} | ${p.failRatePct}% | ${p.p50Ms} | ${p.p95Ms} |`
+            );
+          }
+          lines.push(``);
+        }
+      }
+    }
+
     if (safeReport.priorRunComparison) {
       const diff = safeReport.priorRunComparison;
       lines.push(

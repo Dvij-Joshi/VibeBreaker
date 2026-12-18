@@ -1,7 +1,7 @@
 {
   "name": "aether-breaker",
   "productName": "VibeBreaker",
-  "version": "0.1.1",
+  "version": "0.3.0",
   "description": "Standalone Autonomous Multi-Agent Chaos & Security Testing Desktop Platform",
   "author": "Dvij",
   "type": "module",
@@ -53,6 +53,8 @@
           "browser-check/Dockerfile",
           "browser-check/Dockerfile.dockerignore",
           "browser-check/runner.mjs",
+          "locust-runner/Dockerfile",
+          "locust-runner/sim_server.py",
           "targets/reference-ecommerce/server.mjs",
           "aethermart-qa/app/server.mjs",
           "aethermart-qa/app/seed.mjs",
@@ -67,6 +69,7 @@
     "@fontsource/jetbrains-mono": "^5.3.1",
     "@fontsource/space-grotesk": "^5.3.1",
     "@types/three": "^0.187.0",
+    "autocannon": "^9.0.0",
     "js-yaml": "^4.1.0",
     "motion": "^15.0.2",
     "react": "^19.0.0",
@@ -74,6 +77,7 @@
     "three": "^0.187.0"
   },
   "devDependencies": {
+    "@types/autocannon": "^7.12.7",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",

@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import autocannon from 'autocannon';
 import {
   AgentLLMConfig,
   BrowserExecutorAdapter,
@@ -12,11 +13,13 @@ import {
   TestCase,
 } from '../shared/types.js';
 import { callAgentJson, LLMClient } from './llm.js';
-import { KillSwitchTriggeredError, redactString, redactValue } from './safety.js';
+import { assertUrlAllowed, KillSwitchTriggeredError, redactString, redactValue } from './safety.js';
 
 const execFileAsync = promisify(execFile);
+const runAutocannon =
+  (autocannon as unknown as { default?: typeof autocannon }).default ?? autocannon;
 
-function resolveDockerBinary(): string {
+export function resolveDockerBinary(): string {
   if (process.platform === 'win32') {
     const candidates = [
       process.env.LOCALAPPDATA
@@ -47,12 +50,6 @@ function materializePath(pathTemplate: string, idValue = '1'): string {
   return pathTemplate
     .replace(/:([a-zA-Z0-9_]+)/g, idValue)
     .replace(/\{([^}]+)\}/g, idValue);
-}
-
-function percentile(sorted: number[], p: number): number {
-  if (sorted.length === 0) return 0;
-  const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
-  return Number(sorted[idx].toFixed(1));
 }
 
 function headersToObject(headers: Headers): Record<string, string> {
@@ -95,59 +92,171 @@ export class ApiExecutor implements Executor {
   }
 
   private async executeLoad(tc: TestCase, ctx: ExecutorContext): Promise<ExecutionResult> {
-    const method = (tc.params?.method ?? 'GET').toUpperCase();
+    const method = (tc.params?.method ?? 'GET').toUpperCase() as
+      | 'GET'
+      | 'POST'
+      | 'PUT'
+      | 'PATCH'
+      | 'DELETE'
+      | 'HEAD'
+      | 'OPTIONS';
     const rawPath = tc.params?.path ?? (tc.target.split(' ').pop() || '/');
-    const url = new URL(materializePath(rawPath, '1'), ctx.targetBaseUrl).toString();
+    const url = assertUrlAllowed(
+      new URL(materializePath(rawPath, '1'), ctx.targetBaseUrl).toString(),
+      ctx.safety.allowlist
+    ).toString();
 
-    const requestedRps = Math.max(1, tc.params?.loadRps ?? 60);
-    const durationSec = Math.min(15, Math.max(1, tc.params?.loadDurationSec ?? 4));
-    const cappedRps = Math.min(requestedRps, Math.ceil(ctx.safety.maxRequestsPerMinute / 60));
-    const totalPlanned = Math.max(1, Math.min(cappedRps * durationSec, 2000));
+    const checkRateLimit = Boolean(tc.params?.checkRateLimit);
+    const requestedRps = Math.max(1, tc.params?.loadRps ?? (checkRateLimit ? 25 : 60));
+    const durationSec = Math.min(15, Math.max(1, tc.params?.loadDurationSec ?? (checkRateLimit ? 2 : 4)));
+    const maxAllowedRps = Math.max(1, Math.floor(ctx.safety.maxRequestsPerMinute / 60));
+    const cappedRps = Math.min(requestedRps, maxAllowedRps);
+    const connections = checkRateLimit
+      ? Math.min(8, Math.max(2, Math.ceil(cappedRps / 3)))
+      : Math.min(24, Math.max(2, Math.ceil(cappedRps / 4)));
 
-    const latencies: number[] = [];
-    let errorCount = 0;
-    let lastStatus = 200;
-    const started = Date.now();
-    const deadline = started + durationSec * 1000;
-    let issued = 0;
+    const isWriteMethod = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+    const bodyStr = isWriteMethod
+      ? JSON.stringify(tc.params?.sampleBody ?? { email: 'probe@aether.local', password: 'invalid-probe-password' })
+      : undefined;
 
-    const workerCount = Math.min(16, Math.max(1, Math.ceil(cappedRps / 5)));
-    const worker = async () => {
-      while (!ctx.signal.aborted && Date.now() < deadline && issued < totalPlanned) {
-        issued++;
-        const reqStart = performance.now();
-        try {
-          const res = await ctx.guardedFetch(url, { method });
-          lastStatus = res.status;
-          await res.arrayBuffer();
-          if (res.status >= 500) errorCount++;
-        } catch (err) {
-          if (err instanceof KillSwitchTriggeredError || ctx.signal.aborted) throw err;
-          errorCount++;
-        } finally {
-          latencies.push(performance.now() - reqStart);
+    if (ctx.signal.aborted) {
+      throw new KillSwitchTriggeredError();
+    }
+
+    let elapsedTicks = 0;
+    const result = await new Promise<autocannon.Result>((resolve, reject) => {
+      let settled = false;
+      const instance = runAutocannon(
+        {
+          url,
+          method,
+          connections,
+          pipelining: 1,
+          duration: durationSec,
+          overallRate: cappedRps,
+          timeout: 10,
+          headers: isWriteMethod ? { 'Content-Type': 'application/json' } : undefined,
+          body: bodyStr,
+        },
+        (err, res) => {
+          ctx.signal.removeEventListener('abort', onAbort);
+          if (settled) return;
+          settled = true;
+          if (ctx.signal.aborted) {
+            reject(new KillSwitchTriggeredError());
+            return;
+          }
+          if (err) {
+            reject(err);
+            return;
+          }
+          resolve(res);
         }
-      }
+      );
+
+      const onAbort = () => {
+        try {
+          instance.stop();
+        } catch {
+          // ignore
+        }
+      };
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+
+      instance.on('tick', (tickData?: { counter?: number; bytes?: number }) => {
+        if (ctx.signal.aborted) return;
+        elapsedTicks += 1;
+        const reqs = tickData?.counter ?? 0;
+        const kbps = Number((((tickData?.bytes ?? 0) / 1024)).toFixed(1));
+        ctx.emit({
+          plane: 'muscle',
+          actor: this.name,
+          kind: 'executor_start',
+          testCaseId: tc.id,
+          message: `autocannon ${checkRateLimit ? 'rate-limit burst' : 'load'} (${elapsedTicks}/${durationSec}s): ${reqs} req/s · ${kbps} KB/s on ${rawPath}`,
+        });
+      });
+    });
+
+    const totalRequests = result.requests?.total ?? 0;
+    const s2xx = result['2xx'] ?? 0;
+    const s3xx = result['3xx'] ?? 0;
+    const s4xx = result['4xx'] ?? 0;
+    const s5xx = result['5xx'] ?? 0;
+    const s429 = Number(result.statusCodeStats?.['429']?.count ?? 0);
+    const s404 = Number(result.statusCodeStats?.['404']?.count ?? 0);
+    const errorCount = (result.errors ?? 0) + (result.timeouts ?? 0) + s5xx;
+    const rpsAchieved = Number((result.requests?.average ?? 0).toFixed(1));
+    const p50Ms = Number((result.latency?.p50 ?? 0).toFixed(1));
+    const p95Ms = Number((result.latency?.p97_5 ?? result.latency?.p90 ?? 0).toFixed(1));
+    const p99Ms = Number((result.latency?.p99 ?? 0).toFixed(1));
+    const avgMs = Number((result.latency?.average ?? 0).toFixed(1));
+    const minMs = Number((result.latency?.min ?? 0).toFixed(1));
+    const maxMs = Number((result.latency?.max ?? 0).toFixed(1));
+    const stddevMs = Number((result.latency?.stddev ?? 0).toFixed(1));
+    const throughputKBps = Number(((result.throughput?.average ?? 0) / 1024).toFixed(1));
+
+    const statusCounts = { s2xx, s3xx, s4xx, s429, s5xx };
+    const rateLimited = s429 > 0;
+
+    let ok: boolean;
+    let summary: string;
+    if (checkRateLimit) {
+      const non404Responses = s2xx + s3xx + (s4xx - s404);
+      const missingRateLimit = totalRequests >= 10 && non404Responses >= 10 && s429 === 0 && s5xx === 0;
+      ok = !missingRateLimit;
+      summary = missingRateLimit
+        ? `No brute-force rate limiting (HTTP 429) enforced on ${method} ${rawPath} under ${rpsAchieved} req/s autocannon burst (${totalRequests} reqs, 0 HTTP 429 responses)`
+        : rateLimited
+          ? `Rate limiting verified on ${method} ${rawPath}: returned HTTP 429 x${s429} under ${rpsAchieved} req/s burst (${totalRequests} reqs)`
+          : `Rate-limit check on ${method} ${rawPath} completed cleanly (${totalRequests} reqs, 4xx=${s4xx}, 5xx=${s5xx})`;
+    } else {
+      const errRatio = totalRequests > 0 ? errorCount / totalRequests : 1;
+      ok = totalRequests > 0 && errRatio <= 0.05;
+      summary = ok
+        ? `autocannon sustained ${rpsAchieved} req/s (${totalRequests} reqs, p50=${p50Ms}ms, p95=${p95Ms}ms, p99=${p99Ms}ms, ${throughputKBps} KB/s, errors=${errorCount})`
+        : `autocannon degraded under load: ${errorCount}/${totalRequests} failures (${(errRatio * 100).toFixed(1)}%), p95=${p95Ms}ms, p99=${p99Ms}ms`;
+    }
+
+    const metrics: ExecutionResult['metrics'] = {
+      totalRequests,
+      errorCount,
+      rpsAchieved,
+      p50Ms,
+      p95Ms,
+      p99Ms,
+      minMs,
+      maxMs,
+      avgMs,
+      stddevMs,
+      throughputKBps,
+      non2xxCount: result.non2xx ?? 0,
+      timeouts: result.timeouts ?? 0,
+      statusCounts,
+      engine: checkRateLimit ? 'rate_limit_burst' : 'autocannon',
+      rateLimited,
     };
 
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    const elapsedSec = Math.max(0.05, (Date.now() - started) / 1000);
-    latencies.sort((a, b) => a - b);
-
-    const p50Ms = percentile(latencies, 50);
-    const p95Ms = percentile(latencies, 95);
-    const p99Ms = percentile(latencies, 99);
-    const avgMs = latencies.length
-      ? Number((latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(1))
-      : 0;
-    const rpsAchieved = Number((latencies.length / elapsedSec).toFixed(1));
-    const errRatio = latencies.length ? errorCount / latencies.length : 1;
-    const ok = errRatio <= 0.05;
-
     const evidenceKey = await ctx.saveArtifact(
-      `${tc.id}_load`,
-      JSON.stringify({ url, method, totalRequests: latencies.length, errorCount, rpsAchieved, p50Ms, p95Ms, p99Ms }, null, 2)
+      `${tc.id}_${checkRateLimit ? 'ratelimit' : 'load'}`,
+      JSON.stringify(
+        {
+          engine: metrics.engine,
+          url,
+          method,
+          connections,
+          durationSec,
+          cappedRps,
+          metrics,
+          statusCodeStats: result.statusCodeStats ?? {},
+        },
+        null,
+        2
+      )
     );
+
+    const dominantStatus = s5xx > 0 ? 500 : s429 > 0 ? 429 : s2xx > 0 ? 200 : s4xx > 0 ? 400 : 200;
 
     return {
       testCaseId: tc.id,
@@ -155,18 +264,16 @@ export class ApiExecutor implements Executor {
       executor: this.name,
       type: tc.type,
       ok,
-      summary: ok
-        ? `Sustained ${rpsAchieved} req/s (${latencies.length} reqs, p95=${p95Ms}ms, errors=${errorCount})`
-        : `Degraded under load: ${errorCount}/${latencies.length} errors (${(errRatio * 100).toFixed(1)}%), p95=${p95Ms}ms`,
-      statusCode: lastStatus,
+      dedupeKey: checkRateLimit ? `missing-rate-limit:${method}:${rawPath}` : undefined,
+      summary,
+      statusCode: dominantStatus,
       latencyMs: avgMs,
-      metrics: {
-        totalRequests: latencies.length,
-        errorCount,
-        rpsAchieved,
-        p50Ms,
-        p95Ms,
-        p99Ms,
+      metrics,
+      requestLog: { method, url, headers: {} },
+      responseLog: {
+        status: dominantStatus,
+        headers: {},
+        bodyPreview: summary,
       },
       evidenceKeys: [evidenceKey],
       timestamp: new Date().toISOString(),
@@ -329,6 +436,70 @@ export class ApiExecutor implements Executor {
             observations.push(`Stored unescaped HTML/script markup persisted via ${method} ${rawPath}`);
           }
         }
+
+        const knownFields = [...new Set([
+          ...(tc.params?.bodyFields ?? []),
+          ...Object.keys(tc.params?.sampleBody ?? {}),
+        ])];
+
+        const numericFields = knownFields.filter((f) =>
+          /^(amount|price|total|shippingFee|discount|quantity|qty|balance|delta|bonusCredit|credit)$/i.test(f)
+        );
+        if (numericFields.length > 0) {
+          const tamperBody: Record<string, unknown> = { ...(tc.params?.sampleBody ?? {}) };
+          for (const nf of numericFields.slice(0, 2)) tamperBody[nf] = -100;
+          const negRes = await recordProbe('business_logic_negative_tamper', url1, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(tamperBody),
+          });
+          if (negRes.status >= 200 && negRes.status < 300) {
+            observations.push(
+              `Business logic accepted negative/tampered values on [${numericFields.slice(0, 2).join(', ')}] at ${method} ${rawPath} (HTTP ${negRes.status})`
+            );
+          }
+        }
+
+        if (knownFields.length > 0 || /user|profile|account|session|register|order|checkout|admin/i.test(rawPath)) {
+          const massBody: Record<string, unknown> = {
+            ...(tc.params?.sampleBody ?? {}),
+            role: 'admin',
+            isAdmin: true,
+            walletBalance: 99999,
+          };
+          const massRes = await recordProbe('mass_assignment_probe', url1, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(massBody),
+          });
+          if (
+            massRes.status >= 200 &&
+            massRes.status < 300 &&
+            /"role"\s*:\s*"admin"|"isAdmin"\s*:\s*true|"walletBalance"\s*:\s*99999/i.test(massRes.body)
+          ) {
+            observations.push(
+              `Mass assignment persisted privileged client-supplied attributes (role/isAdmin/walletBalance) on ${method} ${rawPath}`
+            );
+          }
+        }
+
+        const urlField = knownFields.find((f) => /(url|uri|webhook|callback|carrier|endpoint|avatar|fetch)/i.test(f));
+        if (urlField) {
+          const ssrfBody: Record<string, unknown> = {
+            ...(tc.params?.sampleBody ?? {}),
+            [urlField]: 'http://169.254.169.254/latest/meta-data/',
+          };
+          const ssrfRes = await recordProbe('ssrf_loopback_probe', url1, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(ssrfBody),
+          });
+          if (ssrfRes.status >= 200 && ssrfRes.status < 300) {
+            observations.push(
+              `URL/webhook feature accepted unvalidated internal metadata target via "${urlField}" on ${method} ${rawPath} (HTTP ${ssrfRes.status})`
+            );
+          }
+        }
       } else {
         const reflectUrl = new URL(url1);
         reflectUrl.searchParams.set(qParam, markupCanary);
@@ -372,6 +543,21 @@ export class ApiExecutor implements Executor {
               observations.push(`Open redirect accepted unvalidated external Location target on ${rawPath}`);
               break;
             }
+          }
+        }
+
+        if (/webhook|preview|proxy|fetch|carrier/i.test(`${qParam} ${rawPath}`)) {
+          const getSsrfUrl = new URL(url1);
+          const urlKey = /(url|uri|webhook|callback|carrier|target)/i.test(qParam) ? qParam : 'url';
+          getSsrfUrl.searchParams.set(urlKey, 'http://169.254.169.254/latest/meta-data/');
+          const getSsrf = await recordProbe('ssrf_loopback_query_probe', getSsrfUrl.toString(), {
+            method: 'GET',
+            redirect: 'manual',
+          });
+          if (getSsrf.status >= 200 && getSsrf.status < 300) {
+            observations.push(
+              `GET URL/webhook endpoint accepted internal metadata URL (${urlKey}=169.254.169.254) without SSRF guard on ${rawPath}`
+            );
           }
         }
 
@@ -419,7 +605,7 @@ export class ApiExecutor implements Executor {
         ).length;
         if (serverErrors > 0) {
           observations.push(`Concurrent burst triggered ${serverErrors} HTTP 5xx errors on ${rawPath}`);
-        } else if (/checkout|transfer|redeem|coupon|pay/i.test(rawPath) && successes >= 4) {
+        } else if (/checkout|transfer|redeem|coupon|pay|claim|flash|withdraw/i.test(rawPath) && successes >= 4) {
           observations.push(
             `Concurrent race-condition window: ${successes}/4 parallel ${method} requests succeeded on ${rawPath} without idempotency/lock guard`
           );

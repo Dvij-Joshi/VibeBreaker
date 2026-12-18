@@ -4,10 +4,14 @@ import {
   AgentRole,
   AppSettings,
   ConnectivityResult,
+  LighthouseAuditReport,
+  LighthousePreset,
   ModelListResult,
   MonitorEvent,
   RunRecord,
   RunStartOptions,
+  SimulationPreset,
+  SimulationReport,
   TargetProject,
   TestCase,
 } from '../shared/types.js';
@@ -18,6 +22,19 @@ export interface AetherDesktopAPI {
   browserAdapterRegistered(): Promise<boolean>;
   storefrontCheck(start: boolean): Promise<{ phase: 'idle' | 'running' | 'passed' | 'failed'; step: string; frame: string | null;
     checks?: Array<{ name: string; status: string; detail: string }> }>;
+  runLighthouseCheck(targetUrl: string, preset?: LighthousePreset): Promise<LighthouseAuditReport>;
+  simulationStatus(): Promise<{
+    browserReady: boolean;
+    locustReady: boolean;
+    toxiproxyReady: boolean;
+    setupMessage: string;
+    busy: boolean;
+  }>;
+  runSimulationCheck(options: {
+    targetUrl: string;
+    preset?: SimulationPreset;
+    containerName?: string;
+  }): Promise<SimulationReport>;
   getSettings(): Promise<AppSettings>;
   saveSettings(settings: AppSettings): Promise<void>;
   testConnectivity(role: AgentRole, config: AgentLLMConfig): Promise<ConnectivityResult>;
@@ -45,6 +62,10 @@ const api: AetherDesktopAPI = {
   connectStorefront: () => ipcRenderer.invoke('storefront:connect'),
   browserAdapterRegistered: () => ipcRenderer.invoke('browser:adapter-registered'),
   storefrontCheck: (start) => ipcRenderer.invoke('storefront:check', start),
+  runLighthouseCheck: (targetUrl, preset = 'desktop') =>
+    ipcRenderer.invoke('lighthouse:run', targetUrl, preset),
+  simulationStatus: () => ipcRenderer.invoke('simulation:status'),
+  runSimulationCheck: (options) => ipcRenderer.invoke('simulation:run', options),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
   testConnectivity: (role, config) => ipcRenderer.invoke('settings:test', role, config),

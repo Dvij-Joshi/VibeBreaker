@@ -22,6 +22,7 @@ import {
   ZapIcon,
 } from './Icons';
 import { AnimatedNumber, SPRING_GENTLE, SPRING_SNAPPY } from './MotionPrimitives';
+import { SimulationReportPanel } from './SimulationReportPanel';
 
 interface Props {
   projectRuns: RunRecord[];
@@ -523,6 +524,159 @@ export function ReportsView({
               </div>
             </div>
           </div>
+
+          {((report?.endpointMetrics?.length ?? 0) > 0 || Boolean(reportRun.lighthouseReport)) && (
+            <div
+              className={`telemetry-benchmarks-grid ${
+                (report?.endpointMetrics?.length ?? 0) > 0 && reportRun.lighthouseReport
+                  ? 'has-both'
+                  : ''
+              }`}
+            >
+              {(report?.endpointMetrics?.length ?? 0) > 0 && (
+                <div className="panel">
+                  <div className="panel-head">
+                    <div className="row gap-xs">
+                      <ZapIcon size={15} />
+                      <span>Load &amp; Rate-Limit Telemetry (autocannon)</span>
+                    </div>
+                    <span className="pill">{report!.endpointMetrics.length} endpoint(s)</span>
+                  </div>
+                  <div className="bench-table-wrap">
+                    <table className="bench-table">
+                      <thead>
+                        <tr>
+                          <th>Target</th>
+                          <th>Reqs</th>
+                          <th>RPS</th>
+                          <th>Avg / p95 / p99</th>
+                          <th>KB/s</th>
+                          <th>HTTP 429</th>
+                          <th>Err</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {report!.endpointMetrics.map((m) => (
+                          <tr key={m.target}>
+                            <td className="mono tiny">{m.target}</td>
+                            <td className="mono">{m.requests}</td>
+                            <td className="mono">{m.rps ?? '-'}</td>
+                            <td className="mono">
+                              {m.avgLatencyMs} / {m.p95Ms ?? '-'} / {m.p99Ms ?? '-'} ms
+                            </td>
+                            <td className="mono">{m.throughputKBps ?? '-'}</td>
+                            <td>
+                              <span
+                                className={`pill ${
+                                  (m.statusCounts?.s429 ?? 0) > 0 ? 'pill-ok' : ''
+                                }`}
+                              >
+                                {m.statusCounts?.s429 ?? 0}
+                              </span>
+                            </td>
+                            <td className="mono">{m.failures}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {reportRun.lighthouseReport && (
+                <div className="panel">
+                  <div className="panel-head">
+                    <div className="row gap-xs">
+                      <ActivityIcon size={15} />
+                      <span>Lighthouse Web &amp; Security Scorecard</span>
+                    </div>
+                    <div className="row gap-xs">
+                      <span className="pill">{reportRun.lighthouseReport.preset}</span>
+                      {reportRun.lighthouseReport.htmlArtifactKey && (
+                        <button
+                          type="button"
+                          className="ghost-btn small"
+                          onClick={() =>
+                            onInspectArtifact(reportRun.lighthouseReport!.htmlArtifactKey!)
+                          }
+                        >
+                          Open HTML Report
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {reportRun.lighthouseReport.error ? (
+                    <div className="alert-warn">
+                      <span>{reportRun.lighthouseReport.error}</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="lh-score-grid lh-score-grid-compact">
+                        {[
+                          { label: 'Perf', val: reportRun.lighthouseReport.scores.performance },
+                          { label: 'A11y', val: reportRun.lighthouseReport.scores.accessibility },
+                          { label: 'Best Prac', val: reportRun.lighthouseReport.scores.bestPractices },
+                          { label: 'SEO', val: reportRun.lighthouseReport.scores.seo },
+                        ].map((s) => {
+                          const tone = s.val >= 90 ? 'safe' : s.val >= 50 ? 'warn' : 'danger';
+                          return (
+                            <div key={s.label} className={`lh-score-card lh-tone-${tone}`}>
+                              <span className="lh-score-label">{s.label}</span>
+                              <div className="lh-score-value mono">
+                                {s.val}
+                                <small>/100</small>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="lh-cwv-strip" style={{ marginTop: 10 }}>
+                        <div className="lh-cwv-cell">
+                          <small>LCP</small>
+                          <strong className="mono">
+                            {reportRun.lighthouseReport.metrics.lcpDisplay ?? 'n/a'}
+                          </strong>
+                        </div>
+                        <div className="lh-cwv-cell">
+                          <small>CLS</small>
+                          <strong className="mono">
+                            {reportRun.lighthouseReport.metrics.clsDisplay ?? 'n/a'}
+                          </strong>
+                        </div>
+                        <div className="lh-cwv-cell">
+                          <small>FCP</small>
+                          <strong className="mono">
+                            {reportRun.lighthouseReport.metrics.fcpDisplay ?? 'n/a'}
+                          </strong>
+                        </div>
+                        <div className="lh-cwv-cell">
+                          <small>TBT</small>
+                          <strong className="mono">
+                            {reportRun.lighthouseReport.metrics.tbtDisplay ?? 'n/a'}
+                          </strong>
+                        </div>
+                        <div className="lh-cwv-cell">
+                          <small>TTFB</small>
+                          <strong className="mono">
+                            {reportRun.lighthouseReport.metrics.ttfbDisplay ?? 'n/a'}
+                          </strong>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {reportRun.simulationReport && (
+            <div style={{ marginBottom: 14 }}>
+              <SimulationReportPanel
+                report={reportRun.simulationReport}
+                onInspectArtifact={onInspectArtifact}
+              />
+            </div>
+          )}
 
           {/* Layer & Sub-View Switcher Toolbar (Zero bloated boxes) */}
           <div className="panel toolbar-bar">

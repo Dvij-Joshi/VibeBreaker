@@ -85,17 +85,22 @@ export interface TestCase {
     method?: string;
     path?: string;
     queryParam?: string;
+    bodyFields?: string[];
     sampleBody?: Record<string, unknown>;
     requiresAuth?: boolean;
+    featureName?: string;
+    businessInvariants?: string[];
+    rolesAllowed?: string[];
     loadRps?: number;
     loadDurationSec?: number;
+    checkRateLimit?: boolean;
     chaosTargetId?: string;
     chaosFault?: ChaosTargetSpec['allowedFaults'][number];
     chaosDurationMs?: number;
     chaosLatencyMs?: number;
   };
   lineage: {
-    source: 'recon' | 'analyst_feedback';
+    source: 'recon' | 'analyst_feedback' | 'manifest';
     refId: string;
   };
   status: TestCaseStatus;
@@ -137,6 +142,29 @@ export interface AttackSurfaceDbModel {
   manifestSourced: boolean;
 }
 
+export interface AttackSurfaceFeature {
+  name: string;
+  description: string;
+  entryRoutes: string[];
+  rolesAllowed: string[];
+  clientControlledFields: string[];
+  businessInvariants: string[];
+  sensitiveSideEffects: string[];
+}
+
+export interface AttackSurfaceWorkflow {
+  name: string;
+  steps: string[];
+  mustEnforce: string[];
+}
+
+export interface AttackSurfaceRole {
+  name: string;
+  privilegeLevel: number;
+  loginRoute?: string;
+  privilegedRoutes: string[];
+}
+
 export interface AttackSurfaceMap {
   runId: string;
   targetBaseUrl: string;
@@ -147,6 +175,9 @@ export interface AttackSurfaceMap {
   authBoundaries: string[];
   dbModels: AttackSurfaceDbModel[];
   techStack: Record<string, string>;
+  features?: AttackSurfaceFeature[];
+  workflows?: AttackSurfaceWorkflow[];
+  roles?: AttackSurfaceRole[];
 }
 
 export interface ExecutionResult {
@@ -167,6 +198,16 @@ export interface ExecutionResult {
     p50Ms: number;
     p95Ms: number;
     p99Ms: number;
+    minMs?: number;
+    maxMs?: number;
+    avgMs?: number;
+    stddevMs?: number;
+    throughputKBps?: number;
+    non2xxCount?: number;
+    timeouts?: number;
+    statusCounts?: { s2xx: number; s3xx: number; s4xx: number; s429: number; s5xx: number };
+    engine?: 'autocannon' | 'rate_limit_burst';
+    rateLimited?: boolean;
   };
   requestLog?: {
     method: string;
@@ -234,6 +275,155 @@ export interface PriorRunDiff {
   avgLatencyDeltaMs: number;
 }
 
+export type LighthousePreset = 'desktop' | 'mobile' | 'unthrottled';
+
+export interface LighthouseAuditIssue {
+  id: string;
+  category: 'performance' | 'accessibility' | 'best-practices' | 'seo';
+  title: string;
+  description: string;
+  displayValue?: string;
+  score: number;
+}
+
+export interface LighthouseAuditReport {
+  url: string;
+  preset: LighthousePreset;
+  fetchedAt: string;
+  scores: {
+    performance: number;
+    accessibility: number;
+    bestPractices: number;
+    seo: number;
+  };
+  metrics: {
+    lcpMs?: number;
+    lcpDisplay?: string;
+    cls?: number;
+    clsDisplay?: string;
+    fcpMs?: number;
+    fcpDisplay?: string;
+    tbtMs?: number;
+    tbtDisplay?: string;
+    ttfbMs?: number;
+    ttfbDisplay?: string;
+  };
+  issues: LighthouseAuditIssue[];
+  htmlArtifactKey?: string;
+  jsonArtifactKey?: string;
+  summary: string;
+  error?: string;
+}
+
+export type NetworkProfileId = 'fiber_wifi' | 'average_mobile' | 'slow_3g' | 'flaky_drop';
+
+export interface NetworkProfileSpec {
+  id: NetworkProfileId;
+  label: string;
+  port: number;
+  latencyMs: number;
+  jitterMs: number;
+  bandwidthKBps?: number;
+  slicerAvgBytes?: number;
+  slowCloseMs?: number;
+}
+
+export type SimulationPreset = 'smoke_mix' | 'launch_spike' | 'breakpoint_ramp';
+
+export interface SimulationStepSpec {
+  method: 'GET' | 'POST';
+  path: string;
+  body?: Record<string, unknown>;
+}
+
+export interface SimulationPersonaSpec {
+  id: string;
+  name: string;
+  weightPct: number;
+  networkProfile: NetworkProfileId;
+  thinkTimeMinMs: number;
+  thinkTimeMaxMs: number;
+  steps: SimulationStepSpec[];
+}
+
+export interface SimulationSample {
+  elapsedSec: number;
+  users: number;
+  rps: number;
+  failRatioPct: number;
+  p50Ms: number;
+  p95Ms: number;
+  cpuPct?: number;
+  memMb?: number;
+  memPct?: number;
+}
+
+export interface PersonaMetricsRow {
+  personaId: string;
+  personaName: string;
+  networkProfile: NetworkProfileId;
+  requests: number;
+  failures: number;
+  failRatePct: number;
+  p50Ms: number;
+  p95Ms: number;
+  avgMs: number;
+}
+
+export interface SlowUxProbeResult {
+  ok: boolean;
+  profile: 'slow_3g_disconnect';
+  pageUrl: string;
+  domContentLoadedMs: number;
+  loadEventMs?: number;
+  consoleErrorCount: number;
+  pageErrorCount: number;
+  http5xxCount: number;
+  duplicatePostCount: number;
+  offlineRecoveryOk: boolean;
+  summary: string;
+  screenshotBase64?: string;
+  error?: string;
+}
+
+export interface ResourceTelemetrySummary {
+  containerName?: string;
+  prometheusScraped: boolean;
+  peakCpuPct?: number;
+  peakMemMb?: number;
+  peakMemPct?: number;
+  processRssMb?: number;
+  sampleCount: number;
+}
+
+export interface SimulationReport {
+  preset: SimulationPreset;
+  targetUrl: string;
+  startedAt: string;
+  endedAt: string;
+  durationSec: number;
+  targetUsers: number;
+  spawnRatePerSec: number;
+  totalRequests: number;
+  totalFailures: number;
+  failRatePct: number;
+  peakRps: number;
+  avgRps: number;
+  p50Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+  toxiproxyUsed: boolean;
+  breakpointUsers?: number;
+  verdict: string;
+  personas: PersonaMetricsRow[];
+  timeline: SimulationSample[];
+  resources?: ResourceTelemetrySummary;
+  slowUxProbe?: SlowUxProbeResult;
+  locustScriptArtifactKey?: string;
+  rawStatsArtifactKey?: string;
+  error?: string;
+}
+
 export interface FinalReport {
   runId: string;
   targetUrl: string;
@@ -252,6 +442,11 @@ export interface FinalReport {
     requests: number;
     avgLatencyMs: number;
     failures: number;
+    rps?: number;
+    p95Ms?: number;
+    p99Ms?: number;
+    throughputKBps?: number;
+    statusCounts?: { s2xx: number; s3xx: number; s4xx: number; s429: number; s5xx: number };
   }>;
   rankedFindings: Finding[];
   manifestContradictions: Finding[];
@@ -279,6 +474,8 @@ export interface RunRecord {
   results: ExecutionResult[];
   findings: Finding[];
   faultEvents: ChaosFaultEvent[];
+  lighthouseReport?: LighthouseAuditReport;
+  simulationReport?: SimulationReport;
   report?: FinalReport;
 }
 
@@ -320,6 +517,11 @@ export interface RunStartOptions {
   requireApproval?: boolean;
   browserTestingOptIn?: boolean;
   browserInternalsOptIn?: boolean;
+  runLighthouse?: boolean;
+  lighthousePreset?: LighthousePreset;
+  runSimulation?: boolean;
+  simulationPreset?: SimulationPreset;
+  simulationContainerName?: string;
 }
 
 export interface ExecutorContext {

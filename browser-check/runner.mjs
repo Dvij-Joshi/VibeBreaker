@@ -1,6 +1,11 @@
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { createReferenceServer } from './fixture.mjs';
@@ -960,6 +965,447 @@ async function runAuditJob(jobId, payload) {
   }
 }
 
+// Lighthouse audit runner (/lighthouse)
+const lighthouseJobs = new Map();
+
+function pruneLighthouseJobs(maxKeep = 20) {
+  if (lighthouseJobs.size <= maxKeep) return;
+  for (const [id, entry] of lighthouseJobs) {
+    if (lighthouseJobs.size <= maxKeep) break;
+    if (entry.phase !== 'running') lighthouseJobs.delete(id);
+  }
+}
+
+function translateDockerLoopbackUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  if (['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsed.hostname.toLowerCase())) {
+    parsed.hostname = 'host.docker.internal';
+  }
+  return parsed.toString();
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 9223;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForChromeDevTools(port, stateRef, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (stateRef.aborted) throw new Error('Lighthouse audit aborted before Chromium started.');
+    if (stateRef.exited) {
+      throw new Error(`Chromium exited early (${stateRef.exitCode}): ${stateRef.stderr.slice(0, 240)}`);
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(800) });
+      if (res.ok) return;
+    } catch {
+      // keep polling until deadline
+    }
+    await delay(150);
+  }
+  throw new Error(`Timed out waiting for Chromium DevTools port ${port}.`);
+}
+
+function buildLighthouseConfig(preset) {
+  if (preset === 'mobile') {
+    return {
+      extends: 'lighthouse:default',
+      settings: {
+        formFactor: 'mobile',
+        throttlingMethod: 'simulate',
+        onlyCategories: ['performance', 'accessibility', 'best-practices', 'seo'],
+      },
+    };
+  }
+  if (preset === 'unthrottled') {
+    return {
+      extends: 'lighthouse:default',
+      settings: {
+        formFactor: 'desktop',
+        throttlingMethod: 'provided',
+        screenEmulation: {
+          mobile: false,
+          width: 1350,
+          height: 940,
+          deviceScaleFactor: 1,
+          disabled: false,
+        },
+        emulatedUserAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        onlyCategories: ['performance', 'accessibility', 'best-practices', 'seo'],
+      },
+    };
+  }
+  return {
+    extends: 'lighthouse:default',
+    settings: {
+      formFactor: 'desktop',
+      throttlingMethod: 'simulate',
+      throttling: {
+        rttMs: 40,
+        throughputKbps: 10240,
+        cpuSlowdownMultiplier: 1,
+        requestLatencyMs: 0,
+        downloadThroughputKbps: 0,
+        uploadThroughputKbps: 0,
+      },
+      screenEmulation: {
+        mobile: false,
+        width: 1350,
+        height: 940,
+        deviceScaleFactor: 1,
+        disabled: false,
+      },
+      emulatedUserAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      onlyCategories: ['performance', 'accessibility', 'best-practices', 'seo'],
+    },
+  };
+}
+
+function extractLighthouseReport(displayUrl, preset, lhr) {
+  const cats = lhr.categories ?? {};
+  const audits = lhr.audits ?? {};
+  const scorePct = (id) => Math.round((typeof cats[id]?.score === 'number' ? cats[id].score : 0) * 100);
+  const scores = {
+    performance: scorePct('performance'),
+    accessibility: scorePct('accessibility'),
+    bestPractices: scorePct('best-practices'),
+    seo: scorePct('seo'),
+  };
+
+  const numMetric = (id) => (typeof audits[id]?.numericValue === 'number' ? Math.round(audits[id].numericValue * 100) / 100 : undefined);
+  const dispMetric = (id) => (typeof audits[id]?.displayValue === 'string' ? audits[id].displayValue : undefined);
+
+  const metrics = {
+    lcpMs: numMetric('largest-contentful-paint'),
+    lcpDisplay: dispMetric('largest-contentful-paint'),
+    cls: typeof audits['cumulative-layout-shift']?.numericValue === 'number'
+      ? Math.round(audits['cumulative-layout-shift'].numericValue * 1000) / 1000
+      : undefined,
+    clsDisplay: dispMetric('cumulative-layout-shift'),
+    fcpMs: numMetric('first-contentful-paint'),
+    fcpDisplay: dispMetric('first-contentful-paint'),
+    tbtMs: numMetric('total-blocking-time'),
+    tbtDisplay: dispMetric('total-blocking-time'),
+    ttfbMs: numMetric('server-response-time'),
+    ttfbDisplay: dispMetric('server-response-time'),
+  };
+
+  const categoryMap = [
+    ['performance', cats.performance],
+    ['accessibility', cats.accessibility],
+    ['best-practices', cats['best-practices']],
+    ['seo', cats.seo],
+  ];
+  const seenIds = new Set();
+  const weightedIssues = [];
+
+  for (const [catName, catObj] of categoryMap) {
+    const refs = Array.isArray(catObj?.auditRefs) ? catObj.auditRefs : [];
+    for (const ref of refs) {
+      const id = ref?.id;
+      if (!id || seenIds.has(id)) continue;
+      const audit = audits[id];
+      if (!audit || typeof audit.score !== 'number') continue;
+      if (['informative', 'notApplicable', 'manual'].includes(audit.scoreDisplayMode)) continue;
+      if (audit.score >= 0.9) continue;
+      seenIds.add(id);
+      weightedIssues.push({
+        weight: typeof ref.weight === 'number' ? ref.weight : 0,
+        issue: {
+          id,
+          category: catName,
+          title: String(audit.title ?? id),
+          description: String(audit.description ?? '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').slice(0, 280),
+          ...(audit.displayValue ? { displayValue: String(audit.displayValue).slice(0, 120) } : {}),
+          score: Math.round(audit.score * 100) / 100,
+        },
+      });
+    }
+  }
+
+  weightedIssues.sort((a, b) => a.issue.score - b.issue.score || b.weight - a.weight);
+  const issues = weightedIssues.slice(0, 40).map((entry) => entry.issue);
+
+  return {
+    url: displayUrl,
+    preset,
+    fetchedAt: new Date().toISOString(),
+    scores,
+    metrics,
+    issues,
+    summary: `Performance ${scores.performance}, Accessibility ${scores.accessibility}, Best Practices ${scores.bestPractices}, SEO ${scores.seo} (${preset}) — ${issues.length} audit findings.`,
+  };
+}
+
+async function runLighthouseJob(jobId, payload) {
+  const job = lighthouseJobs.get(jobId);
+  if (!job) return;
+  const preset = ['desktop', 'mobile', 'unthrottled'].includes(payload?.preset) ? payload.preset : 'desktop';
+  const rawUrl = String(payload?.targetUrl ?? '');
+  const stateRef = { aborted: false, exited: false, exitCode: null, stderr: '' };
+  let chromeChild;
+  const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vb-lighthouse-'));
+
+  job.abort = () => {
+    stateRef.aborted = true;
+    try { chromeChild?.kill('SIGKILL'); } catch {}
+    if (job.phase === 'running') {
+      job.phase = 'failed';
+      job.step = 'Lighthouse audit aborted';
+      job.error = 'Aborted';
+    }
+  };
+
+  try {
+    const auditedUrl = translateDockerLoopbackUrl(rawUrl);
+    job.step = `Launching headless Chromium (${preset}) for ${rawUrl}`;
+    const port = await getFreePort();
+    const execPath = chromium.executablePath();
+    chromeChild = spawn(
+      execPath,
+      [
+        '--headless=new',
+        `--remote-debugging-port=${port}`,
+        `--user-data-dir=${userDataDir}`,
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-background-networking',
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] }
+    );
+    chromeChild.stderr?.on('data', (chunk) => {
+      stateRef.stderr = (stateRef.stderr + chunk.toString('utf8')).slice(-2000);
+    });
+    chromeChild.once('exit', (code) => {
+      stateRef.exited = true;
+      stateRef.exitCode = code;
+    });
+
+    await waitForChromeDevTools(port, stateRef, 15000);
+    if (stateRef.aborted) return;
+
+    job.step = `Running Lighthouse (${preset}) audit on ${rawUrl}`;
+    const { default: lighthouse } = await import('lighthouse');
+    const lhConfig = buildLighthouseConfig(preset);
+    const runnerResult = await lighthouse(
+      auditedUrl,
+      {
+        port,
+        output: 'html',
+        logLevel: 'silent',
+      },
+      lhConfig
+    );
+
+    if (stateRef.aborted) return;
+    if (!runnerResult?.lhr) {
+      throw new Error('Lighthouse did not return a valid result payload.');
+    }
+    const lhr = runnerResult.lhr;
+    if (lhr.runtimeError?.message && Object.values(lhr.categories ?? {}).every((c) => c?.score === null)) {
+      throw new Error(`Lighthouse runtime error (${lhr.runtimeError.code ?? 'unknown'}): ${lhr.runtimeError.message}`);
+    }
+
+    job.report = extractLighthouseReport(rawUrl, preset, lhr);
+    job.htmlReport = typeof runnerResult.report === 'string'
+      ? runnerResult.report
+      : Array.isArray(runnerResult.report)
+        ? String(runnerResult.report[0] ?? '')
+        : '';
+    job.lhrJson = JSON.stringify(lhr, null, 2);
+    job.phase = 'passed';
+    job.step = `Lighthouse complete (${preset}): Perf ${job.report.scores.performance}, A11y ${job.report.scores.accessibility}`;
+  } catch (err) {
+    if (!stateRef.aborted) {
+      job.phase = 'failed';
+      job.error = err instanceof Error ? err.message : String(err);
+      job.step = `Lighthouse failed: ${job.error.slice(0, 140)}`;
+    }
+  } finally {
+    try { chromeChild?.kill('SIGKILL'); } catch {}
+    await delay(100);
+    await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// Slow-3G & Offline-Reconnect UX Probe (/simulate-ux)
+const slowUxJobs = new Map();
+
+async function runSlowUxJob(jobId, payload) {
+  const job = slowUxJobs.get(jobId);
+  if (!job) return;
+  const rawUrl = String(payload?.targetUrl ?? '');
+  let browser;
+  let aborted = false;
+  job.abort = () => {
+    aborted = true;
+    if (job.phase === 'running') {
+      job.phase = 'failed';
+      job.error = 'Aborted';
+    }
+    void browser?.close().catch(() => {});
+  };
+
+  try {
+    const targetUrl = translateDockerLoopbackUrl(rawUrl);
+    browser = await chromium.launch();
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      isMobile: true,
+      hasTouch: true,
+      deviceScaleFactor: 2,
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(12000);
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Network.enable');
+    await cdp.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 400,
+      downloadThroughput: Math.floor((500 * 1024) / 8),
+      uploadThroughput: Math.floor((250 * 1024) / 8),
+    });
+
+    const consoleErrors = [];
+    const pageErrors = [];
+    let http5xxCount = 0;
+    const postTimestamps = new Map();
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text().slice(0, 160));
+    });
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message.slice(0, 160));
+    });
+    page.on('request', (req) => {
+      if (req.method() === 'POST') {
+        const key = req.url().split('?')[0];
+        const list = postTimestamps.get(key) ?? [];
+        list.push(Date.now());
+        postTimestamps.set(key, list);
+      }
+    });
+    page.on('response', (res) => {
+      if (res.status() >= 500) http5xxCount += 1;
+    });
+
+    const navStart = Date.now();
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    await delay(500);
+    if (aborted) return;
+
+    const timing = await page.evaluate(() => {
+      const nav = performance.getEntriesByType('navigation')[0];
+      return nav
+        ? {
+            dcl: Math.round(nav.domContentLoadedEventEnd),
+            load: Math.round(nav.loadEventEnd),
+          }
+        : { dcl: 0, load: 0 };
+    }).catch(() => ({ dcl: Date.now() - navStart, load: 0 }));
+
+    // Double-click safe benign action button (add/cart/submit/check, never delete/logout) to test Slow-3G double-submit guard
+    const targetBtnIndex = await page.evaluate(() => {
+      const btns = [...document.querySelectorAll('button, input[type="submit"]')];
+      for (let i = 0; i < btns.length; i++) {
+        const el = btns[i];
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0 || el.disabled) continue;
+        const label = `${el.textContent || ''} ${el.getAttribute('value') || ''}`.trim();
+        if (/delete|remove|logout|sign out|reset|clear|abort/i.test(label)) continue;
+        if (/add|cart|buy|checkout|submit|search|apply|save|order/i.test(label)) return i;
+      }
+      return -1;
+    }).catch(() => -1);
+
+    if (targetBtnIndex >= 0 && !aborted) {
+      const btn = page.locator('button, input[type="submit"]').nth(targetBtnIndex);
+      await btn.click({ timeout: 3000 }).catch(() => {});
+      await delay(80);
+      await btn.click({ timeout: 1200, noWaitAfter: true }).catch(() => {});
+      await delay(900);
+    }
+
+    let duplicatePostCount = 0;
+    for (const times of postTimestamps.values()) {
+      for (let i = 1; i < times.length; i++) {
+        if (times[i] - times[i - 1] <= 1800) duplicatePostCount += 1;
+      }
+    }
+
+    // Toggle offline briefly -> reconnect -> ensure page remains interactive without crash
+    let offlineRecoveryOk = true;
+    try {
+      await cdp.send('Network.emulateNetworkConditions', {
+        offline: true,
+        latency: 0,
+        downloadThroughput: 0,
+        uploadThroughput: 0,
+      });
+      await delay(500);
+      await cdp.send('Network.emulateNetworkConditions', {
+        offline: false,
+        latency: 400,
+        downloadThroughput: Math.floor((500 * 1024) / 8),
+        uploadThroughput: Math.floor((250 * 1024) / 8),
+      });
+      const reloadRes = await page.reload({ waitUntil: 'domcontentloaded', timeout: 12000 });
+      offlineRecoveryOk = Boolean(reloadRes && reloadRes.status() < 500);
+    } catch {
+      offlineRecoveryOk = false;
+    }
+
+    const screenshotBuf = await page.screenshot({ type: 'jpeg', quality: 65 }).catch(() => null);
+    const screenshotBase64 = screenshotBuf
+      ? 'data:image/jpeg;base64,' + screenshotBuf.toString('base64')
+      : undefined;
+
+    const ok =
+      pageErrors.length === 0 &&
+      http5xxCount === 0 &&
+      duplicatePostCount === 0 &&
+      offlineRecoveryOk;
+
+    job.result = {
+      ok,
+      profile: 'slow_3g_disconnect',
+      pageUrl: rawUrl,
+      domContentLoadedMs: timing.dcl || Date.now() - navStart,
+      ...(timing.load ? { loadEventMs: timing.load } : {}),
+      consoleErrorCount: consoleErrors.length,
+      pageErrorCount: pageErrors.length,
+      http5xxCount,
+      duplicatePostCount,
+      offlineRecoveryOk,
+      summary: ok
+        ? `Slow-3G UX probe passed (${timing.dcl || Date.now() - navStart}ms DCL, offline recovery OK, 0 duplicate POSTs/5xx errors).`
+        : `Slow-3G UX issues: 5xx=${http5xxCount}, pageErrors=${pageErrors.length}, duplicatePosts=${duplicatePostCount}, offlineRecovery=${offlineRecoveryOk}.`,
+      ...(screenshotBase64 ? { screenshotBase64 } : {}),
+    };
+    job.phase = 'passed';
+  } catch (err) {
+    if (!aborted) {
+      job.phase = 'failed';
+      job.error = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    await browser?.close().catch(() => {});
+  }
+}
+
 http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1:4179');
   if (url.pathname === '/check' && ['GET', 'POST'].includes(req.method)) {
@@ -971,7 +1417,7 @@ http.createServer(async (req, res) => {
       if (state.phase !== 'running') void run();
     }
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(state));
+    res.end(JSON.stringify({ ...state, capabilities: { lighthouse: true, slowUx: true } }));
     return;
   }
 
@@ -1145,6 +1591,132 @@ http.createServer(async (req, res) => {
     };
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(publicState));
+    return;
+  }
+
+  if (url.pathname === '/lighthouse' && req.method === 'POST') {
+    if (req.headers['x-aether-check'] !== 'lighthouse') {
+      res.writeHead(403).end();
+      return;
+    }
+    try {
+      const payload = await readJsonBody(req);
+      if (!payload?.targetUrl) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'targetUrl is required' }));
+        return;
+      }
+      pruneLighthouseJobs();
+      const jobId = crypto.randomUUID();
+      lighthouseJobs.set(jobId, {
+        jobId,
+        phase: 'running',
+        step: `Queued Lighthouse (${payload.preset ?? 'desktop'}) audit`,
+        report: null,
+        htmlReport: '',
+        lhrJson: '',
+        error: null,
+        abort: null,
+      });
+      void runLighthouseJob(jobId, payload);
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  const lhAbortMatch = url.pathname.match(/^\/lighthouse\/([^/]+)\/abort$/);
+  if (lhAbortMatch && req.method === 'POST') {
+    const job = lighthouseJobs.get(lhAbortMatch[1]);
+    if (job?.abort) job.abort();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: Boolean(job) }));
+    return;
+  }
+
+  const lhStatusMatch = url.pathname.match(/^\/lighthouse\/([^/]+)$/);
+  if (lhStatusMatch && req.method === 'GET') {
+    const job = lighthouseJobs.get(lhStatusMatch[1]);
+    if (!job) {
+      res.writeHead(404).end();
+      return;
+    }
+    const payload = {
+      jobId: job.jobId,
+      phase: job.phase,
+      step: job.step,
+      error: job.error,
+      ...(job.phase === 'passed'
+        ? {
+            report: job.report,
+            htmlReport: job.htmlReport,
+            lhrJson: job.lhrJson,
+          }
+        : {}),
+    };
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(payload));
+    return;
+  }
+
+  if (url.pathname === '/simulate-ux' && req.method === 'POST') {
+    if (req.headers['x-aether-check'] !== 'simulate-ux') {
+      res.writeHead(403).end();
+      return;
+    }
+    try {
+      const payload = await readJsonBody(req);
+      if (!payload?.targetUrl) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'targetUrl is required' }));
+        return;
+      }
+      if (slowUxJobs.size > 16) {
+        for (const [k, v] of slowUxJobs) {
+          if (v.phase !== 'running') {
+            slowUxJobs.delete(k);
+            break;
+          }
+        }
+      }
+      const jobId = crypto.randomUUID();
+      slowUxJobs.set(jobId, { jobId, phase: 'running', error: null, result: null, abort: null });
+      void runSlowUxJob(jobId, payload);
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  const uxAbortMatch = url.pathname.match(/^\/simulate-ux\/([^/]+)\/abort$/);
+  if (uxAbortMatch && req.method === 'POST') {
+    const job = slowUxJobs.get(uxAbortMatch[1]);
+    if (job?.abort) job.abort();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: Boolean(job) }));
+    return;
+  }
+
+  const uxStatusMatch = url.pathname.match(/^\/simulate-ux\/([^/]+)$/);
+  if (uxStatusMatch && req.method === 'GET') {
+    const job = slowUxJobs.get(uxStatusMatch[1]);
+    if (!job) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({
+      jobId: job.jobId,
+      phase: job.phase,
+      error: job.error,
+      ...(job.phase === 'passed' ? { result: job.result } : {}),
+    }));
     return;
   }
 

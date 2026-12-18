@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { compileFinalReport, runLiveRecon } from '../src/core/agents.ts';
+import { analyzeResultsAndAdapt, compileFinalReport, designTestCases, parseManifestYaml, runLiveRecon } from '../src/core/agents.ts';
 import { splitCaseOutcomes } from '../src/shared/caseOutcomes.ts';
 import { createDockerBrowserAdapter, filterBrowserActionsForScope } from '../src/core/browser-adapter.ts';
 import {
@@ -13,6 +13,15 @@ import {
   ChaosExecutor,
   registerBrowserExecutor,
 } from '../src/core/executors.ts';
+import { lighthouseReportToFindings, runLighthouseAudit } from '../src/core/lighthouse.ts';
+import { openManagedToxiproxySession } from '../src/core/network-sim.ts';
+import {
+  buildDefaultPopulationPlan,
+  detectSimulationBreakpoint,
+  executeFullSimulation,
+  simulationReportToFindings,
+} from '../src/core/population.ts';
+import { parseDockerStatsMemMb, parsePrometheusMetricsText } from '../src/core/telemetry.ts';
 import { callAgentJson, extractJson, HttpLLMClient, LLMClient, MissingAgentConfigError } from '../src/core/llm.ts';
 import { RunOrchestrator } from '../src/core/orchestrator.ts';
 import {
@@ -1626,7 +1635,7 @@ test('RunOrchestrator.startRun defaults browser opt-ins on fresh installs and ho
     // Fresh-install defaults run browser & DevTools cases automatically
     const runDefaultEnabled = await orchestrator.startRun(
       { targetUrl, skipLoad: true, requireApproval: false },
-      () => {},
+      () => { },
       settings
     );
     assert.equal(
@@ -1647,7 +1656,7 @@ test('RunOrchestrator.startRun defaults browser opt-ins on fresh installs and ho
         browserTestingOptIn: false,
         browserInternalsOptIn: false,
       },
-      () => {},
+      () => { },
       settings
     );
     assert.equal(
@@ -1672,7 +1681,7 @@ test('RunOrchestrator.startRun defaults browser opt-ins on fresh installs and ho
         browserTestingOptIn: true,
         browserInternalsOptIn: true,
       },
-      () => {},
+      () => { },
       legacySettings
     );
     assert.equal(
@@ -1742,7 +1751,7 @@ test('DockerBrowserAdapter awaits ensureRunnerReady and uses resolved runner URL
         dryRun: false,
         safety: settings.safety,
         signal: new AbortController().signal,
-        emit: () => {},
+        emit: () => { },
         saveArtifact: (h, c, e) => store.saveArtifact(h, c, e),
         guardedFetch: fetch,
       }
@@ -1822,4 +1831,935 @@ test('HttpLLMClient caches Groq jsonMode rejection across calls and separates pa
   );
   assert.equal(second.routes[0].path, '/ok');
   assert.deepEqual(seenResponseFormats, [true, false, false, false, false]);
+});
+
+test('ApiExecutor autocannon benchmarks load, emits ticks, and detects missing vs active HTTP 429 rate limits', async () => {
+  let limitedCalls = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    if (req.url === '/api/login' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"authenticated":false}');
+      return;
+    }
+    if (req.url === '/api/limited-login' && req.method === 'POST') {
+      limitedCalls += 1;
+      if (limitedCalls > 4) {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end('{"error":"too many requests"}');
+      } else {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end('{"error":"invalid credentials"}');
+      }
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-autocannon-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const apiExecutor = new ApiExecutor();
+    const emitted: MonitorEvent[] = [];
+
+    const safetyCfg = {
+      ...createDefaultSettings().safety,
+      allowlist: [`127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`],
+      maxRequestsPerMinute: 1200,
+    };
+    const makeCtx = (runId: string) => ({
+      runId,
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety: safetyCfg,
+      signal: new AbortController().signal,
+      emit: (ev: Omit<MonitorEvent, 'id' | 'runId' | 'timestamp'>) =>
+        emitted.push({ ...ev, id: `ev_${emitted.length}`, runId, timestamp: new Date().toISOString() }),
+      saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
+        store.saveArtifact(name, content, ext),
+      guardedFetch: createGuardedFetch(
+        safetyCfg,
+        new GlobalRateLimiter(1200),
+        new KillSwitch()
+      ),
+    });
+
+    const loadTc: TestCase = {
+      id: 'tc_load_health',
+      runId: 'run_ac',
+      type: 'api_load',
+      platform: 'api',
+      target: 'GET /health',
+      hypothesis: 'Baseline autocannon throughput benchmark',
+      expected_safe_behavior: 'Sustained HTTP 200 without 5xx failures',
+      steps: ['Run 1s autocannon benchmark'],
+      params: { method: 'GET', path: '/health', loadRps: 20, loadDurationSec: 1 },
+      lineage: { source: 'recon', refId: 'health' },
+      status: 'running',
+      createdAt: new Date().toISOString(),
+    };
+    const loadRes = await apiExecutor.execute(loadTc, makeCtx('run_ac'));
+    assert.equal(loadRes.ok, true);
+    assert.equal(loadRes.metrics?.engine, 'autocannon');
+    assert.ok((loadRes.metrics?.totalRequests ?? 0) >= 10);
+    assert.ok((loadRes.metrics?.statusCounts?.s2xx ?? 0) >= 10);
+    assert.ok(typeof loadRes.metrics?.p95Ms === 'number');
+    assert.ok(loadRes.evidenceKeys.length === 1);
+    assert.ok(emitted.some((e) => e.message.includes('autocannon load')));
+
+    const noLimitTc: TestCase = {
+      id: 'tc_ratelimit_open',
+      runId: 'run_ac',
+      type: 'api_load',
+      platform: 'api',
+      target: 'POST /api/login',
+      hypothesis: 'Brute-force rate limiting enforcement (HTTP 429)',
+      expected_safe_behavior: 'Return HTTP 429 after rapid login attempts',
+      steps: ['Burst POST requests'],
+      params: { method: 'POST', path: '/api/login', checkRateLimit: true, loadRps: 20, loadDurationSec: 1 },
+      lineage: { source: 'recon', refId: 'login' },
+      status: 'running',
+      createdAt: new Date().toISOString(),
+    };
+    const noLimitRes = await apiExecutor.execute(noLimitTc, makeCtx('run_ac'));
+    assert.equal(noLimitRes.ok, false);
+    assert.equal(noLimitRes.metrics?.engine, 'rate_limit_burst');
+    assert.equal(noLimitRes.metrics?.rateLimited, false);
+    assert.match(noLimitRes.summary, /No brute-force rate limiting \(HTTP 429\)/);
+
+    const limitedTc: TestCase = {
+      id: 'tc_ratelimit_ok',
+      runId: 'run_ac',
+      type: 'api_load',
+      platform: 'api',
+      target: 'POST /api/limited-login',
+      hypothesis: 'Rate limiting blocks repeated auth probes',
+      expected_safe_behavior: 'Return HTTP 429 after threshold',
+      steps: ['Burst POST requests'],
+      params: {
+        method: 'POST',
+        path: '/api/limited-login',
+        checkRateLimit: true,
+        loadRps: 20,
+        loadDurationSec: 1,
+      },
+      lineage: { source: 'recon', refId: 'limited_login' },
+      status: 'running',
+      createdAt: new Date().toISOString(),
+    };
+    const limitedRes = await apiExecutor.execute(limitedTc, makeCtx('run_ac'));
+    assert.equal(limitedRes.ok, true);
+    assert.equal(limitedRes.metrics?.rateLimited, true);
+    assert.ok((limitedRes.metrics?.statusCounts?.s429 ?? 0) > 0);
+  } finally {
+    server.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Lighthouse: runLighthouseAudit enforces allowlist, saves artifacts, and maps frontend security/perf findings', async () => {
+  await assert.rejects(
+    runLighthouseAudit({
+      targetUrl: 'http://blocked.example.com',
+      preset: 'desktop',
+      allowlist: ['localhost:4010'],
+    }),
+    SafetyBlockedError
+  );
+
+  let pollCount = 0;
+  const mockRunner = http.createServer(async (req, res) => {
+    if (req.url === '/lighthouse' && req.method === 'POST') {
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: 'lh_job_1' }));
+      return;
+    }
+    if (req.url === '/lighthouse/lh_job_1' && req.method === 'GET') {
+      pollCount += 1;
+      if (pollCount === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jobId: 'lh_job_1', phase: 'running', step: 'Auditing...' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jobId: 'lh_job_1',
+          phase: 'passed',
+          report: {
+            url: 'http://localhost:4010',
+            preset: 'mobile',
+            fetchedAt: new Date().toISOString(),
+            scores: { performance: 42, accessibility: 76, bestPractices: 62, seo: 78 },
+            metrics: {
+              lcpMs: 5200,
+              lcpDisplay: '5.2 s',
+              cls: 0.28,
+              clsDisplay: '0.28',
+              fcpMs: 2100,
+              fcpDisplay: '2.1 s',
+              tbtMs: 710,
+              tbtDisplay: '710 ms',
+              ttfbMs: 320,
+              ttfbDisplay: '320 ms',
+            },
+            issues: [
+              {
+                id: 'largest-contentful-paint',
+                category: 'performance',
+                title: 'Largest Contentful Paint',
+                description: 'Slow hero image loading',
+                displayValue: '5.2 s',
+                score: 0.12,
+              },
+              {
+                id: 'button-name',
+                category: 'accessibility',
+                title: 'Buttons do not have an accessible name',
+                description: 'Screen readers cannot announce icon buttons.',
+                score: 0,
+              },
+              {
+                id: 'csp-xss',
+                category: 'best-practices',
+                title: 'Ensure CSP is effective against XSS attacks',
+                description: 'No Content-Security-Policy header found.',
+                score: 0,
+              },
+              {
+                id: 'meta-description',
+                category: 'seo',
+                title: 'Document does not have a meta description',
+                description: 'Add a concise description meta tag.',
+                score: 0,
+              },
+            ],
+            summary: 'Performance 42, Accessibility 76, Best Practices 62, SEO 78 (mobile)',
+          },
+          htmlReport: '<!doctype html><html><body><h1>Lighthouse HTML Report</h1></body></html>',
+          lhrJson: '{"lighthouseVersion":"12.0.0"}',
+        })
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => mockRunner.listen(0, '127.0.0.1', resolve));
+  const addr = mockRunner.address();
+  const runnerUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-lh-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const report = await runLighthouseAudit({
+      targetUrl: 'http://localhost:4010',
+      preset: 'mobile',
+      allowlist: ['localhost:4010'],
+      ensureRunnerReady: async () => runnerUrl,
+      saveArtifact: (name, content, ext) => store.saveArtifact(name, content, ext),
+    });
+
+    assert.equal(report.scores.performance, 42);
+    assert.ok(report.htmlArtifactKey?.endsWith('.html'));
+    assert.ok(report.jsonArtifactKey?.endsWith('.json'));
+    const savedHtml = await store.readArtifact(report.htmlArtifactKey!);
+    assert.match(savedHtml ?? '', /Lighthouse HTML Report/);
+
+    const findings = lighthouseReportToFindings('run_lh', report);
+    assert.equal(findings.length, 4);
+    assert.ok(findings.every((f) => f.domain === 'frontend'));
+    const cspFinding = findings.find((f) => f.dedupeKey === 'lighthouse:best-practices');
+    assert.equal(cspFinding?.category, 'security');
+
+    const dummyRun: RunRecord = {
+      id: 'run_lh',
+      targetUrl: 'http://localhost:4010',
+      status: 'completed',
+      dryRun: false,
+      manifestProvided: false,
+      startedAt: new Date().toISOString(),
+      testCases: [],
+      results: [],
+      findings,
+      faultEvents: [],
+      lighthouseReport: report,
+      report: {
+        runId: 'run_lh',
+        targetUrl: 'http://localhost:4010',
+        generatedAt: new Date().toISOString(),
+        executiveSummary: 'Lighthouse verified frontend issues.',
+        stats: {
+          totalTestCases: 1,
+          executed: 1,
+          skipped: 0,
+          totalFindings: 4,
+          bySeverity: { critical: 0, high: 1, medium: 2, low: 1, info: 0 },
+          manifestContradictions: 0,
+        },
+        endpointMetrics: [
+          {
+            target: 'POST /api/login',
+            requests: 25,
+            avgLatencyMs: 8.4,
+            failures: 0,
+            rps: 24.5,
+            p95Ms: 14.2,
+            p99Ms: 18.0,
+            throughputKBps: 12.1,
+            statusCounts: { s2xx: 25, s3xx: 0, s4xx: 0, s429: 0, s5xx: 0 },
+          },
+        ],
+        rankedFindings: findings,
+        manifestContradictions: [],
+        chaosRecoverySummary: 'No chaos tests executed.',
+      },
+    };
+    const md = store.formatReportMarkdown(dummyRun);
+    assert.match(md, /Load & Concurrency Telemetry \(autocannon\)/);
+    assert.match(md, /Lighthouse Web Audit \(mobile\)/);
+  } finally {
+    mockRunner.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Toxiproxy Network Engine enforces allowlist, skips HTTPS safely, and creates/cleans 4 tier proxies', async () => {
+  await assert.rejects(
+    openManagedToxiproxySession({
+      targetUrl: 'http://evil.example.com',
+      allowlist: ['localhost:4010'],
+    }),
+    SafetyBlockedError
+  );
+
+  const httpsSession = await openManagedToxiproxySession({
+    targetUrl: 'https://staging.example.com',
+    allowlist: ['staging.example.com'],
+  });
+  assert.equal(httpsSession.active, false);
+  assert.match(httpsSession.reason ?? '', /HTTPS/);
+  await httpsSession.cleanup();
+
+  const createdProxies: string[] = [];
+  const attachedToxics: Array<{ proxy: string; type: string }> = [];
+  const deletedProxies: string[] = [];
+
+  const mockToxi = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+
+    if (req.url === '/version' && req.method === 'GET') {
+      res.writeHead(200).end('2.9.0');
+      return;
+    }
+    if (req.url === '/proxies' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end('{}');
+      return;
+    }
+    if (req.url === '/proxies' && req.method === 'POST') {
+      const parsed = JSON.parse(bodyText) as { name: string };
+      createdProxies.push(parsed.name);
+      res.writeHead(201, { 'Content-Type': 'application/json' }).end(bodyText);
+      return;
+    }
+    const toxicMatch = req.url?.match(/^\/proxies\/([^/]+)\/toxics$/);
+    if (toxicMatch && req.method === 'POST') {
+      const parsed = JSON.parse(bodyText) as { type: string };
+      attachedToxics.push({ proxy: decodeURIComponent(toxicMatch[1]), type: parsed.type });
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(bodyText);
+      return;
+    }
+    const delMatch = req.url?.match(/^\/proxies\/([^/]+)$/);
+    if (delMatch && req.method === 'DELETE') {
+      deletedProxies.push(decodeURIComponent(delMatch[1]));
+      res.writeHead(204).end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => mockToxi.listen(0, '127.0.0.1', r));
+  const addr = mockToxi.address();
+  const toxiUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+
+  try {
+    const session = await openManagedToxiproxySession({
+      targetUrl: 'http://localhost:4010',
+      allowlist: ['localhost:4010'],
+      toxiproxyAdminUrl: toxiUrl,
+    });
+    assert.equal(session.active, true);
+    assert.equal(createdProxies.length, 4);
+    assert.ok(attachedToxics.some((t) => t.type === 'slicer'));
+    assert.ok(attachedToxics.some((t) => t.type === 'slow_close'));
+    assert.ok(session.proxyHosts.slow_3g?.includes(':18083'));
+
+    await session.cleanup();
+    assert.equal(deletedProxies.length, 4);
+  } finally {
+    mockToxi.close();
+  }
+});
+
+test('Resource telemetry & population breakpoint helpers parse metrics accurately', () => {
+  const prom = parsePrometheusMetricsText(
+    '# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes 104857600\nprocess_cpu_seconds_total 12.34\n'
+  );
+  assert.equal(prom.looksValid, true);
+  assert.equal(prom.rssMb, 100);
+  assert.equal(prom.cpuSeconds, 12.34);
+  assert.equal(parseDockerStatsMemMb('256MiB / 7.8GiB'), 256);
+  assert.equal(parseDockerStatsMemMb('1.5GiB / 8GiB'), 1536);
+
+  assert.equal(
+    detectSimulationBreakpoint([
+      { elapsedSec: 1, users: 15, rps: 30, failRatioPct: 0, p50Ms: 12, p95Ms: 25 },
+      { elapsedSec: 3, users: 35, rps: 45, failRatioPct: 8.5, p50Ms: 180, p95Ms: 850 },
+    ]),
+    35
+  );
+
+  const plan = buildDefaultPopulationPlan();
+  assert.equal(plan.length, 4);
+  assert.equal(plan.reduce((s, p) => s + p.weightPct, 0), 100);
+});
+
+test('executeFullSimulation orchestrates Toxiproxy, Locust, Slow-3G UX, and /metrics into findings & Markdown', async () => {
+  const targetSrv = http.createServer((req, res) => {
+    if (req.url === '/metrics') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('# HELP process_resident_memory_bytes Memory\n# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes 209715200\n');
+      return;
+    }
+    res.writeHead(200).end('OK');
+  });
+
+  const deletedOnExit: string[] = [];
+  const toxiSrv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    if (req.url === '/version') return res.writeHead(200).end('2.9.0');
+    if (req.url === '/proxies' && req.method === 'GET') return res.writeHead(200).end('{}');
+    if (req.url === '/proxies' && req.method === 'POST') return res.writeHead(201).end('{}');
+    if (req.url?.includes('/toxics')) return res.writeHead(200).end('{}');
+    if (req.method === 'DELETE') {
+      deletedOnExit.push(req.url ?? '');
+      return res.writeHead(204).end();
+    }
+    res.writeHead(404).end();
+  });
+
+  let locustPolls = 0;
+  const locustSrv = http.createServer(async (req, res) => {
+    if (req.url === '/simulate' && req.method === 'POST') {
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: 'sim_1' }));
+      return;
+    }
+    if (req.url === '/simulate/sim_1' && req.method === 'GET') {
+      locustPolls += 1;
+      if (locustPolls === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jobId: 'sim_1',
+          phase: 'running',
+          step: 'Running...',
+          timeline: [{ elapsedSec: 1, users: 20, rps: 40, failRatioPct: 0, p50Ms: 22, p95Ms: 45 }],
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        jobId: 'sim_1',
+        phase: 'passed',
+        timeline: [
+          { elapsedSec: 1, users: 20, rps: 40, failRatioPct: 0, p50Ms: 22, p95Ms: 45 },
+          { elapsedSec: 3, users: 40, rps: 52, failRatioPct: 12.5, p50Ms: 420, p95Ms: 2100 },
+        ],
+        summary: {
+          totalRequests: 240,
+          totalFailures: 30,
+          avgRps: 46,
+          p50Ms: 180,
+          p95Ms: 2100,
+          p99Ms: 3200,
+        },
+        personas: [
+          {
+            personaId: 'fast_buyers',
+            personaName: 'Fast Buyers',
+            networkProfile: 'fiber_wifi',
+            requests: 120,
+            failures: 1,
+            failRatePct: 0.8,
+            p50Ms: 35,
+            p95Ms: 90,
+            avgMs: 42,
+          },
+          {
+            personaId: 'flaky_retryers',
+            personaName: 'Flaky-Net Retryers',
+            networkProfile: 'flaky_drop',
+            requests: 120,
+            failures: 29,
+            failRatePct: 24.2,
+            p50Ms: 900,
+            p95Ms: 3400,
+            avgMs: 1100,
+          },
+        ],
+        locustScript: 'from locust import HttpUser\n',
+        rawStatsCsv: 'Name,Request Count\nAggregated,240\n',
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const browserSrv = http.createServer((req, res) => {
+    if (req.url === '/simulate-ux' && req.method === 'POST') {
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: 'ux_1' }));
+      return;
+    }
+    if (req.url === '/simulate-ux/ux_1' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        jobId: 'ux_1',
+        phase: 'passed',
+        result: {
+          ok: false,
+          profile: 'slow_3g_disconnect',
+          pageUrl: 'http://127.0.0.1',
+          domContentLoadedMs: 2400,
+          consoleErrorCount: 1,
+          pageErrorCount: 0,
+          http5xxCount: 0,
+          duplicatePostCount: 2,
+          offlineRecoveryOk: true,
+          summary: 'Duplicate checkout POSTs fired on Slow-3G double-click.',
+        },
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => targetSrv.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => toxiSrv.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => locustSrv.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => browserSrv.listen(0, '127.0.0.1', r)),
+  ]);
+
+  const addrPort = (s: http.Server) => {
+    const a = s.address();
+    return typeof a === 'object' && a ? a.port : 0;
+  };
+  const targetPort = addrPort(targetSrv);
+  const targetUrl = `http://127.0.0.1:${targetPort}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-sim-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const simReport = await executeFullSimulation({
+      targetUrl,
+      preset: 'smoke_mix',
+      allowlist: [`127.0.0.1:${targetPort}`],
+      ensureSimulationReady: async () => ({
+        browserUrl: `http://127.0.0.1:${addrPort(browserSrv)}`,
+        locustUrl: `http://127.0.0.1:${addrPort(locustSrv)}`,
+        toxiproxyUrl: `http://127.0.0.1:${addrPort(toxiSrv)}`,
+      }),
+      saveArtifact: (name, content, ext) => store.saveArtifact(name, content, ext),
+    });
+
+    assert.equal(simReport.toxiproxyUsed, true);
+    assert.equal(simReport.breakpointUsers, 40);
+    assert.equal(simReport.resources?.prometheusScraped, true);
+    assert.equal(simReport.resources?.processRssMb, 200);
+    assert.equal(simReport.slowUxProbe?.duplicatePostCount, 2);
+    assert.ok(simReport.locustScriptArtifactKey?.endsWith('.py'));
+    assert.equal(deletedOnExit.length, 4);
+
+    const findings = simulationReportToFindings('run_sim', simReport);
+    assert.equal(findings.length, 3);
+    assert.ok(findings.some((f) => f.dedupeKey === 'simulation:concurrency-breakpoint'));
+    assert.ok(findings.some((f) => f.dedupeKey?.includes('network-fragility')));
+    assert.ok(findings.some((f) => f.domain === 'frontend' && f.dedupeKey === 'simulation:slow-3g-ux'));
+
+    const md = store.formatReportMarkdown({
+      id: 'run_sim',
+      targetUrl,
+      status: 'completed',
+      dryRun: false,
+      manifestProvided: false,
+      startedAt: new Date().toISOString(),
+      testCases: [],
+      results: [],
+      findings,
+      faultEvents: [],
+      simulationReport: simReport,
+      report: {
+        runId: 'run_sim',
+        targetUrl,
+        generatedAt: new Date().toISOString(),
+        executiveSummary: 'Simulation test done.',
+        stats: {
+          totalTestCases: 1,
+          executed: 1,
+          skipped: 0,
+          totalFindings: findings.length,
+          bySeverity: { critical: 0, high: 1, medium: 2, low: 0, info: 0 },
+          manifestContradictions: 0,
+        },
+        endpointMetrics: [],
+        rankedFindings: findings,
+        manifestContradictions: [],
+        chaosRecoverySummary: 'No chaos tests executed.',
+      },
+    });
+    assert.match(md, /Population & Network Chaos Simulation \(smoke_mix\)/);
+    assert.match(md, /Flaky-Net Retryers/);
+    assert.match(md, /Slow-3G UX Probe/);
+  } finally {
+    targetSrv.close();
+    toxiSrv.close();
+    locustSrv.close();
+    browserSrv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Enriched .breaker blueprint: parses features/workflows/roles, uncovers unlinked routes, and exploits business-logic & mass-assignment fields', async () => {
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const method = (req.method ?? 'GET').toUpperCase();
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      if (method === 'GET' && u.pathname === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body><h1>App Shell</h1></body></html>');
+        return;
+      }
+      if (method === 'POST' && u.pathname === '/api/wallet/transfer') {
+        const body = JSON.parse(raw || '{}') as { amount?: number };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, transferred: body.amount ?? 0 }));
+        return;
+      }
+      if (method === 'POST' && u.pathname === '/api/pricing-calc') {
+        const reqOrigin = req.headers.origin;
+        if (reqOrigin && reqOrigin.includes('untrusted')) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Cross-origin request rejected' }));
+          return;
+        }
+        const body = JSON.parse(raw || '{}') as { amount?: number };
+        if (typeof body.amount !== 'number' || body.amount <= 0) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Positive amount required' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (method === 'POST' && u.pathname === '/api/profile/upgrade') {
+        const body = JSON.parse(raw || '{}') as { role?: string };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, role: body.role ?? 'customer' }));
+        return;
+      }
+      if (method === 'GET' && u.pathname === '/api/webhooks/preview') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, previewUrl: u.searchParams.get('url') ?? '' }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+  const targetUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-blueprint-'));
+
+  try {
+    const blueprintYaml = `
+routes:
+  - path: /api/wallet/transfer
+    method: POST
+    middleware: [requireAuth]
+    body_fields: [toEmail, amount]
+  - path: /api/pricing-calc
+    method: POST
+    middleware: []
+    body_fields: [displayName, amount]
+  - path: /api/profile/upgrade
+    method: POST
+    middleware: []
+    body_fields: [displayName]
+  - path: /api/webhooks/preview
+    method: GET
+    middleware: []
+    query_params: [url]
+
+features:
+  - name: Peer Wallet Transfers
+    description: Transfers store credits between accounts
+    entry_routes: [POST /api/wallet/transfer]
+    roles_allowed: [customer]
+    client_controlled_fields: [toEmail, amount]
+    business_invariants: [Transfer amount must be positive]
+    sensitive_side_effects: [Modifies wallet balances]
+
+workflows:
+  - name: Account Tier Upgrade
+    steps: [POST /api/profile/upgrade]
+    must_enforce: [Reject role self-escalation]
+
+roles:
+  - name: customer
+    privilege_level: 1
+    privileged_routes: [/api/wallet/transfer]
+`;
+    const parsed = parseManifestYaml(blueprintYaml);
+    assert.equal(parsed.routes.length, 4);
+    assert.deepEqual(parsed.routes[0].bodyFields, ['toEmail', 'amount']);
+    assert.equal(parsed.features.length, 1);
+    assert.equal(parsed.workflows.length, 1);
+    assert.equal(parsed.roles.length, 1);
+
+    let designerSawFeatures = false;
+    let reconSawManifest = false;
+    const llm: LLMClient = {
+      async complete(role, _cfg, msgs) {
+        const userText = msgs[msgs.length - 1]?.content ?? '';
+        if (role === 'recon') {
+          if (userText.includes('Peer Wallet Transfers')) reconSawManifest = true;
+          return JSON.stringify({ routes: [], authBoundaries: [], inferredDbModels: [] });
+        }
+        if (role === 'designer') {
+          const payload = JSON.parse(userText) as {
+            manifestContext?: { features?: Array<{ name: string }> };
+          };
+          designerSawFeatures = (payload.manifestContext?.features ?? []).some(
+            (f) => f.name === 'Peer Wallet Transfers'
+          );
+          return JSON.stringify({ testCases: [] });
+        }
+        if (role === 'analyst') return JSON.stringify({ findings: [], followUpRequests: [] });
+        if (role === 'reporter') return JSON.stringify({ executiveSummary: 'Done', chaosRecoverySummary: 'N/A' });
+        return '{}';
+      },
+      async testConnectivity(role) {
+        return { role, ok: true, latencyMs: 1, message: 'OK' };
+      },
+    };
+
+    const store = new DataStore(tmpDir);
+    const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+    await store.saveSettings(settings);
+    const orch = new RunOrchestrator(store, llm);
+    const run = await orch.startRun({ targetUrl, manifestYaml: blueprintYaml, skipLoad: true }, () => { });
+
+    assert.equal(reconSawManifest, false, 'Live recon must stay blind to manifest (FR-5)');
+    assert.equal(designerSawFeatures, true, 'Test Case Designer must receive feature blueprints');
+    assert.ok(run.attackSurface?.features?.length === 1);
+    assert.ok(run.testCases.some((tc) => tc.lineage.source === 'manifest' && tc.target.includes('/api/wallet/transfer')));
+
+    const walletRes = run.results.find((r) => r.summary.includes('negative/tampered values') && r.summary.includes('/api/wallet/transfer'));
+    const safeRes = run.results.find((r) => r.testCaseId === run.testCases.find((t) => t.target.includes('/api/pricing-calc'))?.id);
+    const massRes = run.results.find((r) => r.summary.includes('Mass assignment') && r.summary.includes('/api/profile/upgrade'));
+    const ssrfRes = run.results.find((r) => r.summary.includes('169.254.169.254') && r.summary.includes('/api/webhooks/preview'));
+
+    assert.ok(walletRes && !walletRes.ok, 'Negative transfer bug should be flagged');
+    assert.ok(safeRes && safeRes.ok && !safeRes.summary.includes('negative/tampered'), 'Validated transfer should not false-positive');
+    assert.ok(massRes && !massRes.ok, 'Mass assignment role escalation should be flagged');
+    assert.ok(ssrfRes && !ssrfRes.ok, 'GET SSRF webhook preview should be flagged');
+
+    // Also confirm direct designTestCases unit helper queues manifest feature cases when surface lacks them
+    const directCases = await designTestCases(
+      'run_direct',
+      { runId: 'run_direct', targetBaseUrl: targetUrl, version: 1, createdAt: new Date().toISOString(), routes: [], forms: [], authBoundaries: [], dbModels: [], techStack: {} },
+      { targetUrl, skipLoad: true },
+      settings.safety,
+      llm,
+      settings.agents.designer,
+      () => { },
+      undefined,
+      parsed
+    );
+    assert.ok(directCases.some((tc) => tc.params?.featureName === 'Peer Wallet Transfers'));
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Prompt chunking splits Recon, Designer, and Analyst calls automatically when exceeding Groq prompt budget', async () => {
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (u.pathname === '/') {
+      const links = Array.from({ length: 12 }, (_, i) => `<a href="/api/item/${i}?q=test">/api/item/${i}</a>`).join('');
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<html><body>${links}</body></html>`);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+
+  try {
+    const callsByRole: Record<string, number> = { recon: 0, designer: 0, analyst: 0 };
+    const chunkClient: LLMClient = {
+      async getPromptTokenBudget() {
+        return 800; // tight prompt cap forces multi-batch chunking cleanly
+      },
+      async complete(role, _cfg, msgs) {
+        callsByRole[role] = (callsByRole[role] ?? 0) + 1;
+        if (role === 'recon') {
+          const p = JSON.parse(msgs[msgs.length - 1].content) as { crawledRoutes: Array<{ path: string }> };
+          return JSON.stringify({
+            routes: p.crawledRoutes.map((r) => ({ method: 'GET', path: r.path })),
+            authBoundaries: [`checked:${p.crawledRoutes[0]?.path ?? 'none'}`],
+            inferredDbModels: [],
+          });
+        }
+        if (role === 'designer') {
+          return JSON.stringify({
+            testCases: [
+              {
+                type: 'api_security',
+                platform: 'api',
+                target: `GET /api/batch_${callsByRole.designer}`,
+                hypothesis: `Batch ${callsByRole.designer} check`,
+                expected_safe_behavior: 'Safe',
+                steps: ['Probe'],
+                params: { method: 'GET', path: `/api/batch_${callsByRole.designer}` },
+              },
+            ],
+          });
+        }
+        if (role === 'analyst') {
+          const p = JSON.parse(msgs[msgs.length - 1].content) as {
+            failedResults: Array<{ testCaseId: string }>;
+          };
+          return JSON.stringify({
+            findings: p.failedResults.map((r) => ({
+              testCaseId: r.testCaseId,
+              title: `Finding ${r.testCaseId}`,
+              severity: 'medium',
+              category: 'security',
+              remediation: 'Fix check',
+            })),
+            followUpRequests: [],
+          });
+        }
+        return '{}';
+      },
+      async testConnectivity(role) {
+        return { role, ok: true, latencyMs: 1, message: 'OK' };
+      },
+    };
+
+    const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+    const ctx = {
+      runId: 'r_chunk',
+      targetBaseUrl: `http://127.0.0.1:${port}`,
+      dryRun: false,
+      safety: settings.safety,
+      signal: new AbortController().signal,
+      emit: () => { },
+      saveArtifact: async () => 'art',
+      guardedFetch: fetch,
+    };
+
+    const surface = await runLiveRecon(ctx, chunkClient, settings.agents.recon, () => { });
+    assert.ok(callsByRole.recon >= 2, `Expected Recon to split into >=2 chunks, got ${callsByRole.recon}`);
+    assert.ok(surface.routes.length >= 12);
+
+    const manifest = parseManifestYaml(
+      [
+        'routes:',
+        ...Array.from({ length: 12 }, (_, i) => `  - path: /api/extra/${i}\n    method: POST\n    middleware: []`),
+        'features:',
+        ...Array.from(
+          { length: 6 },
+          (_, i) =>
+            `  - name: Feature ${i}\n    entry_routes: [POST /api/extra/${i}]\n    client_controlled_fields: [amount]\n    business_invariants: [Must validate positive amount ${i}]`
+        ),
+      ].join('\n')
+    );
+
+    const cases = await designTestCases(
+      'r_chunk',
+      surface,
+      { targetUrl: ctx.targetBaseUrl, skipLoad: true },
+      settings.safety,
+      chunkClient,
+      settings.agents.designer,
+      () => { },
+      undefined,
+      manifest
+    );
+    assert.ok(callsByRole.designer >= 3, `Expected Designer to split into >=3 chunks, got ${callsByRole.designer}`);
+    assert.ok(cases.some((c) => c.target.includes('/api/batch_1')));
+    assert.ok(cases.some((c) => c.target.includes('/api/batch_2')));
+
+    const manyFailures = Array.from({ length: 14 }, (_, i) => ({
+      testCaseId: `tc_${String(i + 1).padStart(4, '0')}`,
+      runId: 'r_chunk',
+      executor: 'API Executor',
+      type: 'api_security' as const,
+      ok: false,
+      summary: `Failure detail payload ${i} `.repeat(6),
+      statusCode: 200,
+      latencyMs: 5,
+      evidenceKeys: [],
+      timestamp: new Date().toISOString(),
+    }));
+    const analyzed = await analyzeResultsAndAdapt(
+      'r_chunk',
+      manyFailures,
+      [],
+      manyFailures.map((f) => ({
+        id: f.testCaseId,
+        runId: 'r_chunk',
+        type: 'api_security' as const,
+        platform: 'api',
+        target: `GET /api/f/${f.testCaseId}`,
+        hypothesis: 'check',
+        expected_safe_behavior: 'safe',
+        steps: ['step'],
+        lineage: { source: 'recon' as const, refId: '1' },
+        status: 'failed' as const,
+        createdAt: new Date().toISOString(),
+      })),
+      chunkClient,
+      settings.agents.analyst,
+      () => { }
+    );
+    assert.ok(callsByRole.analyst >= 2, `Expected Analyst to split into >=2 chunks, got ${callsByRole.analyst}`);
+    assert.equal(analyzed.findings.length, 14);
+  } finally {
+    srv.close();
+  }
 });

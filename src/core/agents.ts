@@ -2,9 +2,12 @@ import yaml from 'js-yaml';
 import {
   AgentLLMConfig,
   AttackSurfaceDbModel,
+  AttackSurfaceFeature,
   AttackSurfaceForm,
   AttackSurfaceMap,
+  AttackSurfaceRole,
   AttackSurfaceRoute,
+  AttackSurfaceWorkflow,
   ChaosFaultEvent,
   ExecutionResult,
   ExecutorContext,
@@ -24,11 +27,43 @@ import { isAgentExecutionIssue } from '../shared/caseOutcomes.js';
 import { callAgentJson, LLMClient } from './llm.js';
 import { redactString, redactValue } from './safety.js';
 
+function approxPromptTokens(text: string): number {
+  return Math.ceil(Buffer.byteLength(text, 'utf8') / 3.8) + 24;
+}
+
+function splitByTokenBudget<T>(
+  items: T[],
+  fixedTokens: number,
+  maxPromptTokens?: number
+): T[][] {
+  if (!maxPromptTokens || items.length <= 1) return [items];
+  const itemBudget = Math.max(250, maxPromptTokens - fixedTokens);
+  const chunks: T[][] = [];
+  let batch: T[] = [];
+  let batchTok = 0;
+  for (const item of items) {
+    const t = approxPromptTokens(JSON.stringify(item));
+    if (batch.length > 0 && batchTok + t > itemBudget) {
+      chunks.push(batch);
+      batch = [];
+      batchTok = 0;
+    }
+    batch.push(item);
+    batchTok += t;
+  }
+  if (batch.length > 0) chunks.push(batch);
+  return chunks;
+}
+
 export interface ParsedManifest {
   routes: Array<{
     path: string;
     method: string;
     middleware: string[];
+    bodyFields: string[];
+    queryParams: string[];
+    roles: string[];
+    sampleBody?: Record<string, unknown>;
     rawText: string;
   }>;
   forms: Array<{
@@ -40,6 +75,41 @@ export interface ParsedManifest {
   authProtectedPaths: Set<string>;
   authUnprotectedPaths: Set<string>;
   techStack: Record<string, string>;
+  features: AttackSurfaceFeature[];
+  workflows: AttackSurfaceWorkflow[];
+  roles: AttackSurfaceRole[];
+  webhooksAndJobs: string[];
+}
+
+function toStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => String(item).trim()).filter(Boolean);
+}
+
+function parseEntryRouteSpec(entry: string): { method: string; path: string } {
+  const clean = entry.trim().split('(')[0].trim();
+  const match = clean.match(/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(.+)$/i);
+  if (match) {
+    return { method: match[1].toUpperCase(), path: normalizeRoutePath(match[2]) };
+  }
+  return { method: 'GET', path: normalizeRoutePath(clean || '/') };
+}
+
+export function buildSampleBodyFromFields(fields: string[]): Record<string, unknown> | undefined {
+  if (fields.length === 0) return undefined;
+  const body: Record<string, unknown> = {};
+  for (const field of fields) {
+    const k = field.trim();
+    if (!k) continue;
+    if (/email/i.test(k)) body[k] = 'probe@aether.local';
+    else if (/password|pass|secret/i.test(k)) body[k] = 'probe-password-123';
+    else if (/url|uri|link|callback|webhook/i.test(k)) body[k] = 'http://localhost:4010/health';
+    else if (/qty|quantity|count|item/i.test(k)) body[k] = 1;
+    else if (/amount|price|fee|total|balance|credit|discount/i.test(k)) body[k] = 10;
+    else if (/sku|code|id|token/i.test(k)) body[k] = 'PROBE-1';
+    else body[k] = 'probe';
+  }
+  return Object.keys(body).length > 0 ? body : undefined;
 }
 
 export function parseManifestYaml(rawYaml: string): ParsedManifest {
@@ -47,6 +117,14 @@ export function parseManifestYaml(rawYaml: string): ParsedManifest {
   const routesRaw = Array.isArray(doc.routes) ? doc.routes : [];
   const pagesRaw = Array.isArray(doc.pages_and_forms) ? doc.pages_and_forms : [];
   const dbRaw = Array.isArray(doc.database) ? doc.database : [];
+  const featuresRaw = Array.isArray(doc.features) ? doc.features : [];
+  const workflowsRaw = Array.isArray(doc.workflows) ? doc.workflows : [];
+  const rolesRaw = Array.isArray(doc.roles)
+    ? doc.roles
+    : Array.isArray(doc.roles_and_identities)
+      ? doc.roles_and_identities
+      : [];
+  const webhooksRaw = Array.isArray(doc.webhooks_and_jobs) ? doc.webhooks_and_jobs : [];
   const authRaw = (doc.auth && typeof doc.auth === 'object' ? doc.auth : {}) as Record<string, unknown>;
   const stackRaw = (doc.tech_stack && typeof doc.tech_stack === 'object' ? doc.tech_stack : {}) as Record<string, unknown>;
 
@@ -59,10 +137,22 @@ export function parseManifestYaml(rawYaml: string): ParsedManifest {
       : Array.isArray(obj.decorators)
         ? obj.decorators.map(String)
         : [];
+    const bodyFields = toStringList(obj.body_fields ?? obj.bodyFields ?? obj.payload_fields);
+    const queryParams = toStringList(obj.query_params ?? obj.queryParams);
+    const roles = toStringList(obj.roles ?? obj.roles_allowed);
+    const rawSample = obj.sample_body ?? obj.sampleBody;
+    const sampleBody =
+      rawSample && typeof rawSample === 'object' && !Array.isArray(rawSample)
+        ? (rawSample as Record<string, unknown>)
+        : undefined;
     return {
       path: normalizeRoutePath(rawPath),
       method,
       middleware,
+      bodyFields,
+      queryParams,
+      roles,
+      sampleBody,
       rawText: JSON.stringify(obj),
     };
   });
@@ -106,7 +196,73 @@ export function parseManifestYaml(rawYaml: string): ParsedManifest {
     techStack[k] = typeof v === 'string' ? v : JSON.stringify(v);
   }
 
-  return { routes, forms, dbModels, authProtectedPaths, authUnprotectedPaths, techStack };
+  const features: AttackSurfaceFeature[] = featuresRaw
+    .map((f) => {
+      const obj = (f && typeof f === 'object' ? f : {}) as Record<string, unknown>;
+      const name = String(obj.name ?? obj.title ?? '').trim();
+      if (!name) return null;
+      return {
+        name,
+        description: String(obj.description ?? '').trim(),
+        entryRoutes: toStringList(obj.entry_routes ?? obj.entryRoutes ?? obj.routes),
+        rolesAllowed: toStringList(obj.roles_allowed ?? obj.rolesAllowed ?? obj.roles),
+        clientControlledFields: toStringList(
+          obj.client_controlled_fields ?? obj.clientControlledFields ?? obj.inputs
+        ),
+        businessInvariants: toStringList(
+          obj.business_invariants ?? obj.businessInvariants ?? obj.invariants ?? obj.rules
+        ),
+        sensitiveSideEffects: toStringList(
+          obj.sensitive_side_effects ?? obj.sensitiveSideEffects ?? obj.side_effects
+        ),
+      };
+    })
+    .filter((x): x is AttackSurfaceFeature => x !== null);
+
+  const workflows: AttackSurfaceWorkflow[] = workflowsRaw
+    .map((w) => {
+      const obj = (w && typeof w === 'object' ? w : {}) as Record<string, unknown>;
+      const name = String(obj.name ?? obj.title ?? '').trim();
+      if (!name) return null;
+      return {
+        name,
+        steps: toStringList(obj.steps),
+        mustEnforce: toStringList(obj.must_enforce ?? obj.mustEnforce ?? obj.invariants),
+      };
+    })
+    .filter((x): x is AttackSurfaceWorkflow => x !== null);
+
+  const roles: AttackSurfaceRole[] = rolesRaw
+    .map((r): AttackSurfaceRole | null => {
+      const obj = (r && typeof r === 'object' ? r : {}) as Record<string, unknown>;
+      const name = String(obj.name ?? obj.role ?? '').trim();
+      if (!name) return null;
+      const rawLogin = obj.sample_login_route ?? obj.loginRoute;
+      return {
+        name,
+        privilegeLevel: Number(obj.privilege_level ?? obj.privilegeLevel ?? 0) || 0,
+        ...(typeof rawLogin === 'string' && rawLogin.trim() ? { loginRoute: rawLogin.trim() } : {}),
+        privilegedRoutes: toStringList(obj.privileged_routes ?? obj.privilegedRoutes),
+      };
+    })
+    .filter((x): x is AttackSurfaceRole => x !== null);
+
+  const webhooksAndJobs = webhooksRaw.map((item) =>
+    typeof item === 'string' ? item : JSON.stringify(item)
+  );
+
+  return {
+    routes,
+    forms,
+    dbModels,
+    authProtectedPaths,
+    authUnprotectedPaths,
+    techStack,
+    features,
+    workflows,
+    roles,
+    webhooksAndJobs,
+  };
 }
 
 export function normalizeRoutePath(p: string): string {
@@ -411,28 +567,28 @@ export async function runLiveRecon(
   }
 
   // 4. Recon Brain LLM enriches routes, infers auth boundaries & DB models from observed data
-  const prompt = JSON.stringify({
-    targetBaseUrl: ctx.targetBaseUrl,
-    dryRun: ctx.dryRun,
-    crawledRoutes: [...discoveredRoutes.values()],
-    crawledForms: discoveredForms,
-    responseSamples: samples.slice(0, 12).map((s) => ({ ...s, snippet: redactString(s.snippet) })),
-  });
+  const reconRoutes = [...discoveredRoutes.values()].slice(0, 60).map((r) => ({
+    method: r.method,
+    path: r.path,
+    ...(r.observedStatus !== undefined ? { status: r.observedStatus } : {}),
+    ...(r.observedRequiresAuth !== undefined ? { observedRequiresAuth: r.observedRequiresAuth } : {}),
+    ...(r.inputFields.length ? { inputFields: r.inputFields } : {}),
+  }));
+  const reconForms = discoveredForms.slice(0, 12).map((f) => ({
+    pageUrl: f.pageUrl,
+    action: f.action,
+    method: f.method,
+    inputs: f.inputs.map((i) => `${i.name}:${i.type}`),
+  }));
+  const reconSamples = samples
+    .slice(0, 8)
+    .map((s) => ({
+      path: s.path,
+      status: s.status,
+      snippet: redactString(s.snippet).replace(/\s+/g, ' ').slice(0, 180),
+    }));
 
-  const enriched = await callAgentJson<{
-    routes?: Array<{
-      method: string;
-      path: string;
-      requiresAuth?: boolean;
-      inputFields?: string[];
-    }>;
-    authBoundaries?: string[];
-    inferredDbModels?: Array<{ name: string; columns: Array<{ name: string; type: string }> }>;
-  }>(
-    llm,
-    'recon',
-    config,
-    `You are the Aether-Breaker Recon Agent — a senior appsec engineer doing authorized recon on a system you have explicit permission to test. Your mindset: nothing is in-scope until directly observed; nothing observed gets dismissed as "probably fine."
+  const reconSys = `You are the Aether-Breaker Recon Agent — a senior appsec engineer doing authorized recon on a system you have explicit permission to test. Your mindset: nothing is in-scope until directly observed; nothing observed gets dismissed as "probably fine."
 
 Analyze ONLY live crawled observations (no manifest exists yet, and even where one later exists, direct observation always wins over it).
 
@@ -453,10 +609,71 @@ Return strict JSON:
   "routes": [{"method":"GET|POST|PUT|DELETE","path":"/api/...","requiresAuth":boolean,"inputFields":["..."]}],
   "authBoundaries": ["short description of auth checks/gaps observed"],
   "inferredDbModels": [{"name":"orders","columns":[{"name":"id","type":"number"}]}]
-}`,
-    prompt,
-    ctx.signal
-  );
+}`;
+
+  type ReconOut = {
+    routes?: Array<{ method: string; path: string; requiresAuth?: boolean; inputFields?: string[] }>;
+    authBoundaries?: string[];
+    inferredDbModels?: Array<{ name: string; columns: Array<{ name: string; type: string }> }>;
+  };
+
+  const singleReconPrompt = JSON.stringify({
+    targetBaseUrl: ctx.targetBaseUrl,
+    dryRun: ctx.dryRun,
+    crawledRoutes: reconRoutes,
+    crawledForms: reconForms,
+    responseSamples: reconSamples,
+  });
+
+  const reconBudget = await llm.getPromptTokenBudget?.(config);
+  const sysTok = approxPromptTokens(reconSys);
+  const needsReconSplit =
+    Boolean(reconBudget) &&
+    reconRoutes.length > 1 &&
+    sysTok + approxPromptTokens(singleReconPrompt) > reconBudget!;
+
+  const enriched: ReconOut = { routes: [], authBoundaries: [], inferredDbModels: [] };
+  if (!needsReconSplit) {
+    const one = await callAgentJson<ReconOut>(llm, 'recon', config, reconSys, singleReconPrompt, ctx.signal);
+    enriched.routes = one.routes ?? [];
+    enriched.authBoundaries = one.authBoundaries ?? [];
+    enriched.inferredDbModels = one.inferredDbModels ?? [];
+  } else {
+    // shortcut: sequential chunks reuse HttpLLMClient rolling-minute pacing without switching models
+    const chunks = splitByTokenBudget(reconRoutes, sysTok + 180, reconBudget);
+    emit({
+      plane: 'brain',
+      actor: 'Recon Agent',
+      kind: 'agent_thinking',
+      message: `Splitting ${reconRoutes.length} recon routes into ${chunks.length} batches to fit token budget.`,
+    });
+    const seenBoundaries = new Set<string>();
+    const seenModels = new Set<string>();
+    for (let i = 0; i < chunks.length; i++) {
+      const partPrompt = JSON.stringify({
+        targetBaseUrl: ctx.targetBaseUrl,
+        dryRun: ctx.dryRun,
+        batch: `${i + 1}/${chunks.length}`,
+        crawledRoutes: chunks[i],
+        ...(i === 0 ? { crawledForms: reconForms, responseSamples: reconSamples } : {}),
+      });
+      const part = await callAgentJson<ReconOut>(llm, 'recon', config, reconSys, partPrompt, ctx.signal);
+      enriched.routes!.push(...(part.routes ?? []));
+      for (const b of part.authBoundaries ?? []) {
+        if (!seenBoundaries.has(b)) {
+          seenBoundaries.add(b);
+          enriched.authBoundaries!.push(b);
+        }
+      }
+      for (const m of part.inferredDbModels ?? []) {
+        const mk = m.name.toLowerCase();
+        if (!seenModels.has(mk)) {
+          seenModels.add(mk);
+          enriched.inferredDbModels!.push(m);
+        }
+      }
+    }
+  }
 
   for (const r of enriched.routes ?? []) {
     const method = r.method.toUpperCase();
@@ -622,6 +839,9 @@ export function reconcileManifest(
       updated.dbModels.push(model);
     }
   }
+  if (parsed.features.length > 0) updated.features = parsed.features;
+  if (parsed.workflows.length > 0) updated.workflows = parsed.workflows;
+  if (parsed.roles.length > 0) updated.roles = parsed.roles;
   updated.techStack = { ...parsed.techStack, ...updated.techStack };
 
   return { updatedSurface: updated, contradictionFindings: contradictions };
@@ -638,39 +858,108 @@ export async function designTestCases(
   llm: LLMClient,
   config: AgentLLMConfig,
   emit: (ev: Omit<MonitorEvent, 'id' | 'runId' | 'timestamp'>) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  parsedManifest?: ParsedManifest
 ): Promise<TestCase[]> {
+  const manifestOnlyRoutes = (parsedManifest?.routes ?? []).filter(
+    (mr) => !surface.routes.some((sr) => sr.method === mr.method && routesMatch(sr.path, mr.path))
+  );
+  const featureCount = parsedManifest?.features.length ?? surface.features?.length ?? 0;
+
   emit({
     plane: 'brain',
     actor: 'Test Case Designer',
     kind: 'agent_thinking',
-    message: `Designing test cases from ${surface.routes.length} routes and ${surface.forms.length} forms.`,
+    message: `Designing test cases from ${surface.routes.length} live routes, ${surface.forms.length} forms${
+      manifestOnlyRoutes.length > 0 || featureCount > 0
+        ? `, ${manifestOnlyRoutes.length} manifest-only routes, and ${featureCount} declared features`
+        : ''
+    }.`,
   });
 
-  const planned = await callAgentJson<{
-    testCases?: Array<Partial<TestCase>>;
-  }>(
-    llm,
-    'designer',
-    config,
-    `You are the Aether-Breaker Test Case Designer — you build a prioritized attack plan like a senior pentester, not a checklist-filler. Every test case must be falsifiable: a clear pass/fail that doesn't depend on opinion.
+  const existingModelNames = new Set(surface.dbModels.map((m) => m.name.toLowerCase()));
+  const compactSurface = {
+    routes: surface.routes.slice(0, 42).map((r) => ({
+      m: r.method,
+      p: r.path,
+      ...(r.observedStatus !== undefined ? { s: r.observedStatus } : {}),
+      ...(r.observedRequiresAuth !== undefined ? { auth: r.observedRequiresAuth } : {}),
+      ...(r.inputFields.length ? { fields: r.inputFields } : {}),
+    })),
+    forms: surface.forms.slice(0, 12).map((f) => ({
+      page: f.pageUrl,
+      to: `${f.method} ${f.action}`,
+      inputs: f.inputs.map((i) => i.name),
+    })),
+    authBoundaries: surface.authBoundaries.slice(0, 10),
+    dbModels: surface.dbModels
+      .slice(0, 10)
+      .map((m) => `${m.name}(${m.columns.map((c) => c.name).join(',')})`),
+  };
 
-Design against this taxonomy, prioritized by what the attack surface map actually exposes — don't pad with cases that don't fit this target:
-- Broken object-level auth (IDOR/BOLA): sequential/guessable IDs reused across a different identity than the one that created the resource
-- Broken function-level auth (BFLA): a lower-privileged or unauthenticated identity hitting an endpoint whose sibling implies elevated privilege
-- Excessive data exposure: response fields beyond what the UI renders (internal IDs, other users' data, unmasked sensitive fields)
-- Mass assignment: body fields the client shouldn't control (role, isAdmin, price, ownerId, status) sent anyway
-- Auth/session abuse: token reuse after logout, missing expiry enforcement, predictable reset/invite tokens
-- Business-logic abuse: negative/zero quantities or prices, skipping a required workflow step, redeeming a one-time action twice
-- Race conditions: two identical state-changing requests fired concurrently against a limited resource (balance, inventory, single-use coupon)
-- Input handling: boundary values, type confusion, encoding tricks (unicode, double-encoding) on fields feeding a query, path, or rendered output
-- browser_internals: client-held values (cookies, localStorage, JWT payload) encoding role/permission/identity, to verify the server independently re-validates rather than trusting the client
-- chaos: dependency failure during a multi-step/state-changing flow specifically, where partial-failure risk is highest
+  const compactFeatures = parsedManifest
+    ? parsedManifest.features.slice(0, 24).map((f) => ({
+        name: f.name,
+        routes: f.entryRoutes,
+        ...(f.rolesAllowed.length ? { roles: f.rolesAllowed } : {}),
+        ...(f.clientControlledFields.length ? { fields: f.clientControlledFields } : {}),
+        ...(f.businessInvariants.length ? { rules: f.businessInvariants } : {}),
+      }))
+    : [];
+  const compactWorkflows = parsedManifest
+    ? parsedManifest.workflows.slice(0, 8).map((w) => ({
+        name: w.name,
+        steps: w.steps,
+        enforce: w.mustEnforce,
+      }))
+    : [];
+  const compactRoles = parsedManifest
+    ? parsedManifest.roles.map((r) => ({
+        name: r.name,
+        lvl: r.privilegeLevel,
+        routes: r.privilegedRoutes,
+      }))
+    : [];
+  const compactManifestRoutes = manifestOnlyRoutes.slice(0, 35).map((r) => ({
+    m: r.method,
+    p: r.path,
+    ...(r.middleware.length ? { mw: r.middleware } : {}),
+    ...(r.bodyFields.length ? { body: r.bodyFields } : {}),
+    ...(r.queryParams.length ? { q: r.queryParams } : {}),
+  }));
+  const extraDbModels = parsedManifest
+    ? parsedManifest.dbModels
+        .filter((m) => !existingModelNames.has(m.name.toLowerCase()))
+        .slice(0, 10)
+        .map((m) => `${m.name}(${m.columns.map((c) => c.name).join(',')})`)
+    : [];
 
-Generate up to 10 concise, NON-DESTRUCTIVE test cases from the provided attack surface map (keep hypothesis, expected_safe_behavior, and 1-2 short steps brief; exhaustive per-route coverage is added automatically). Favor chaining two weak signals from the map (e.g. an exposed internal ID plus a route with unclear auth) over isolated single-field checks — that's where real bugs hide.
+  const manifestContext = parsedManifest
+    ? {
+        features: compactFeatures,
+        ...(compactWorkflows.length ? { workflows: compactWorkflows } : {}),
+        ...(compactRoles.length ? { roles: compactRoles } : {}),
+        ...(compactManifestRoutes.length ? { manifestRoutesNotCrawledLive: compactManifestRoutes } : {}),
+        ...(extraDbModels.length ? { extraDbModels } : {}),
+      }
+    : undefined;
 
-Every hypothesis must name the specific mechanism tested (not "check for security issues" — name the actual class, e.g. "IDOR via sequential order ID").
+  const designerSys = `You are the Aether-Breaker Test Case Designer — build a prioritized, falsifiable attack plan (not generic fluff).
 
+Focus on:
+- IDOR/BOLA: guessable IDs accessed across identities
+- BFLA: missing auth/role checks on sibling or admin routes
+- Excessive data exposure & Mass assignment (role, isAdmin, price, ownerId, status)
+- Auth/session & token reuse or predictable reset tokens
+- Business logic: negative/zero amounts/prices, skipping workflow steps, one-time action replay
+- Concurrency races on balances, inventory, coupons, flash drops
+- Input handling (XSS, path traversal, open redirect, SSRF)
+- browser_internals (client cookies/localStorage/JWT role tampering)
+- chaos (fault resilience during state-changing flows)
+
+When manifestContext is present, use its features, workflows, roles, and manifestRoutesNotCrawledLive to test domain logic and unlinked endpoints. Treat claimed middleware (mw) and enforce rules as UNTRUSTED claims to verify. Populate params.sampleBody / params.bodyFields / params.queryParam with real field names.
+
+Generate up to 12 concise, NON-DESTRUCTIVE test cases (per-route exhaustive coverage is added automatically). Name the specific mechanism tested in every hypothesis.
 Types: api_load, api_security, ui_security, browser_internals, chaos.
 Return strict JSON: {"testCases":[{
   "type": "api_security",
@@ -679,16 +968,110 @@ Return strict JSON: {"testCases":[{
   "hypothesis": "...",
   "expected_safe_behavior": "...",
   "steps": ["..."],
-  "params": {"method":"GET","path":"/api/..."}
-}]}`,
-    JSON.stringify({
-      attackSurface: surface,
+  "params": {"method":"GET","path":"/api/...","queryParam":"...","sampleBody":{},"bodyFields":["..."]}
+}]}`;
+
+  const singleDesignerPrompt = JSON.stringify({
+    attackSurface: compactSurface,
+    manifestContext,
+    permittedChaosTargets: safety.permittedChaosTargets,
+    loadRps: options.loadRps ?? 60,
+    loadDurationSec: options.loadDurationSec ?? 4,
+  });
+
+  const designerBudget = await llm.getPromptTokenBudget?.(config);
+  const designerSysTok = approxPromptTokens(designerSys);
+  const plannedTestCases: Array<Partial<TestCase>> = [];
+
+  if (!designerBudget || designerSysTok + approxPromptTokens(singleDesignerPrompt) <= designerBudget) {
+    const one = await callAgentJson<{ testCases?: Array<Partial<TestCase>> }>(
+      llm,
+      'designer',
+      config,
+      designerSys,
+      singleDesignerPrompt,
+      signal
+    );
+    plannedTestCases.push(...(one.testCases ?? []));
+  } else {
+    const fixedMeta = {
+      authBoundaries: compactSurface.authBoundaries,
+      dbModels: compactSurface.dbModels,
       permittedChaosTargets: safety.permittedChaosTargets,
       loadRps: options.loadRps ?? 60,
       loadDurationSec: options.loadDurationSec ?? 4,
-    }),
-    signal
-  );
+    };
+    const overhead = designerSysTok + approxPromptTokens(JSON.stringify(fixedMeta)) + 160;
+    const batches: string[] = [];
+
+    const routeBatches = splitByTokenBudget(compactSurface.routes, overhead, designerBudget);
+    for (let i = 0; i < routeBatches.length; i++) {
+      batches.push(
+        JSON.stringify({
+          attackSurface: {
+            routes: routeBatches[i],
+            ...(i === 0 ? { forms: compactSurface.forms, ...fixedMeta } : { authBoundaries: compactSurface.authBoundaries }),
+          },
+          ...(i === 0 && compactRoles.length ? { manifestContext: { roles: compactRoles } } : {}),
+        })
+      );
+    }
+
+    if (manifestContext) {
+      const featureBatches = splitByTokenBudget(compactFeatures, overhead, designerBudget);
+      for (let i = 0; i < featureBatches.length; i++) {
+        if (featureBatches[i].length === 0) continue;
+        batches.push(
+          JSON.stringify({
+            attackSurface: { authBoundaries: compactSurface.authBoundaries, dbModels: compactSurface.dbModels },
+            manifestContext: {
+              features: featureBatches[i],
+              ...(i === 0 && compactWorkflows.length ? { workflows: compactWorkflows } : {}),
+              ...(i === 0 && compactRoles.length ? { roles: compactRoles } : {}),
+            },
+          })
+        );
+      }
+      if (compactManifestRoutes.length > 0) {
+        const mRouteBatches = splitByTokenBudget(compactManifestRoutes, overhead, designerBudget);
+        for (const mBatch of mRouteBatches) {
+          batches.push(
+            JSON.stringify({
+              attackSurface: { authBoundaries: compactSurface.authBoundaries },
+              manifestContext: { manifestRoutesNotCrawledLive: mBatch },
+            })
+          );
+        }
+      }
+    }
+
+    emit({
+      plane: 'brain',
+      actor: 'Test Case Designer',
+      kind: 'agent_thinking',
+      message: `Splitting attack plan design into ${batches.length} batches to stay under ${designerBudget}-token prompt limit.`,
+    });
+
+    const seenPlanned = new Set<string>();
+    for (const batchPrompt of batches) {
+      const part = await callAgentJson<{ testCases?: Array<Partial<TestCase>> }>(
+        llm,
+        'designer',
+        config,
+        designerSys,
+        batchPrompt,
+        signal
+      );
+      for (const tc of part.testCases ?? []) {
+        const k = `${tc.type ?? ''}:${tc.target ?? ''}`;
+        if (!seenPlanned.has(k)) {
+          seenPlanned.add(k);
+          plannedTestCases.push(tc);
+        }
+      }
+    }
+  }
+  const planned = { testCases: plannedTestCases };
 
   const cases: TestCase[] = [];
   const now = new Date().toISOString();
@@ -703,6 +1086,11 @@ Return strict JSON: {"testCases":[{
     'chaos',
   ]);
 
+  const manifestRouteByKey = (method: string, routePath: string) =>
+    (parsedManifest?.routes ?? []).find(
+      (mr) => mr.method === method.toUpperCase() && routesMatch(mr.path, routePath)
+    );
+
   for (const raw of planned.testCases ?? []) {
     if (!raw.type || !raw.target) continue;
     const rawType = String(raw.type).trim() as TestCaseType;
@@ -713,6 +1101,15 @@ Return strict JSON: {"testCases":[{
         : raw.platform === 'web'
           ? 'ui_security'
           : 'api_security';
+    const rawPath = raw.params?.path ?? (raw.target.split(' ').pop() || '/');
+    const rawMethod = (raw.params?.method ?? (raw.target.split(' ')[0] || 'GET')).toUpperCase();
+    const matchedManifest = manifestRouteByKey(rawMethod, rawPath);
+    const bodyFields = raw.params?.bodyFields ?? matchedManifest?.bodyFields;
+    const sampleBody =
+      raw.params?.sampleBody ??
+      matchedManifest?.sampleBody ??
+      (bodyFields?.length ? buildSampleBodyFromFields(bodyFields) : undefined);
+
     cases.push({
       id: nextId(),
       runId,
@@ -725,8 +1122,12 @@ Return strict JSON: {"testCases":[{
       expected_safe_behavior:
         raw.expected_safe_behavior ?? 'Target rejects invalid/unauthorized action safely',
       steps: Array.isArray(raw.steps) && raw.steps.length ? raw.steps : ['Execute probe and assert safe response'],
-      params: raw.params,
-      lineage: { source: 'recon', refId: surface.runId },
+      params: {
+        ...raw.params,
+        ...(bodyFields?.length ? { bodyFields } : {}),
+        ...(sampleBody ? { sampleBody } : {}),
+      },
+      lineage: { source: matchedManifest && !surface.routes.some((sr) => sr.method === rawMethod && routesMatch(sr.path, rawPath)) ? 'manifest' : 'recon', refId: surface.runId },
       status: 'queued',
       createdAt: now,
     });
@@ -750,6 +1151,12 @@ Return strict JSON: {"testCases":[{
       rt.inputFields.length > 0 ||
       /support|review|redirect/i.test(rt.path);
     if (!isCovered && shouldCover) {
+      const matchedManifest = manifestRouteByKey(rt.method, rt.path);
+      const bodyFields = matchedManifest?.bodyFields ?? (rt.method !== 'GET' ? rt.inputFields : []);
+      const queryParam = rt.inputFields[0] ?? matchedManifest?.queryParams[0];
+      const sampleBody =
+        matchedManifest?.sampleBody ?? (bodyFields.length ? buildSampleBodyFromFields(bodyFields) : undefined);
+
       cases.push({
         id: nextId(),
         runId,
@@ -760,18 +1167,144 @@ Return strict JSON: {"testCases":[{
         expected_safe_behavior: 'Server enforces auth, validates input, isolates object ownership, and handles concurrent writes safely',
         steps: [
           `Probe ${rt.method} ${rt.path} without auth and with tampered role header`,
-          'Test HTML encoding, path traversal, open redirect, and IDOR boundaries',
+          'Test HTML encoding, path traversal, open redirect, mass assignment, and IDOR boundaries',
         ],
         params: {
           method: rt.method,
           path: rt.path,
-          ...(rt.inputFields[0] ? { queryParam: rt.inputFields[0] } : {}),
+          ...(queryParam ? { queryParam } : {}),
+          ...(bodyFields.length ? { bodyFields } : {}),
+          ...(sampleBody ? { sampleBody } : {}),
           requiresAuth: rt.observedRequiresAuth,
         },
         lineage: { source: 'recon', refId: rt.id },
         status: 'queued',
         createdAt: now,
       });
+    }
+  }
+
+  // Ensure manifest-declared routes missed by live HTML/JS crawlers still get probed cleanly
+  for (const mr of manifestOnlyRoutes) {
+    const isCovered = cases.some(
+      (c) =>
+        c.type === 'api_security' &&
+        (c.params?.path ? routesMatch(c.params.path, mr.path) : c.target.includes(mr.path)) &&
+        (!c.params?.method || c.params.method.toUpperCase() === mr.method)
+    );
+    const shouldProbeManifestRoute =
+      mr.path.startsWith('/api') ||
+      mr.bodyFields.length > 0 ||
+      mr.queryParams.length > 0 ||
+      /admin|webhook|export|debug|internal|reset|transfer|claim|redeem|checkout/i.test(mr.path);
+    if (!isCovered && shouldProbeManifestRoute) {
+      const sampleBody =
+        mr.sampleBody ?? (mr.bodyFields.length ? buildSampleBodyFromFields(mr.bodyFields) : undefined);
+      const claimsProtected =
+        mr.middleware.length > 0 ||
+        [...(parsedManifest?.authProtectedPaths ?? [])].some((p) => routesMatch(p, mr.path));
+      cases.push({
+        id: nextId(),
+        runId,
+        type: 'api_security',
+        platform: 'api',
+        target: `${mr.method} ${mr.path}`,
+        hypothesis: `Manifest-declared endpoint ${mr.method} ${mr.path} enforces declared access control (${mr.middleware.join(', ') || 'none'}) and safe payload validation`,
+        expected_safe_behavior: claimsProtected
+          ? 'Unauthenticated/under-privileged requests return 401/403 and invalid inputs are rejected'
+          : 'Endpoint rejects tampered business fields, traversal, and concurrent race abuse',
+        steps: [
+          `Probe ${mr.method} ${mr.path} declared in security_audit.breaker without auth and with role tamper headers`,
+          mr.bodyFields.length
+            ? `Test client-controlled fields [${mr.bodyFields.join(', ')}] for boundary & mass-assignment safety`
+            : 'Test query/header tampering and race safety',
+        ],
+        params: {
+          method: mr.method,
+          path: mr.path,
+          ...(mr.queryParams[0] ? { queryParam: mr.queryParams[0] } : {}),
+          ...(mr.bodyFields.length ? { bodyFields: mr.bodyFields } : {}),
+          ...(sampleBody ? { sampleBody } : {}),
+          ...(mr.roles.length ? { rolesAllowed: mr.roles } : {}),
+          requiresAuth: claimsProtected,
+        },
+        lineage: { source: 'manifest', refId: mr.path },
+        status: 'queued',
+        createdAt: now,
+      });
+    }
+  }
+
+  // Ensure every declared project feature with business invariants has a targeted feature-logic probe
+  for (const feat of parsedManifest?.features ?? []) {
+    if (feat.entryRoutes.length === 0) continue;
+    const primarySpec =
+      feat.entryRoutes.map(parseEntryRouteSpec).find((r) => /^(POST|PUT|PATCH|DELETE)$/.test(r.method)) ??
+      parseEntryRouteSpec(feat.entryRoutes[0]);
+    const matchedRoute = manifestRouteByKey(primarySpec.method, primarySpec.path);
+    const bodyFields = [
+      ...new Set([...feat.clientControlledFields, ...(matchedRoute?.bodyFields ?? [])]),
+    ];
+    const alreadyTagged = cases.some(
+      (c) =>
+        c.params?.featureName === feat.name ||
+        (c.params?.featureName === undefined &&
+          c.params?.path &&
+          routesMatch(c.params.path, primarySpec.path) &&
+          (c.params.method ?? 'GET').toUpperCase() === primarySpec.method &&
+          (c.params.businessInvariants?.length ?? 0) > 0)
+    );
+    if (!alreadyTagged) {
+      const sampleBody =
+        matchedRoute?.sampleBody ?? (bodyFields.length ? buildSampleBodyFromFields(bodyFields) : undefined);
+      const existingCase = cases.find(
+        (c) =>
+          c.type === 'api_security' &&
+          c.params?.path &&
+          routesMatch(c.params.path, primarySpec.path) &&
+          (c.params.method ?? 'GET').toUpperCase() === primarySpec.method
+      );
+      if (existingCase) {
+        existingCase.params = {
+          ...existingCase.params,
+          featureName: feat.name,
+          ...(bodyFields.length ? { bodyFields } : {}),
+          ...(sampleBody && !existingCase.params?.sampleBody ? { sampleBody } : {}),
+          ...(feat.businessInvariants.length ? { businessInvariants: feat.businessInvariants } : {}),
+          ...(feat.rolesAllowed.length ? { rolesAllowed: feat.rolesAllowed } : {}),
+        };
+      } else {
+        cases.push({
+          id: nextId(),
+          runId,
+          type: 'api_security',
+          platform: 'api',
+          target: `${primarySpec.method} ${primarySpec.path}`,
+          hypothesis: `Feature "${feat.name}" enforces business invariants (${feat.businessInvariants[0] ?? 'server-side validation & access control'})`,
+          expected_safe_behavior:
+            feat.businessInvariants.join('; ') || 'Server validates feature workflow, role permissions, and input bounds',
+          steps: [
+            `Test ${primarySpec.method} ${primarySpec.path} across role boundary [${feat.rolesAllowed.join(', ') || 'authenticated'}]`,
+            feat.clientControlledFields.length
+              ? `Exercise boundary/tamper payloads on [${feat.clientControlledFields.join(', ')}]`
+              : 'Verify workflow step enforcement and replay safety',
+          ],
+          params: {
+            method: primarySpec.method,
+            path: primarySpec.path,
+            featureName: feat.name,
+            ...(bodyFields.length ? { bodyFields } : {}),
+            ...(sampleBody ? { sampleBody } : {}),
+            ...(feat.businessInvariants.length ? { businessInvariants: feat.businessInvariants } : {}),
+            ...(feat.rolesAllowed.length ? { rolesAllowed: feat.rolesAllowed } : {}),
+            requiresAuth:
+              feat.rolesAllowed.length > 0 && !feat.rolesAllowed.some((r) => /^public|guest|anon$/i.test(r)),
+          },
+          lineage: { source: 'manifest', refId: feat.name },
+          status: 'queued',
+          createdAt: now,
+        });
+      }
     }
   }
 
@@ -797,6 +1330,40 @@ Return strict JSON: {"testCases":[{
       status: 'queued',
       createdAt: now,
     });
+  }
+
+  // Queue one bounded autocannon rate-limit burst probe on highest-risk auth/write route (non-destructive)
+  if (!options.skipLoad && !cases.some((c) => c.type === 'api_load' && c.params?.checkRateLimit)) {
+    const rateLimitTarget =
+      surface.routes.find((r) =>
+        /login|signin|auth|checkout|profile|password|register/i.test(r.path)
+      ) ?? surface.routes.find((r) => r.method === 'POST');
+    if (rateLimitTarget) {
+      cases.push({
+        id: nextId(),
+        runId,
+        type: 'api_load',
+        platform: 'api',
+        target: `${rateLimitTarget.method} ${rateLimitTarget.path}`,
+        dedupeKey: `missing-rate-limit:${rateLimitTarget.method}:${rateLimitTarget.path}`,
+        hypothesis: `Sensitive endpoint ${rateLimitTarget.method} ${rateLimitTarget.path} enforces rate limiting (HTTP 429) under burst traffic`,
+        expected_safe_behavior: 'Server throttles excessive requests with HTTP 429 Too Many Requests',
+        steps: [
+          `Send bounded 2s autocannon burst against ${rateLimitTarget.method} ${rateLimitTarget.path}`,
+          'Verify whether HTTP 429 throttling is enforced instead of unbounded acceptance',
+        ],
+        params: {
+          method: rateLimitTarget.method,
+          path: rateLimitTarget.path,
+          loadRps: 25,
+          loadDurationSec: 2,
+          checkRateLimit: true,
+        },
+        lineage: { source: 'recon', refId: rateLimitTarget.id },
+        status: 'queued',
+        createdAt: now,
+      });
+    }
   }
 
   // Ensure browser_internals / ui_security cases cover DevTools tampering, DOM hash/storage, and discovered forms (FR-8)
@@ -961,18 +1528,19 @@ Return the COMPLETE updated test plan as strict JSON:
 {"testCases":[{"type":"api_security","platform":"api|web|infra","target":"METHOD /path or cookie/storage","hypothesis":"...","expected_safe_behavior":"...","steps":["..."],"params":{"method":"GET","path":"/api/..."}}]}`,
     JSON.stringify({
       operatorFeedback: feedback,
-      currentTestCases: currentCases.map((c) => ({
+      currentTestCases: currentCases.slice(0, 35).map((c) => ({
         id: c.id,
         type: c.type,
         platform: c.platform,
         target: c.target,
-        hypothesis: c.hypothesis,
-        expected_safe_behavior: c.expected_safe_behavior,
-        steps: c.steps,
+        hypothesis: c.hypothesis.slice(0, 140),
         params: c.params,
       })),
-      attackSurfaceRoutes: surface.routes.slice(0, 40),
-      forms: surface.forms.slice(0, 15),
+      attackSurfaceRoutes: surface.routes.slice(0, 35).map((r) => `${r.method} ${r.path}`),
+      forms: surface.forms.slice(0, 10).map((f) => `${f.method} ${f.action} (${f.inputs.map((i) => i.name).join(',')})`),
+      features: (surface.features ?? []).slice(0, 10).map((f) => ({ name: f.name, routes: f.entryRoutes })),
+      workflows: (surface.workflows ?? []).slice(0, 5).map((w) => ({ name: w.name, steps: w.steps })),
+      roles: (surface.roles ?? []).map((r) => `${r.name}(${r.privilegeLevel})`),
       permittedChaosTargets: safety.permittedChaosTargets,
     }),
     signal
@@ -1062,26 +1630,7 @@ export async function analyzeResultsAndAdapt(
   const failedResults = results.filter(
     (r) => !r.ok && !r.skippedReason && !isExecutorCrashResult(r, caseMap.get(r.testCaseId))
   );
-  const analysis = await callAgentJson<{
-    findings?: Array<{
-      testCaseId: string;
-      title: string;
-      severity: FindingSeverity;
-      category: Finding['category'];
-      rootCauseHypothesis?: string;
-      remediation?: string;
-    }>;
-    followUpRequests?: Array<{
-      target: string;
-      method?: string;
-      path?: string;
-      hypothesis: string;
-    }>;
-  }>(
-    llm,
-    'analyst',
-    config,
-    `You are the Aether-Breaker Analyst Agent — a principal security engineer doing final triage before anything reaches a report a developer will act on. Your credibility rests on precision: one false positive erodes trust in every true positive you also found. When evidence is ambiguous, say so and downgrade confidence rather than round up to a dramatic finding.
+  const analystSys = `You are the Aether-Breaker Analyst Agent — a principal security engineer doing final triage before anything reaches a report a developer will act on. Your credibility rests on precision: one false positive erodes trust in every true positive you also found. When evidence is ambiguous, say so and downgrade confidence rather than round up to a dramatic finding.
 
 Correlate ONLY failed execution observations with chaos windows, form root-cause hypotheses grounded in what was actually observed (status codes, response bodies, headers, timing — cite the specific signal, don't narrate a plausible story), and propose at most 2 targeted follow-up api_security test cases that would most efficiently confirm or rule out your strongest open hypothesis.
 
@@ -1099,22 +1648,77 @@ Return strict JSON:
 {
   "findings":[{"testCaseId":"tc_0001","title":"...","severity":"high|medium|low|critical|info","category":"security|resilience|validation|auth","rootCauseHypothesis":"...","remediation":"..."}],
   "followUpRequests":[{"target":"GET /api/...","method":"GET","path":"/api/...","hypothesis":"..."}]
-}`,
-    JSON.stringify({
-      failedResults: failedResults.map((r) => ({
-        testCaseId: r.testCaseId,
-        type: r.type,
-        summary: redactString(r.summary),
-        statusCode: r.statusCode,
-        latencyMs: r.latencyMs,
-      })),
-      loadResults: results
-        .filter((r) => r.type === 'api_load')
-        .map((r) => ({ testCaseId: r.testCaseId, metrics: r.metrics })),
-      faultEvents,
-    }),
-    signal
-  );
+}`;
+
+  type AnalystOut = {
+    findings?: Array<{
+      testCaseId: string;
+      title: string;
+      severity: FindingSeverity;
+      category: Finding['category'];
+      rootCauseHypothesis?: string;
+      remediation?: string;
+    }>;
+    followUpRequests?: Array<{
+      target: string;
+      method?: string;
+      path?: string;
+      hypothesis: string;
+    }>;
+  };
+
+  const compactFailed = failedResults.slice(0, 36).map((r) => ({
+    testCaseId: r.testCaseId,
+    type: r.type,
+    summary: redactString(r.summary).slice(0, 220),
+    statusCode: r.statusCode,
+    latencyMs: r.latencyMs,
+  }));
+  const compactLoad = results
+    .filter((r) => r.type === 'api_load')
+    .slice(0, 6)
+    .map((r) => ({ testCaseId: r.testCaseId, metrics: r.metrics }));
+  const compactFaults = faultEvents.slice(0, 10);
+
+  const singleAnalystPrompt = JSON.stringify({
+    failedResults: compactFailed,
+    loadResults: compactLoad,
+    faultEvents: compactFaults,
+  });
+
+  const analystBudget = await llm.getPromptTokenBudget?.(config);
+  const analystSysTok = approxPromptTokens(analystSys);
+  const analysis: AnalystOut = { findings: [], followUpRequests: [] };
+
+  if (
+    !analystBudget ||
+    compactFailed.length <= 1 ||
+    analystSysTok + approxPromptTokens(singleAnalystPrompt) <= analystBudget
+  ) {
+    const one = await callAgentJson<AnalystOut>(
+      llm,
+      'analyst',
+      config,
+      analystSys,
+      singleAnalystPrompt,
+      signal
+    );
+    analysis.findings = one.findings ?? [];
+    analysis.followUpRequests = one.followUpRequests ?? [];
+  } else {
+    const failChunks = splitByTokenBudget(compactFailed, analystSysTok + 200, analystBudget);
+    for (let i = 0; i < failChunks.length; i++) {
+      const partPrompt = JSON.stringify({
+        failedResults: failChunks[i],
+        ...(i === 0 ? { loadResults: compactLoad, faultEvents: compactFaults } : {}),
+      });
+      const part = await callAgentJson<AnalystOut>(llm, 'analyst', config, analystSys, partPrompt, signal);
+      analysis.findings!.push(...(part.findings ?? []));
+      for (const req of part.followUpRequests ?? []) {
+        if (analysis.followUpRequests!.length < 2) analysis.followUpRequests!.push(req);
+      }
+    }
+  }
 
   const now = new Date().toISOString();
   const findings: Finding[] = [];
@@ -1206,10 +1810,13 @@ export function classifyFindingDomain(
   testCaseType?: TestCaseType
 ): FindingDomain {
   if (f.category === 'manifest_contradiction') return 'manifest';
+  const text = `${f.title} ${f.target} ${f.observedBehavior} ${f.description} ${f.dedupeKey ?? ''}`;
+  if (/rate[- ]limit|brute[- ]force/i.test(text)) {
+    return 'backend';
+  }
   if (testCaseType === 'chaos' || testCaseType === 'api_load' || f.category === 'resilience') {
     return 'resilience';
   }
-  const text = `${f.title} ${f.target} ${f.observedBehavior} ${f.description}`;
   if (
     testCaseType === 'browser_internals' ||
     /localStorage|sessionStorage|httponly|devtools|cookie|client promo|client-side|discountpercent|adminTools/i.test(
@@ -1358,6 +1965,13 @@ const DETERMINISTIC_FINDING_RULES: Array<{
     remediation: 'Validate query parameters safely and return sanitized error responses without internal stack traces.',
   },
   {
+    pattern: /no brute-force rate limiting|no rate limit/i,
+    title: (t) => `Missing rate limiting (HTTP 429) on ${t}`,
+    severity: 'medium',
+    category: 'security',
+    remediation: 'Add per-IP or per-session rate limiting returning HTTP 429 Too Many Requests on auth and write routes.',
+  },
+  {
     pattern: /cross-origin|csrf/i,
     title: (t) => `Missing CSRF/Origin validation on ${t}`,
     severity: 'medium',
@@ -1467,7 +2081,20 @@ export async function compileFinalReport(
   };
   for (const f of consolidatedAll) bySeverity[f.severity]++;
 
-  const metricsMap = new Map<string, { requests: number; totalLatency: number; count: number; failures: number }>();
+  const metricsMap = new Map<
+    string,
+    {
+      requests: number;
+      totalLatency: number;
+      count: number;
+      failures: number;
+      rps?: number;
+      p95Ms?: number;
+      p99Ms?: number;
+      throughputKBps?: number;
+      statusCounts?: NonNullable<ExecutionResult['metrics']>['statusCounts'];
+    }
+  >();
   for (const r of run.results) {
     const tc = run.testCases.find((c) => c.id === r.testCaseId);
     const key = tc?.target ?? r.testCaseId;
@@ -1475,6 +2102,13 @@ export async function compileFinalReport(
     entry.requests += r.metrics?.totalRequests ?? (r.skippedReason ? 0 : 1);
     entry.totalLatency += r.latencyMs;
     entry.count += 1;
+    if (r.metrics?.engine === 'autocannon') {
+      entry.rps = r.metrics.rpsAchieved;
+      entry.p95Ms = r.metrics.p95Ms;
+      entry.p99Ms = r.metrics.p99Ms;
+      entry.throughputKBps = r.metrics.throughputKBps;
+      entry.statusCounts = r.metrics.statusCounts;
+    }
     if (!r.ok && !r.skippedReason) entry.failures += 1;
     metricsMap.set(key, entry);
   }
@@ -1484,6 +2118,11 @@ export async function compileFinalReport(
     requests: m.requests,
     avgLatencyMs: m.count ? Number((m.totalLatency / m.count).toFixed(1)) : 0,
     failures: m.failures,
+    ...(m.rps !== undefined ? { rps: m.rps } : {}),
+    ...(m.p95Ms !== undefined ? { p95Ms: m.p95Ms } : {}),
+    ...(m.p99Ms !== undefined ? { p99Ms: m.p99Ms } : {}),
+    ...(m.throughputKBps !== undefined ? { throughputKBps: m.throughputKBps } : {}),
+    ...(m.statusCounts ? { statusCounts: m.statusCounts } : {}),
   }));
 
   let priorRunComparison: PriorRunDiff | undefined;
@@ -1527,7 +2166,7 @@ export async function compileFinalReport(
     targetUrl: run.targetUrl,
     generatedAt: new Date().toISOString(),
     executiveSummary:
-      `${run.dryRun ? 'Dry run' : 'Audit'} of ${run.targetUrl}. Executed ${executed} of ${run.testCases.length} planned cases.${skipped ? ` Skipped ${skipped} case(s) prior to execution without unverified pass/fail claims.` : ''} Recorded ${rankedFindings.length} test findings and ${manifestContradictions.length} manifest contradictions (${consolidatedAll.length} total).`,
+      `${run.dryRun ? 'Dry run' : 'Audit'} of ${run.targetUrl}. Executed ${executed} of ${run.testCases.length} planned cases.${skipped ? ` Skipped ${skipped} case(s) prior to execution without unverified pass/fail claims.` : ''} Recorded ${rankedFindings.length} test findings and ${manifestContradictions.length} manifest contradictions (${consolidatedAll.length} total).${run.simulationReport && !run.simulationReport.error ? ` Population simulation (${run.simulationReport.targetUsers} VUs across ${run.simulationReport.personas.length} personas): ${run.simulationReport.totalRequests} reqs, ${run.simulationReport.failRatePct}% fail, p95 ${run.simulationReport.p95Ms}ms.` : ''}`,
     stats: {
       totalTestCases: run.testCases.length,
       executed,

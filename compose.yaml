@@ -7,3 +7,27 @@ services:
       - "127.0.0.1:4179:4179"
     init: true
     shm_size: 256mb
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    command: ["-host", "0.0.0.0"]
+    ports:
+      - "127.0.0.1:8474:8474"
+      - "127.0.0.1:18081:18081"
+      - "127.0.0.1:18082:18082"
+      - "127.0.0.1:18083:18083"
+      - "127.0.0.1:18084:18084"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  locust-runner:
+    build:
+      context: .
+      dockerfile: locust-runner/Dockerfile
+    ports:
+      - "127.0.0.1:4181:4181"
+    init: true
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

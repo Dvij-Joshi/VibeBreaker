@@ -35,6 +35,7 @@ class JsonModeRejectedError extends Error {
 
 export interface LLMClient {
   observeRequests?(signal: AbortSignal, listener: RequestObserver): void;
+  getPromptTokenBudget?(config: AgentLLMConfig): Promise<number | undefined>;
   complete(
     role: AgentRole,
     config: AgentLLMConfig,
@@ -245,6 +246,16 @@ export class HttpLLMClient implements LLMClient {
 
   observeRequests(signal: AbortSignal, listener: RequestObserver) {
     this.observers.set(signal, listener);
+  }
+
+  async getPromptTokenBudget(config: AgentLLMConfig): Promise<number | undefined> {
+    if (config.provider !== 'groq') return undefined;
+    const limits = (await this.readLimits()) ?? DEFAULT_GROQ_LIMITS;
+    const outputReserve = Math.min(
+      config.maxTokens ?? 2048,
+      Math.max(256, Math.floor(limits.tokensPerMinute * 0.25))
+    );
+    return Math.max(600, Math.floor((limits.tokensPerMinute - outputReserve) * 0.85));
   }
   private readonly usage = new Map<string, { at: number; tokens: number }[]>();
   private readonly cooldown = new Map<string, number>();

@@ -25,6 +25,8 @@ import {
   ChaosExecutor,
   getRegisteredBrowserExecutor,
 } from './executors.js';
+import { lighthouseReportToFindings, runLighthouseAudit } from './lighthouse.js';
+import { executeFullSimulation, simulationReportToFindings } from './population.js';
 import { assertAgentsConfigured, HttpLLMClient, LLMClient } from './llm.js';
 import {
   assertUrlAllowed,
@@ -53,7 +55,13 @@ export class RunOrchestrator {
     private readonly store: DataStore,
     private readonly llm: LLMClient = new HttpLLMClient(),
     private readonly extraExecutors: Executor[] = [],
-    private readonly fetchImpl: typeof fetch = fetch
+    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly ensureBrowserRunnerReady?: (signal: AbortSignal) => Promise<string | void>,
+    private readonly ensureSimulationReady?: (signal: AbortSignal) => Promise<{
+      browserUrl: string;
+      locustUrl: string;
+      toxiproxyUrl: string;
+    }>
   ) {}
 
   getActiveRunId(): string | null {
@@ -303,6 +311,34 @@ export class RunOrchestrator {
     try {
       // 1. Exploit-first Live Recon (FR-1)
       run.attackSurface = await runLiveRecon(ctx, this.llm, settings.agents.recon, emit);
+      let parsedManifest: ReturnType<typeof parseManifestYaml> | undefined;
+      if (options.manifestYaml?.trim()) {
+        try {
+          parsedManifest = parseManifestYaml(options.manifestYaml);
+          if (parsedManifest.features.length > 0) {
+            run.attackSurface.features = parsedManifest.features;
+          }
+          if (parsedManifest.workflows.length > 0) {
+            run.attackSurface.workflows = parsedManifest.workflows;
+          }
+          if (parsedManifest.roles.length > 0) {
+            run.attackSurface.roles = parsedManifest.roles;
+          }
+          emit({
+            plane: 'brain',
+            actor: 'Recon Agent',
+            kind: 'agent_thinking',
+            message: `Parsed security_audit.breaker blueprint (${parsedManifest.routes.length} routes, ${parsedManifest.features.length} features, ${parsedManifest.workflows.length} workflows) for Test Case Designer & post-run reconciliation.`,
+          });
+        } catch (manifestErr) {
+          emit({
+            plane: 'system',
+            actor: 'Orchestrator',
+            kind: 'error',
+            message: `Could not parse security_audit.breaker YAML: ${manifestErr instanceof Error ? manifestErr.message : String(manifestErr)}`,
+          });
+        }
+      }
       await this.store.saveRun(run);
 
       // 2. Test Case Design & Persist Queue (FR-6..FR-9)
@@ -314,7 +350,8 @@ export class RunOrchestrator {
         this.llm,
         settings.agents.designer,
         emit,
-        killSwitch.signal
+        killSwitch.signal,
+        parsedManifest
       );
       await this.store.saveRun(run);
 
@@ -422,8 +459,7 @@ export class RunOrchestrator {
       }
 
       // 5. Manifest Reconciliation AFTER independent execution (FR-3, FR-4)
-      if (options.manifestYaml?.trim() && run.attackSurface) {
-        const parsedManifest = parseManifestYaml(options.manifestYaml);
+      if (parsedManifest && run.attackSurface) {
         const reconciled = reconcileManifest(
           runId,
           run.attackSurface,
@@ -438,6 +474,142 @@ export class RunOrchestrator {
           kind: 'agent_done',
           message: `Reconciled manifest: found ${reconciled.contradictionFindings.length} manifest contradiction(s).`,
         });
+      }
+
+      // 5b. Optional Lighthouse Web & Security Hardening Audit
+      if (options.runLighthouse && !killSwitch.isKilled()) {
+        if (dryRun) {
+          emit({
+            plane: 'muscle',
+            actor: 'Browser Agent',
+            kind: 'browser_log',
+            testCaseId: 'lighthouse_web_audit',
+            message: 'Dry-run mode enabled: skipped live Lighthouse web audit.',
+          });
+        } else {
+          const preset = options.lighthousePreset ?? 'desktop';
+          try {
+            const lhReport = await runLighthouseAudit({
+              targetUrl: run.targetUrl,
+              preset,
+              allowlist: effectiveSafety.allowlist,
+              ensureRunnerReady: this.ensureBrowserRunnerReady,
+              signal: killSwitch.signal,
+              saveArtifact: ctx.saveArtifact,
+              emit,
+            });
+            run.lighthouseReport = lhReport;
+            const lhFindings = lighthouseReportToFindings(runId, lhReport);
+            if (lhFindings.length > 0) {
+              run.findings.push(...lhFindings);
+              for (const f of lhFindings) {
+                emit({
+                  plane: 'muscle',
+                  actor: 'Browser Agent',
+                  kind: 'finding',
+                  testCaseId: f.testCaseId,
+                  message: `[${f.severity.toUpperCase()}] ${f.title}`,
+                });
+              }
+            }
+          } catch (lhErr) {
+            if (killSwitch.isKilled()) throw lhErr;
+            const msg = lhErr instanceof Error ? lhErr.message : String(lhErr);
+            run.lighthouseReport = {
+              url: run.targetUrl,
+              preset,
+              fetchedAt: new Date().toISOString(),
+              scores: { performance: 0, accessibility: 0, bestPractices: 0, seo: 0 },
+              metrics: {},
+              issues: [],
+              summary: `Lighthouse audit failed: ${msg}`,
+              error: msg,
+            };
+            emit({
+              plane: 'muscle',
+              actor: 'Browser Agent',
+              kind: 'error',
+              testCaseId: 'lighthouse_web_audit',
+              message: `Lighthouse audit skipped/failed: ${msg}`,
+            });
+          }
+        }
+      }
+
+      // 5c. Optional Population, Network Chaos (Toxiproxy) & Slow-3G UX Simulation
+      if (options.runSimulation && !killSwitch.isKilled()) {
+        if (dryRun) {
+          emit({
+            plane: 'muscle',
+            actor: 'API Executor',
+            kind: 'executor_result',
+            testCaseId: 'population_sim',
+            message: 'Dry-run mode enabled: skipped live population & Toxiproxy simulation.',
+          });
+        } else {
+          const preset = options.simulationPreset ?? 'smoke_mix';
+          try {
+            const simReport = await executeFullSimulation({
+              targetUrl: run.targetUrl,
+              preset,
+              allowlist: effectiveSafety.allowlist,
+              containerName: options.simulationContainerName,
+              surface: run.attackSurface,
+              llm: this.llm,
+              designerConfig: settings.agents.designer,
+              ensureSimulationReady: this.ensureSimulationReady,
+              signal: killSwitch.signal,
+              saveArtifact: ctx.saveArtifact,
+              emit,
+            });
+            run.simulationReport = simReport;
+            const simFindings = simulationReportToFindings(runId, simReport);
+            if (simFindings.length > 0) {
+              run.findings.push(...simFindings);
+              for (const f of simFindings) {
+                emit({
+                  plane: 'muscle',
+                  actor: f.domain === 'frontend' ? 'Browser Agent' : 'API Executor',
+                  kind: 'finding',
+                  testCaseId: f.testCaseId,
+                  message: `[${f.severity.toUpperCase()}] ${f.title}`,
+                });
+              }
+            }
+          } catch (simErr) {
+            if (killSwitch.isKilled()) throw simErr;
+            const msg = simErr instanceof Error ? simErr.message : String(simErr);
+            run.simulationReport = {
+              preset,
+              targetUrl: run.targetUrl,
+              startedAt: new Date().toISOString(),
+              endedAt: new Date().toISOString(),
+              durationSec: 0,
+              targetUsers: 0,
+              spawnRatePerSec: 0,
+              totalRequests: 0,
+              totalFailures: 0,
+              failRatePct: 0,
+              peakRps: 0,
+              avgRps: 0,
+              p50Ms: 0,
+              p95Ms: 0,
+              p99Ms: 0,
+              toxiproxyUsed: false,
+              verdict: `Simulation failed: ${msg}`,
+              personas: [],
+              timeline: [],
+              error: msg,
+            };
+            emit({
+              plane: 'muscle',
+              actor: 'API Executor',
+              kind: 'error',
+              testCaseId: 'population_sim',
+              message: `Population simulation skipped/failed: ${msg}`,
+            });
+          }
+        }
       }
 
       // 6. Compile Ranked, Redacted Final Report (FR-30..FR-33)

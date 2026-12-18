@@ -308,6 +308,111 @@ export function RefreshIcon(p: IconProps) {
   );
 }
 
+export function TargetIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <circle cx="12" cy="12" r="9" />
+      <circle cx="12" cy="12" r="5" />
+      <circle cx="12" cy="12" r="1.5" fill="currentColor" />
+    </Icon>
+  );
+}
+
+export function TagIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z" />
+      <circle cx="7" cy="7" r="1.2" fill="currentColor" />
+    </Icon>
+  );
+}
+
+export function LinkIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+      <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+    </Icon>
+  );
+}
+
+export function ClockIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <circle cx="12" cy="12" r="9" />
+      <polyline points="12 7 12 12 15.5 14" />
+    </Icon>
+  );
+}
+
+export function UsersIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+      <circle cx="9" cy="7" r="4" />
+      <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+      <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+    </Icon>
+  );
+}
+
+export function SmartphoneIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <rect x="6" y="2.5" width="12" height="19" rx="2.2" />
+      <line x1="11" y1="18" x2="13" y2="18" />
+    </Icon>
+  );
+}
+
+export function ChecklistIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <line x1="9" y1="6" x2="20" y2="6" />
+      <line x1="9" y1="12" x2="20" y2="12" />
+      <line x1="9" y1="18" x2="20" y2="18" />
+      <polyline points="4 6 5.2 7.2 7 5" />
+      <polyline points="4 12 5.2 13.2 7 11" />
+      <polyline points="4 18 5.2 19.2 7 17" />
+    </Icon>
+  );
+}
+
+export function InfoCircleIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <circle cx="12" cy="12" r="9" />
+      <line x1="12" y1="11" x2="12" y2="16" />
+      <circle cx="12" cy="8" r="0.7" fill="currentColor" />
+    </Icon>
+  );
+}
+
+export function ChevronDownIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <polyline points="6 9 12 15 18 9" />
+    </Icon>
+  );
+}
+
+export function MinusIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <line x1="5" y1="12" x2="19" y2="12" />
+    </Icon>
+  );
+}
+
+export function ArrowRightIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <line x1="5" y1="12" x2="19" y2="12" />
+      <polyline points="13 6 19 12 13 18" />
+    </Icon>
+  );
+}
+
 export function AgentSymbol({ index, size = 28 }: { index: number; size?: number }) {
   return (
     <svg

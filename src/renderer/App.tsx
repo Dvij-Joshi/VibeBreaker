@@ -3,8 +3,11 @@ import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import type { AetherDesktopAPI } from '../electron/preload';
 import {
   AppSettings,
+  LighthousePreset,
   MonitorEvent,
   RunRecord,
+  SimulationPreset,
+  SimulationSample,
   TargetProject,
   TestCase,
   TestCaseType,
@@ -14,23 +17,37 @@ import { BrowserDiagnostics } from './BrowserDiagnostics';
 import { HomeProjectsView } from './HomeProjectsView';
 import {
   ActivityIcon,
+  ArrowRightIcon,
   ArrowUpRightIcon,
   BrandShieldLogo,
+  ChecklistIcon,
   CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  ClockIcon,
   CopyIcon,
   FileCodeIcon,
   HomeIcon,
+  InfoCircleIcon,
+  LayersIcon,
+  LinkIcon,
+  MinusIcon,
   MonitorIcon,
   PlayTriangleIcon,
+  PlusIcon,
   ReportShieldIcon,
   SettingsIcon,
+  SmartphoneIcon,
   StopOctagonIcon,
+  TagIcon,
+  TargetIcon,
   TrashIcon,
+  UsersIcon,
   ZapIcon,
 } from './Icons';
 import { AnimatedNumber, SPRING_GENTLE, SPRING_SNAPPY } from './MotionPrimitives';
+import { LIGHTHOUSE_PRESET_COPY, SIMULATION_PRESET_COPY } from './presetCopy';
 import { ReportsView } from './ReportsView';
 import { SettingsView } from './SettingsView';
 import { SplashIntro } from './SplashIntro';
@@ -44,6 +61,8 @@ declare global {
 
 type Tab = 'home' | 'run' | 'monitor' | 'diagnostics' | 'reports' | 'settings';
 type RunnerExploreTab = 'surface' | 'queue';
+type RunnerStepId = 'configure' | 'checks' | 'simulation' | 'review';
+type ChecksPresetKey = 'recommended' | 'recon_dry' | 'full_chaos' | 'api_fast';
 
 const runStatusLabels = {
   idle: 'Idle — Ready for launch',
@@ -85,22 +104,58 @@ function formatElapsed(ms: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
 }
 
-const IDE_BREAKER_PROMPT = `Scan this codebase and create a \`security_audit.breaker\` YAML file at the repository root describing the real implemented attack surface, then add \`security_audit.breaker\` to \`.gitignore\`.
+const IDE_BREAKER_PROMPT = `Scan this codebase and create a \`security_audit.breaker\` YAML file at the repository root describing the real implemented attack surface, business features, workflows, and access rules, then add \`security_audit.breaker\` to \`.gitignore\`.
 
-Document ONLY what actually exists in source files (do NOT add vulnerability spoilers, TODO comments, or pretend middleware is attached when it is missing). Use this exact YAML structure:
+Document ONLY what actually exists in source files (do NOT add vulnerability spoilers, TODO comments, real/prod secrets, or pretend middleware is attached when it is missing). Use this exact YAML structure:
 
 routes:
   - path: /api/example
     method: GET # GET | POST | PUT | PATCH | DELETE
     file: path/to/handler
     middleware: [] # exact auth/role checks attached (e.g. [requireAuth, requireAdmin]), or [] if unprotected
+    roles: [] # e.g. [public] or [customer, admin]
+    body_fields: [] # exact JSON request body keys accepted by this endpoint (e.g. [sku, quantity, couponCode])
+    query_params: [] # exact query keys read by this route (e.g. [q, next, file])
+
+features:
+  - name: Feature Name # e.g. Checkout & Promo Redemption, Wallet Transfers, Flash Drop Claim
+    description: Brief one-line summary of what this feature allows users to do
+    entry_routes:
+      - POST /api/example
+    roles_allowed: [customer, admin]
+    client_controlled_fields: [amount, quantity] # fields supplied by client body/query/hidden form inputs
+    business_invariants:
+      - Positive quantity/amount required; totals and fees calculated server-side
+      - One-time actions enforce atomic single use under concurrent requests
+    sensitive_side_effects:
+      - Modifies balance, order state, user role, or fetches external URLs
+
+workflows:
+  - name: Multi-step Flow Name # e.g. Cart -> Coupon -> Checkout
+    steps:
+      - POST /api/step-one
+      - POST /api/step-two
+    must_enforce:
+      - Step two rejects invalid state or manipulated totals from step one
+
+roles:
+  - name: guest
+    privilege_level: 0
+    privileged_routes: []
+  - name: customer
+    privilege_level: 1
+    sample_login_route: POST /api/session
+    privileged_routes: [/api/profile, /api/orders]
+  - name: admin
+    privilege_level: 2
+    privileged_routes: [/api/admin/overview, /api/admin/users]
 
 pages_and_forms:
   - route: /
     submits_to: /api/example
     inputs:
       - name: fieldName
-        type: text # text | email | password | number
+        type: text # text | email | password | number | hidden
 
 database:
   - name: tableOrModel
@@ -121,8 +176,9 @@ tech_stack:
   database: <db_or_storage>
 
 Requirements:
-1. Include every route (API, SSR/HTML pages, admin/debug/export endpoints), form, model, and exact middleware attached as written in code.
-2. Update \`.gitignore\` to ignore \`security_audit.breaker\` (and optionally \`*.breaker\`) so local audit manifests stay untracked.`;
+1. Include EVERY route (API, SSR/HTML pages, webhooks, exports, admin/debug endpoints), its real body_fields/query_params, and exact middleware attached as written in code.
+2. Document ALL distinct product features, multi-step workflows, client-controlled fields, and business invariants so security agents can test business logic and role boundaries (never include hardcoded secrets).
+3. Update \`.gitignore\` to ignore \`security_audit.breaker\` (and optionally \`*.breaker\`) so local audit manifests stay untracked.`;
 
 export function App() {
   const api = window.aetherBreaker;
@@ -169,9 +225,23 @@ export function App() {
   const [loadRps, setLoadRps] = useState(60);
   const [loadDurationSec, setLoadDurationSec] = useState(3);
   const [skipLoad, setSkipLoad] = useState(false);
+  const [runLighthouse, setRunLighthouse] = useState(false);
+  const [lighthousePreset, setLighthousePreset] = useState<LighthousePreset>('desktop');
+  const [runSimulation, setRunSimulation] = useState(false);
+  const [simulationPreset, setSimulationPreset] = useState<SimulationPreset>('smoke_mix');
+  const [simulationContainer, setSimulationContainer] = useState('');
   const [requireApproval, setRequireApproval] = useState(true);
   const [queueFilter, setQueueFilter] = useState<'all' | TestCaseType>('all');
   const [runnerExploreTab, setRunnerExploreTab] = useState<RunnerExploreTab>('surface');
+  const [activeRunnerStep, setActiveRunnerStep] = useState<RunnerStepId>('configure');
+  const [openSimAccordion, setOpenSimAccordion] = useState(false);
+  const [openDeviceAccordion, setOpenDeviceAccordion] = useState(false);
+  const [openManifestAccordion, setOpenManifestAccordion] = useState(false);
+
+  const configureSectionRef = useRef<HTMLDivElement>(null);
+  const checksSectionRef = useRef<HTMLDivElement>(null);
+  const simulationSectionRef = useRef<HTMLDivElement>(null);
+  const reviewSectionRef = useRef<HTMLDivElement>(null);
 
   const [artifactModal, setArtifactModal] = useState<{ key: string; body: string } | null>(null);
 
@@ -305,6 +375,13 @@ export function App() {
   );
   const latestBrowserFrame =
     showingMonitorRun && !monitorCleared ? bufferedBrowserFrame : null;
+  const latestSimSample = useMemo(
+    () =>
+      events.find((e) => e.data?.simulationSample)?.data?.simulationSample as
+        | SimulationSample
+        | undefined,
+    [events]
+  );
   const browserSkippedOptIn = useMemo(
     () =>
       browserLogs.some(
@@ -437,6 +514,11 @@ export function App() {
         loadRps: override?.loadRps ?? loadRps,
         loadDurationSec: override?.loadDurationSec ?? loadDurationSec,
         skipLoad,
+        runLighthouse,
+        lighthousePreset,
+        runSimulation,
+        simulationPreset,
+        simulationContainerName: simulationContainer.trim() || undefined,
         requireApproval,
       });
       setPendingApproval(null);
@@ -536,6 +618,7 @@ export function App() {
     if (picked) {
       setManifestName(picked.fileName);
       setManifestYaml(picked.content);
+      setOpenManifestAccordion(true);
     }
   };
 
@@ -558,6 +641,144 @@ export function App() {
     ? (['recon', 'designer', 'analyst', 'reporter'] as const).some((r) => !isAgentReady(r))
     : false;
   const browserDecisionReady = settings ? isAgentReady('browser_decision') : true;
+
+  const runnerSteps: Array<{ id: RunnerStepId; num: string; label: string }> = [
+    { id: 'configure', num: '01', label: 'Configure' },
+    { id: 'checks', num: '02', label: 'Checks' },
+    { id: 'simulation', num: '03', label: 'Simulation' },
+    { id: 'review', num: '04', label: 'Review' },
+  ];
+
+  const jumpToRunnerStep = (step: RunnerStepId) => {
+    setActiveRunnerStep(step);
+    if (step === 'simulation') setOpenSimAccordion(true);
+    if (step === 'review') {
+      setOpenDeviceAccordion(true);
+      setOpenManifestAccordion(true);
+    }
+    const targetRef =
+      step === 'configure'
+        ? configureSectionRef
+        : step === 'checks'
+          ? checksSectionRef
+          : step === 'simulation'
+            ? simulationSectionRef
+            : reviewSectionRef;
+    window.requestAnimationFrame(() => {
+      targetRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  };
+
+  const detectedChecksPreset: ChecksPresetKey | 'custom' =
+    !dryRunOverride &&
+    !skipLoad &&
+    browserTesting &&
+    browserInternals &&
+    requireApproval &&
+    runLighthouse &&
+    runSimulation
+      ? 'recommended'
+      : dryRunOverride &&
+          skipLoad &&
+          browserTesting &&
+          !browserInternals &&
+          requireApproval &&
+          !runLighthouse &&
+          !runSimulation
+        ? 'recon_dry'
+        : !dryRunOverride &&
+            !skipLoad &&
+            browserTesting &&
+            browserInternals &&
+            !requireApproval &&
+            runLighthouse &&
+            runSimulation
+          ? 'full_chaos'
+          : !dryRunOverride &&
+              !skipLoad &&
+              !browserTesting &&
+              !browserInternals &&
+              requireApproval &&
+              !runLighthouse &&
+              !runSimulation
+            ? 'api_fast'
+            : 'custom';
+
+  const applyChecksPreset = (preset: ChecksPresetKey) => {
+    if (preset === 'recommended') {
+      setDryRunOverride(false);
+      setSkipLoad(false);
+      setRequireApproval(true);
+      setRunLighthouse(true);
+      setRunSimulation(true);
+      void updateBrowserOptIns({ browserTestingOptIn: true, browserInternalsOptIn: true });
+      return;
+    }
+    if (preset === 'recon_dry') {
+      setDryRunOverride(true);
+      setSkipLoad(true);
+      setRequireApproval(true);
+      setRunLighthouse(false);
+      setRunSimulation(false);
+      void updateBrowserOptIns({ browserTestingOptIn: true, browserInternalsOptIn: false });
+      return;
+    }
+    if (preset === 'full_chaos') {
+      setDryRunOverride(false);
+      setSkipLoad(false);
+      setRequireApproval(false);
+      setRunLighthouse(true);
+      setRunSimulation(true);
+      setSimulationPreset('launch_spike');
+      setLoadRps((prev) => Math.max(prev, 100));
+      setLoadDurationSec((prev) => Math.max(prev, 5));
+      void updateBrowserOptIns({ browserTestingOptIn: true, browserInternalsOptIn: true });
+      return;
+    }
+    setDryRunOverride(false);
+    setSkipLoad(false);
+    setRequireApproval(true);
+    setRunLighthouse(false);
+    setRunSimulation(false);
+    void updateBrowserOptIns({ browserTestingOptIn: false, browserInternalsOptIn: false });
+  };
+
+  const enabledModuleChips = useMemo(() => {
+    const chips: string[] = [];
+    if (dryRunOverride) chips.push('Dry-Run');
+    if (skipLoad) chips.push('Skip Load');
+    if (browserTesting) chips.push('Browser Security');
+    if (browserInternals) chips.push('DevTools Storage');
+    if (requireApproval) chips.push('Approve Plan');
+    if (runLighthouse) chips.push('Lighthouse');
+    if (runSimulation) chips.push('AI Population');
+    return chips;
+  }, [
+    dryRunOverride,
+    skipLoad,
+    browserTesting,
+    browserInternals,
+    requireApproval,
+    runLighthouse,
+    runSimulation,
+  ]);
+
+  const manifestStats = useMemo(() => {
+    const raw = manifestYaml.trim();
+    if (!raw) return null;
+    const countItemsInSection = (section: string) => {
+      const m = raw.match(new RegExp(`^${section}:\\s*\\r?\\n([\\s\\S]*?)(?=^[a-zA-Z_]+:\\s*|$(?![\\r\\n]))`, 'm'));
+      if (!m) return 0;
+      return (m[1].match(/^\s*-\s+[a-zA-Z_]+:/gm) ?? []).length;
+    };
+    return {
+      routes: countItemsInSection('routes'),
+      features: countItemsInSection('features'),
+      workflows: countItemsInSection('workflows'),
+    };
+  }, [manifestYaml]);
+
+  const runnerReadyState = dryRunOverride || !runnerTargetHost || runnerHostAllowlisted;
 
   const navItems: Array<{ id: Tab; label: string; badge?: number }> = [
     { id: 'home', label: 'Home Projects', badge: projects.length },
@@ -751,7 +972,7 @@ export function App() {
                 <section className="page-section">
                   <div className="page-head">
                     <div>
-                      <span className="eyebrow">EXPLOIT-FIRST ENGINE</span>
+                      <span className="eyebrow">EXPLOIT · TEST · ENGINE</span>
                       <h1>Audit Runner</h1>
                       <p className="muted">
                         Independent live probing first, interactive DevTools exploration, and optional post-test manifest reconciliation.
@@ -783,212 +1004,401 @@ export function App() {
                       >
                         <ZapIcon size={15} />
                         <span>{running ? 'Audit Running...' : 'Launch Audit Run'}</span>
-                        <ArrowUpRightIcon size={14} />
+                        <ArrowRightIcon size={14} />
                       </button>
                     </div>
                   </div>
 
-                  <div className="runner-split">
-                    <div className="panel">
-                      <div className="panel-head">
-                        <span>Mission Configurator</span>
-                        <span className="pill pill-accent">Ready: {targetUrl || 'target'}</span>
+                  <div className="runner-form-layout">
+                    <div className="runner-form-column">
+                      {/* Top Stepper + 01. Mission Configuration */}
+                      <div className="runner-stage-shell" ref={configureSectionRef}>
+                        <nav className="runner-stepper" aria-label="Audit configuration steps">
+                          {runnerSteps.map((step, idx) => {
+                            const isActive = activeRunnerStep === step.id;
+                            const activeIdx = runnerSteps.findIndex((s) => s.id === activeRunnerStep);
+                            const isDone = idx < activeIdx;
+                            return (
+                              <div key={step.id} className="runner-stepper-unit">
+                                <button
+                                  type="button"
+                                  className={`runner-step-btn ${isActive ? 'is-active' : ''} ${isDone ? 'is-done' : ''}`}
+                                  onClick={() => jumpToRunnerStep(step.id)}
+                                >
+                                  <span className="runner-step-circle mono">{step.num}</span>
+                                  <span className="runner-step-label">{step.label}</span>
+                                </button>
+                                {idx < runnerSteps.length - 1 && (
+                                  <span
+                                    className={`runner-stepper-track ${isDone ? 'is-filled' : ''}`}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                              </div>
+                            );
+                          })}
+                        </nav>
+
+                        <div className="runner-inner-card">
+                          <div className="runner-card-header">
+                            <div className="runner-card-title-group">
+                              <span className="runner-header-icon">
+                                <TargetIcon size={17} />
+                              </span>
+                              <div>
+                                <h2>01. Mission Configuration</h2>
+                                <p>Define the audit scope, target, and run behavior.</p>
+                              </div>
+                            </div>
+                            <span className={`runner-ready-pill ${runnerReadyState ? 'is-ready' : 'is-warn'}`}>
+                              <span className="runner-ready-dot" aria-hidden="true" />
+                              <span>
+                                {runnerReadyState
+                                  ? `Ready: ${targetUrl || 'target'}`
+                                  : `Allowlist needed: ${runnerTargetHost?.host}`}
+                              </span>
+                            </span>
+                          </div>
+
+                          <div className="mission-fields-grid">
+                            <div className="icon-field">
+                              <label htmlFor="runner-audit-name">
+                                Audit Name <span className="field-req-hint">(optional)</span>
+                              </label>
+                              <div className="icon-field-row">
+                                <span className="field-icon-tile" aria-hidden="true">
+                                  <TagIcon size={15} />
+                                </span>
+                                <input
+                                  id="runner-audit-name"
+                                  type="text"
+                                  value={auditLabel}
+                                  onFocus={() => setActiveRunnerStep('configure')}
+                                  onChange={(e) => setAuditLabel(e.target.value)}
+                                  placeholder="e.g. Baseline without manifest"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="icon-field">
+                              <label htmlFor="runner-target-url">
+                                Target Base URL (Allowlist Enforced) <span className="field-req-star">*</span>
+                              </label>
+                              <div className="icon-field-row">
+                                <span className="field-icon-tile" aria-hidden="true">
+                                  <LinkIcon size={15} />
+                                </span>
+                                <input
+                                  id="runner-target-url"
+                                  type="text"
+                                  value={targetUrl}
+                                  onFocus={() => setActiveRunnerStep('configure')}
+                                  onChange={(e) => setTargetUrl(e.target.value)}
+                                  placeholder="http://localhost:4020"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="icon-field">
+                              <label htmlFor="runner-load-rate">API Load Rate (req/sec)</label>
+                              <div className="icon-field-row">
+                                <span className="field-icon-tile" aria-hidden="true">
+                                  <ZapIcon size={15} />
+                                </span>
+                                <div className="stepper-input-shell">
+                                  <input
+                                    id="runner-load-rate"
+                                    type="number"
+                                    min={1}
+                                    value={loadRps}
+                                    onFocus={() => setActiveRunnerStep('configure')}
+                                    onChange={(e) => setLoadRps(Math.max(1, Number(e.target.value) || 10))}
+                                  />
+                                  <div className="stepper-btn-group">
+                                    <button
+                                      type="button"
+                                      className="stepper-btn"
+                                      aria-label="Decrease API load rate"
+                                      onClick={() => setLoadRps((v) => Math.max(1, v - 10))}
+                                    >
+                                      <MinusIcon size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="stepper-btn"
+                                      aria-label="Increase API load rate"
+                                      onClick={() => setLoadRps((v) => v + 10)}
+                                    >
+                                      <PlusIcon size={12} />
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="icon-field">
+                              <label htmlFor="runner-load-duration">Load Duration (seconds)</label>
+                              <div className="icon-field-row">
+                                <span className="field-icon-tile" aria-hidden="true">
+                                  <ClockIcon size={15} />
+                                </span>
+                                <div className="stepper-input-shell">
+                                  <input
+                                    id="runner-load-duration"
+                                    type="number"
+                                    min={1}
+                                    max={15}
+                                    value={loadDurationSec}
+                                    onFocus={() => setActiveRunnerStep('configure')}
+                                    onChange={(e) =>
+                                      setLoadDurationSec(Math.min(15, Math.max(1, Number(e.target.value) || 3)))
+                                    }
+                                  />
+                                  <div className="stepper-btn-group">
+                                    <button
+                                      type="button"
+                                      className="stepper-btn"
+                                      aria-label="Decrease load duration"
+                                      onClick={() => setLoadDurationSec((v) => Math.max(1, v - 1))}
+                                    >
+                                      <MinusIcon size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="stepper-btn"
+                                      aria-label="Increase load duration"
+                                      onClick={() => setLoadDurationSec((v) => Math.min(15, v + 1))}
+                                    >
+                                      <PlusIcon size={12} />
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
                       </div>
 
-                      <div className="grid-2">
-                        <div className="field">
-                          <label>Audit Name / Label (optional)</label>
-                          <input
-                            type="text"
-                            value={auditLabel}
-                            onChange={(e) => setAuditLabel(e.target.value)}
-                            placeholder="e.g. Baseline without manifest"
-                          />
-                        </div>
-                        <div className="field">
-                          <label>Target Base URL (Allowlist Enforced)</label>
-                          <input
-                            type="text"
-                            value={targetUrl}
-                            onChange={(e) => setTargetUrl(e.target.value)}
-                            placeholder="http://localhost:4010"
-                          />
-                        </div>
-                      </div>
+                      {/* 02. Checks & Modules */}
+                      <div className="runner-section-card" ref={checksSectionRef}>
+                        <div className="runner-card-header">
+                          <div className="runner-card-title-group">
+                            <span className="runner-header-icon">
+                              <LayersIcon size={17} />
+                            </span>
+                            <div>
+                              <h2>02. Checks &amp; Modules</h2>
+                              <p>Select the audit checks to run. Mix and match based on your goal.</p>
+                            </div>
+                          </div>
 
-                      <div className="grid-2">
-                        <div className="field">
-                          <label>API Load Rate (req/sec)</label>
-                          <input
-                            type="number"
-                            min={1}
-                            value={loadRps}
-                            onChange={(e) => setLoadRps(Math.max(1, Number(e.target.value) || 10))}
-                          />
-                        </div>
-                        <div className="field">
-                          <label>Load Duration (seconds)</label>
-                          <input
-                            type="number"
-                            min={1}
-                            max={15}
-                            value={loadDurationSec}
-                            onChange={(e) => setLoadDurationSec(Math.max(1, Number(e.target.value) || 3))}
-                          />
-                        </div>
-                      </div>
-
-                      <div className="row gap-md mb-sm wrap">
-                        <label className="checkbox-row">
-                          <input
-                            type="checkbox"
-                            checked={dryRunOverride}
-                            onChange={(e) => setDryRunOverride(e.target.checked)}
-                          />
-                          Dry-Run Mode (Zero outbound traffic)
-                        </label>
-                        <label className="checkbox-row">
-                          <input
-                            type="checkbox"
-                            checked={browserTesting}
-                            onChange={(e) =>
-                              void updateBrowserOptIns({ browserTestingOptIn: e.target.checked })
-                            }
-                          />
-                          Browser Security Probes (Chromium Preview)
-                        </label>
-                        <label className="checkbox-row">
-                          <input
-                            type="checkbox"
-                            checked={browserInternals}
-                            onChange={(e) =>
-                              void updateBrowserOptIns({ browserInternalsOptIn: e.target.checked })
-                            }
-                          />
-                          DevTools Storage, Cookie &amp; DOM Tampering
-                        </label>
-                        <label className="checkbox-row">
-                          <input
-                            type="checkbox"
-                            checked={skipLoad}
-                            onChange={(e) => setSkipLoad(e.target.checked)}
-                          />
-                          Skip Load Test
-                        </label>
-                        <label className="checkbox-row">
-                          <input
-                            type="checkbox"
-                            checked={requireApproval}
-                            onChange={(e) => setRequireApproval(e.target.checked)}
-                          />
-                          Review &amp; Approve Plan Before Execution
-                        </label>
-                      </div>
-
-                      {!dryRunOverride && (!browserTesting || !browserInternals) && (
-                        <div className="alert-warn row between gap-sm wrap">
-                          <span>
-                            {!browserTesting
-                              ? 'Browser security & DevTools tests will be skipped (no Chromium preview or Browser Findings) until Browser Security Probes is enabled.'
-                              : 'DevTools storage, cookie & localStorage tampering probes will be skipped until DevTools Tampering is enabled.'}
-                          </span>
-                          <button
-                            type="button"
-                            className="ghost-btn small"
-                            onClick={() =>
-                              void updateBrowserOptIns({
-                                browserTestingOptIn: true,
-                                browserInternalsOptIn: true,
-                              })
-                            }
-                          >
-                            Enable Browser &amp; DevTools
-                          </button>
-                        </div>
-                      )}
-
-                      {missingCoreAgents && (
-                        <div className="alert-warn row between gap-sm wrap">
-                          <span>
-                            Agent credentials required: configure Recon, Designer, Analyst, and Reporter in Settings before launching an audit.
-                          </span>
-                          <button type="button" className="ghost-btn small" onClick={() => setTab('settings')}>
-                            Open Settings
-                          </button>
-                        </div>
-                      )}
-
-                      {!dryRunOverride && settings && runnerTargetHost && !runnerHostAllowlisted && (
-                        <div className="alert-warn row between gap-sm wrap">
-                          <span>
-                            Host <code>{runnerTargetHost.host}</code> is not yet authorized in the Target Allowlist (NFR-1).
-                          </span>
-                          <button
-                            type="button"
-                            className="ghost-btn small"
-                            onClick={() => void authorizeTargetHost(targetUrl)}
-                          >
-                            Authorize {runnerTargetHost.host}
-                          </button>
-                        </div>
-                      )}
-
-                      {!missingCoreAgents && settings && browserTesting && !browserDecisionReady && (
-                        <div className="alert-warn row between gap-sm wrap">
-                          <span>
-                            Browser Decision Agent has no model/API key yet — deterministic Chromium checks will run, or configure it in Settings for adaptive AI DevTools probing.
-                          </span>
-                          <button type="button" className="ghost-btn small" onClick={() => setTab('settings')}>
-                            Configure Browser Agent
-                          </button>
-                        </div>
-                      )}
-
-                      <div className="field" style={{ marginBottom: 0 }}>
-                        <div className="row between wrap gap-xs mb-xs">
-                          <label style={{ marginBottom: 0 }}>Optional Manifest (security_audit.breaker YAML)</label>
-                          <div className="row wrap gap-xs">
-                            {manifestName && <span className="pill">{manifestName}</span>}
-                            <button
-                              type="button"
-                              className="ghost-btn small"
-                              onClick={() => {
-                                void navigator.clipboard.writeText(IDE_BREAKER_PROMPT);
-                                setIdePromptCopied(true);
-                                setTimeout(() => setIdePromptCopied(false), 2000);
+                          <div className="preset-dropdown-chip">
+                            <span className="preset-chip-label">Presets:</span>
+                            <select
+                              aria-label="Audit checks preset"
+                              value={detectedChecksPreset}
+                              onChange={(e) => {
+                                setActiveRunnerStep('checks');
+                                const val = e.target.value;
+                                if (val !== 'custom') applyChecksPreset(val as ChecksPresetKey);
                               }}
                             >
-                              {idePromptCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
-                              <span>{idePromptCopied ? 'Copied!' : 'Copy IDE Prompt'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="ghost-btn small"
-                              onClick={() => setShowIdePrompt((v) => !v)}
-                            >
-                              <span>{showIdePrompt ? 'Hide Prompt' : 'View Prompt'}</span>
-                            </button>
-                            <button type="button" className="ghost-btn small" onClick={handlePickManifest}>
-                              <FileCodeIcon size={13} />
-                              <span>Load .breaker</span>
-                            </button>
-                            {manifestYaml && (
-                              <button
-                                type="button"
-                                className="ghost-btn small danger-text"
-                                onClick={() => {
-                                  setManifestYaml('');
-                                  setManifestName(null);
-                                }}
-                              >
-                                Clear
-                              </button>
-                            )}
+                              <option value="recommended">Recommended</option>
+                              <option value="recon_dry">Quick Recon (Dry-Run)</option>
+                              <option value="full_chaos">Full Stress &amp; Chaos</option>
+                              <option value="api_fast">API Exploits Only</option>
+                              {detectedChecksPreset === 'custom' && <option value="custom">Custom</option>}
+                            </select>
                           </div>
                         </div>
 
+                        <div className="checks-card-grid">
+                          <label className={`check-module-card ${dryRunOverride ? 'is-on' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="check-input-sr"
+                              checked={dryRunOverride}
+                              onChange={(e) => {
+                                setActiveRunnerStep('checks');
+                                setDryRunOverride(e.target.checked);
+                              }}
+                            />
+                            <span className="check-box-ui" aria-hidden="true">
+                              {dryRunOverride && <CheckIcon size={12} />}
+                            </span>
+                            <span className="check-module-body">
+                              <span className="check-module-title">Dry-Run Mode</span>
+                              <span className="check-module-desc">
+                                Look, don&apos;t touch. Maps the plan without poking your store — ideal when you&apos;re nervous about what Cursor deployed at 3 AM.
+                              </span>
+                            </span>
+                          </label>
+
+                          <label className={`check-module-card ${skipLoad ? 'is-on' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="check-input-sr"
+                              checked={skipLoad}
+                              onChange={(e) => {
+                                setActiveRunnerStep('checks');
+                                setSkipLoad(e.target.checked);
+                              }}
+                            />
+                            <span className="check-box-ui" aria-hidden="true">
+                              {skipLoad && <CheckIcon size={12} />}
+                            </span>
+                            <span className="check-module-body">
+                              <span className="check-module-title">Skip Load &amp; 429 Burst</span>
+                              <span className="check-module-desc">
+                                Skips autocannon rate-limit checks. Sure, maybe hackers and traffic spikes will politely queue one at a time.
+                              </span>
+                            </span>
+                          </label>
+
+                          <label className={`check-module-card ${browserTesting ? 'is-on' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="check-input-sr"
+                              checked={browserTesting}
+                              onChange={(e) => {
+                                setActiveRunnerStep('checks');
+                                void updateBrowserOptIns({ browserTestingOptIn: e.target.checked });
+                              }}
+                            />
+                            <span className="check-box-ui" aria-hidden="true">
+                              {browserTesting && <CheckIcon size={12} />}
+                            </span>
+                            <span className="check-module-body">
+                              <span className="check-module-title">Browser Security Probes</span>
+                              <span className="check-module-desc">
+                                Fires up real Chromium to catch XSS, open redirects, and frontend bugs your &quot;works on my laptop&quot; vibe check missed.
+                              </span>
+                            </span>
+                          </label>
+
+                          <label className={`check-module-card ${browserInternals ? 'is-on' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="check-input-sr"
+                              checked={browserInternals}
+                              onChange={(e) => {
+                                setActiveRunnerStep('checks');
+                                void updateBrowserOptIns({ browserInternalsOptIn: e.target.checked });
+                              }}
+                            />
+                            <span className="check-box-ui" aria-hidden="true">
+                              {browserInternals && <CheckIcon size={12} />}
+                            </span>
+                            <span className="check-module-body">
+                              <span className="check-module-title">DevTools Storage &amp; DOM</span>
+                              <span className="check-module-desc">
+                                Tampers with cookies, localStorage, and hidden inputs — because storing <code>isAdmin = true</code> in the browser is bold comedy.
+                              </span>
+                            </span>
+                          </label>
+
+                          <label className={`check-module-card ${requireApproval ? 'is-on' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="check-input-sr"
+                              checked={requireApproval}
+                              onChange={(e) => {
+                                setActiveRunnerStep('checks');
+                                setRequireApproval(e.target.checked);
+                              }}
+                            />
+                            <span className="check-box-ui" aria-hidden="true">
+                              {requireApproval && <CheckIcon size={12} />}
+                            </span>
+                            <span className="check-module-body">
+                              <span className="check-module-title">Approve Plan First</span>
+                              <span className="check-module-desc">
+                                Pauses before sending live exploit payloads so you can review or edit test cases first. Very responsible adult energy.
+                              </span>
+                            </span>
+                          </label>
+
+                          <label className={`check-module-card ${runLighthouse ? 'is-on' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="check-input-sr"
+                              checked={runLighthouse}
+                              onChange={(e) => {
+                                setActiveRunnerStep('checks');
+                                setRunLighthouse(e.target.checked);
+                              }}
+                            />
+                            <span className="check-box-ui" aria-hidden="true">
+                              {runLighthouse && <CheckIcon size={12} />}
+                            </span>
+                            <span className="check-module-body">
+                              <span className="check-module-title">Lighthouse Web &amp; SEO</span>
+                              <span className="check-module-desc">
+                                Roasts why your hero takes 6s to paint, forgot a meta description, and ships unlabeled icon buttons to production.
+                              </span>
+                            </span>
+                          </label>
+
+                          <label className={`check-module-card check-module-full ${runSimulation ? 'is-on' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="check-input-sr"
+                              checked={runSimulation}
+                              onChange={(e) => {
+                                setActiveRunnerStep('checks');
+                                setRunSimulation(e.target.checked);
+                              }}
+                            />
+                            <span className="check-box-ui" aria-hidden="true">
+                              {runSimulation && <CheckIcon size={12} />}
+                            </span>
+                            <span className="check-module-body">
+                              <span className="check-module-title-row">
+                                <span className="check-module-title">
+                                  AI Population &amp; Network Chaos Simulation (Locust + Toxiproxy)
+                                </span>
+                                <span className="pill">Docker</span>
+                              </span>
+                              <span className="check-module-desc">
+                                Unleashes simulated shoppers across Fiber Wi-Fi, 4G, Slow 3G, and flaky packet drops while Playwright double-clicks checkout to see if your database melts or double-charges.
+                              </span>
+                            </span>
+                          </label>
+                        </div>
+                      </div>
+
+                      {/* 03. Population Simulation Config Accordion */}
+                      <div className="runner-accordion-card" ref={simulationSectionRef}>
+                        <button
+                          type="button"
+                          className="runner-accordion-trigger"
+                          aria-expanded={openSimAccordion}
+                          onClick={() => {
+                            setActiveRunnerStep('simulation');
+                            setOpenSimAccordion((v) => !v);
+                          }}
+                        >
+                          <div className="runner-card-title-group">
+                            <span className="runner-header-icon">
+                              <UsersIcon size={17} />
+                            </span>
+                            <div>
+                              <h2>03. Population Simulation Config</h2>
+                              <p>Define traffic, network mix and chaos behavior.</p>
+                            </div>
+                          </div>
+                          <div className="row gap-xs">
+                            <span className={`pill ${runSimulation ? 'pill-accent' : ''}`}>
+                              {runSimulation ? SIMULATION_PRESET_COPY[simulationPreset].tag : 'Off'}
+                            </span>
+                            <span className={`accordion-chevron ${openSimAccordion ? 'is-open' : ''}`}>
+                              <ChevronDownIcon size={16} />
+                            </span>
+                          </div>
+                        </button>
+
                         <AnimatePresence initial={false}>
-                          {showIdePrompt && (
+                          {openSimAccordion && (
                             <motion.div
                               initial={{ opacity: 0, height: 0 }}
                               animate={{ opacity: 1, height: 'auto' }}
@@ -996,80 +1406,544 @@ export function App() {
                               transition={SPRING_GENTLE}
                               style={{ overflow: 'hidden' }}
                             >
-                              <div className="ide-prompt-drawer">
-                                <div className="muted tiny mb-xs">
-                                  Paste this into Cursor, Windsurf, Copilot, Claude Code, or Antigravity inside your target repo to generate <code>security_audit.breaker</code> and ignore it in Git:
+                              <div className="runner-accordion-body">
+                                {!runSimulation && (
+                                  <div className="alert-warn row between gap-sm wrap" style={{ marginBottom: 12 }}>
+                                    <span>
+                                      AI Population Simulation is disabled in Step 02. Enable it to execute virtual user traffic and Slow-3G chaos checks.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="ghost-btn small"
+                                      onClick={() => setRunSimulation(true)}
+                                    >
+                                      Enable Simulation
+                                    </button>
+                                  </div>
+                                )}
+
+                                <div className="grid-2 runner-aligned-grid" style={{ marginBottom: 8 }}>
+                                  <div className="field">
+                                    <label>Traffic &amp; Network Mix</label>
+                                    <select
+                                      value={simulationPreset}
+                                      onChange={(e) => {
+                                        setSimulationPreset(e.target.value as SimulationPreset);
+                                        if (!runSimulation) setRunSimulation(true);
+                                      }}
+                                    >
+                                      {(Object.keys(SIMULATION_PRESET_COPY) as SimulationPreset[]).map((key) => (
+                                        <option key={key} value={key}>
+                                          {SIMULATION_PRESET_COPY[key].shortLabel}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div className="field">
+                                    <label>Docker Container Telemetry (optional)</label>
+                                    <input
+                                      type="text"
+                                      value={simulationContainer}
+                                      onChange={(e) => setSimulationContainer(e.target.value)}
+                                      placeholder="Auto-detect by port (or enter name)"
+                                    />
+                                    <span className="field-hint">
+                                      Samples CPU/RAM &amp; scrapes <code>/metrics</code> automatically if exposed.
+                                    </span>
+                                  </div>
                                 </div>
-                                <pre>{IDE_BREAKER_PROMPT}</pre>
+
+                                <div className="preset-guide-list">
+                                  {(Object.keys(SIMULATION_PRESET_COPY) as SimulationPreset[]).map((key) => {
+                                    const info = SIMULATION_PRESET_COPY[key];
+                                    const active = simulationPreset === key;
+                                    return (
+                                      <button
+                                        key={key}
+                                        type="button"
+                                        className={`preset-guide-row ${active ? 'is-active' : ''}`}
+                                        onClick={() => {
+                                          setSimulationPreset(key);
+                                          if (!runSimulation) setRunSimulation(true);
+                                        }}
+                                      >
+                                        <span className="preset-guide-tag mono">{info.tag}</span>
+                                        <span className="preset-guide-text">{info.description}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
                               </div>
                             </motion.div>
                           )}
                         </AnimatePresence>
+                      </div>
 
-                        <textarea
-                          rows={5}
-                          value={manifestYaml}
-                          onChange={(e) => setManifestYaml(e.target.value)}
-                          placeholder="Leave empty for pure exploit-first live discovery, or paste security_audit.breaker YAML..."
-                        />
+                      {/* 04. Device & Network Throttling Accordion */}
+                      <div className="runner-accordion-card" ref={reviewSectionRef}>
+                        <button
+                          type="button"
+                          className="runner-accordion-trigger"
+                          aria-expanded={openDeviceAccordion}
+                          onClick={() => {
+                            setActiveRunnerStep('review');
+                            setOpenDeviceAccordion((v) => !v);
+                          }}
+                        >
+                          <div className="runner-card-title-group">
+                            <span className="runner-header-icon">
+                              <SmartphoneIcon size={17} />
+                            </span>
+                            <div>
+                              <h2>04. Device &amp; Network Throttling</h2>
+                              <p>Simulate real-world devices and network conditions.</p>
+                            </div>
+                          </div>
+                          <div className="row gap-xs">
+                            <span className={`pill ${runLighthouse ? 'pill-accent' : ''}`}>
+                              {runLighthouse ? LIGHTHOUSE_PRESET_COPY[lighthousePreset].tag : 'Off'}
+                            </span>
+                            <span className={`accordion-chevron ${openDeviceAccordion ? 'is-open' : ''}`}>
+                              <ChevronDownIcon size={16} />
+                            </span>
+                          </div>
+                        </button>
+
+                        <AnimatePresence initial={false}>
+                          {openDeviceAccordion && (
+                            <motion.div
+                              initial={{ opacity: 0, height: 0 }}
+                              animate={{ opacity: 1, height: 'auto' }}
+                              exit={{ opacity: 0, height: 0 }}
+                              transition={SPRING_GENTLE}
+                              style={{ overflow: 'hidden' }}
+                            >
+                              <div className="runner-accordion-body">
+                                {!runLighthouse && (
+                                  <div className="alert-warn row between gap-sm wrap" style={{ marginBottom: 12 }}>
+                                    <span>
+                                      Lighthouse Web &amp; SEO profiling is disabled in Step 02. Enable it to benchmark Core Web Vitals &amp; security headers.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="ghost-btn small"
+                                      onClick={() => setRunLighthouse(true)}
+                                    >
+                                      Enable Lighthouse
+                                    </button>
+                                  </div>
+                                )}
+
+                                <div className="field" style={{ marginBottom: 8 }}>
+                                  <label>Device &amp; Network Throttling</label>
+                                  <select
+                                    value={lighthousePreset}
+                                    onChange={(e) => {
+                                      setLighthousePreset(e.target.value as LighthousePreset);
+                                      if (!runLighthouse) setRunLighthouse(true);
+                                    }}
+                                  >
+                                    {(Object.keys(LIGHTHOUSE_PRESET_COPY) as LighthousePreset[]).map((key) => (
+                                      <option key={key} value={key}>
+                                        {LIGHTHOUSE_PRESET_COPY[key].shortLabel}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+
+                                <div className="preset-guide-list">
+                                  {(Object.keys(LIGHTHOUSE_PRESET_COPY) as LighthousePreset[]).map((key) => {
+                                    const info = LIGHTHOUSE_PRESET_COPY[key];
+                                    const active = lighthousePreset === key;
+                                    return (
+                                      <button
+                                        key={key}
+                                        type="button"
+                                        className={`preset-guide-row ${active ? 'is-active' : ''}`}
+                                        onClick={() => {
+                                          setLighthousePreset(key);
+                                          if (!runLighthouse) setRunLighthouse(true);
+                                        }}
+                                      >
+                                        <span className="preset-guide-tag mono">{info.tag}</span>
+                                        <span className="preset-guide-text">{info.description}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+                      </div>
+
+                      {/* Target Blueprint & Features (security_audit.breaker) Accordion */}
+                      <div className="runner-accordion-card">
+                        <button
+                          type="button"
+                          className="runner-accordion-trigger"
+                          aria-expanded={openManifestAccordion}
+                          onClick={() => {
+                            setActiveRunnerStep('review');
+                            setOpenManifestAccordion((v) => !v);
+                          }}
+                        >
+                          <div className="runner-card-title-group">
+                            <span className="runner-header-icon">
+                              <FileCodeIcon size={17} />
+                            </span>
+                            <div>
+                              <h2>Target Blueprint &amp; Features (security_audit.breaker)</h2>
+                              <p>
+                                Without this, Recon crawls live HTML/JS/OpenAPI (~16 pages) blind. Attach your repo manifest to expose hidden routes, features, workflows &amp; business rules.
+                              </p>
+                            </div>
+                          </div>
+                          <div className="row gap-xs">
+                            <span className={`pill ${manifestStats ? 'pill-accent' : ''}`}>
+                              {manifestStats
+                                ? `${manifestStats.routes} routes · ${manifestStats.features} features`
+                                : manifestName || 'Recommended · Optional'}
+                            </span>
+                            <span className={`accordion-chevron ${openManifestAccordion ? 'is-open' : ''}`}>
+                              <ChevronDownIcon size={16} />
+                            </span>
+                          </div>
+                        </button>
+
+                        <AnimatePresence initial={false}>
+                          {openManifestAccordion && (
+                            <motion.div
+                              initial={{ opacity: 0, height: 0 }}
+                              animate={{ opacity: 1, height: 'auto' }}
+                              exit={{ opacity: 0, height: 0 }}
+                              transition={SPRING_GENTLE}
+                              style={{ overflow: 'hidden' }}
+                            >
+                              <div className="runner-accordion-body">
+                                <div className="alert-warn row between gap-xs wrap" style={{ marginBottom: 12 }}>
+                                  <span>
+                                    <strong>Why optional?</strong> Leave blank for external black-box targets; generate with the AI prompt below whenever you have source access so agents don&apos;t miss unlinked APIs or business-logic invariants.
+                                  </span>
+                                </div>
+                                <div className="row between wrap gap-xs mb-sm">
+                                  <span className="muted tiny">
+                                    Paste <code>security_audit.breaker</code> YAML or generate one with your AI IDE:
+                                  </span>
+                                  <div className="row wrap gap-xs">
+                                    <button
+                                      type="button"
+                                      className="ghost-btn small"
+                                      onClick={() => {
+                                        void navigator.clipboard.writeText(IDE_BREAKER_PROMPT);
+                                        setIdePromptCopied(true);
+                                        setTimeout(() => setIdePromptCopied(false), 2000);
+                                      }}
+                                    >
+                                      {idePromptCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                                      <span>{idePromptCopied ? 'Copied!' : 'Copy IDE Prompt'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="ghost-btn small"
+                                      onClick={() => setShowIdePrompt((v) => !v)}
+                                    >
+                                      <span>{showIdePrompt ? 'Hide Prompt' : 'View Prompt'}</span>
+                                    </button>
+                                    <button type="button" className="ghost-btn small" onClick={handlePickManifest}>
+                                      <FileCodeIcon size={13} />
+                                      <span>Load .breaker</span>
+                                    </button>
+                                    {manifestYaml && (
+                                      <button
+                                        type="button"
+                                        className="ghost-btn small danger-text"
+                                        onClick={() => {
+                                          setManifestYaml('');
+                                          setManifestName(null);
+                                        }}
+                                      >
+                                        Clear
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <AnimatePresence initial={false}>
+                                  {showIdePrompt && (
+                                    <motion.div
+                                      initial={{ opacity: 0, height: 0 }}
+                                      animate={{ opacity: 1, height: 'auto' }}
+                                      exit={{ opacity: 0, height: 0 }}
+                                      transition={SPRING_GENTLE}
+                                      style={{ overflow: 'hidden' }}
+                                    >
+                                      <div className="ide-prompt-drawer">
+                                        <div className="muted tiny mb-xs">
+                                          Paste this into Cursor, Windsurf, Copilot, Claude Code, or Antigravity inside your target repo to generate <code>security_audit.breaker</code> and ignore it in Git:
+                                        </div>
+                                        <pre>{IDE_BREAKER_PROMPT}</pre>
+                                      </div>
+                                    </motion.div>
+                                  )}
+                                </AnimatePresence>
+
+                                <textarea
+                                  rows={6}
+                                  value={manifestYaml}
+                                  onChange={(e) => setManifestYaml(e.target.value)}
+                                  placeholder="Optional for live-only black-box URLs. For full route, feature, workflow & business-logic testing, paste or load security_audit.breaker YAML..."
+                                />
+                              </div>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
                       </div>
                     </div>
 
-                    <div className="panel runner-explorer-card">
-                      <div className="panel-head wrap">
-                        <span>Surface &amp; Queue Explorer</span>
-                        {projectRuns.length > 0 && (
-                          <div className="row wrap gap-xs">
-                            <select
-                              aria-label="Inspect run surface and queue"
-                              style={{ width: 175 }}
-                              value={selectedRunId === '__new__' ? '__new__' : (activeRun?.id ?? '__new__')}
-                              onChange={(e) => {
-                                setSelectedRunId(e.target.value);
-                                if (e.target.value !== '__new__') setMonitorCleared(false);
-                              }}
-                            >
-                              <option value="__new__">New audit (clean view)</option>
-                              {projectRuns.map((r) => (
-                                <option key={r.id} value={r.id}>
-                                  {formatRunName(r)}
-                                </option>
-                              ))}
-                            </select>
+                    {/* Right Sticky Audit Summary Rail */}
+                    <aside className="runner-summary-column">
+                      <div className="audit-summary-card">
+                        <div className="runner-card-header" style={{ marginBottom: 16 }}>
+                          <div className="runner-card-title-group">
+                            <span className="runner-header-icon neutral">
+                              <ChecklistIcon size={17} />
+                            </span>
+                            <div>
+                              <h2>Audit Summary</h2>
+                              <p>A quick overview of what this run will do.</p>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="summary-metric-list">
+                          <div className="summary-metric-row">
+                            <span className="summary-metric-icon" aria-hidden="true">
+                              <TargetIcon size={15} />
+                            </span>
+                            <div className="summary-metric-body">
+                              <span className="summary-metric-label">Target</span>
+                              <span className="summary-metric-value mono">
+                                {targetUrl.trim() || 'Not configured'}
+                              </span>
+                              {auditLabel.trim() && (
+                                <span className="tiny muted" style={{ marginTop: 2 }}>
+                                  Label: {auditLabel.trim()}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="summary-metric-row">
+                            <span className="summary-metric-icon" aria-hidden="true">
+                              <ActivityIcon size={15} />
+                            </span>
+                            <div className="summary-metric-body">
+                              <span className="summary-metric-label">Load</span>
+                              <span className="summary-metric-value">
+                                {dryRunOverride
+                                  ? 'Dry-Run (no attack bursts)'
+                                  : skipLoad
+                                    ? 'Burst Skipped (429 checks off)'
+                                    : `${loadRps} req/sec · ${loadDurationSec} second${loadDurationSec === 1 ? '' : 's'}`}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="summary-metric-row">
+                            <span className="summary-metric-icon" aria-hidden="true">
+                              <LayersIcon size={15} />
+                            </span>
+                            <div className="summary-metric-body">
+                              <div className="summary-metric-head">
+                                <span className="summary-metric-label">Modules Enabled</span>
+                                <span className="pill pill-accent">
+                                  {enabledModuleChips.length} selected
+                                </span>
+                              </div>
+                              <div className="summary-chip-grid">
+                                {enabledModuleChips.length > 0 ? (
+                                  enabledModuleChips.map((chip) => (
+                                    <span key={chip} className="summary-module-chip">
+                                      {chip}
+                                    </span>
+                                  ))
+                                ) : (
+                                  <span className="summary-module-chip">API Recon Baseline</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="summary-divider" />
+
+                          <div className="summary-metric-row">
+                            <span className="summary-metric-icon" aria-hidden="true">
+                              <UsersIcon size={15} />
+                            </span>
+                            <div className="summary-metric-body">
+                              <span className="summary-metric-label">Population Profile</span>
+                              <span className="summary-metric-value">
+                                {runSimulation
+                                  ? SIMULATION_PRESET_COPY[simulationPreset].shortLabel
+                                  : 'Off — Simulation disabled'}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="summary-metric-row">
+                            <span className="summary-metric-icon" aria-hidden="true">
+                              <SmartphoneIcon size={15} />
+                            </span>
+                            <div className="summary-metric-body">
+                              <span className="summary-metric-label">Device Profile</span>
+                              <span className="summary-metric-value">
+                                {runLighthouse
+                                  ? LIGHTHOUSE_PRESET_COPY[lighthousePreset].shortLabel
+                                  : 'Off — Lighthouse disabled'}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="summary-metric-row">
+                            <span className="summary-metric-icon" aria-hidden="true">
+                              <FileCodeIcon size={15} />
+                            </span>
+                            <div className="summary-metric-body">
+                              <span className="summary-metric-label">Target Blueprint</span>
+                              <span className="summary-metric-value">
+                                {manifestStats
+                                  ? `${manifestName || 'Attached'} (${manifestStats.routes} routes · ${manifestStats.features} features · ${manifestStats.workflows} flows)`
+                                  : 'Live crawl only (HTML/JS/OpenAPI)'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="summary-callout">
+                          <div className="summary-callout-title">
+                            <InfoCircleIcon size={15} />
+                            <span>What happens next?</span>
+                          </div>
+                          <p>
+                            {dryRunOverride
+                              ? "We'll crawl live endpoints, compare sibling routes, and draft the test plan without sending destructive payloads or modifying target state."
+                              : "We'll run the selected checks against your target, collect findings, and generate a unified report with screenshots, logs, and impact estimates."}
+                          </p>
+                        </div>
+
+                        {(!dryRunOverride && (!browserTesting || !browserInternals)) && (
+                          <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 12 }}>
+                            <span>
+                              {!browserTesting
+                                ? 'Browser security probes disabled (no Chromium preview).'
+                                : 'DevTools cookie & storage tampering disabled.'}
+                            </span>
                             <button
                               type="button"
                               className="ghost-btn small"
-                              onClick={() => {
-                                setSelectedRunId('__new__');
-                                setAuditLabel('');
-                              }}
+                              onClick={() =>
+                                void updateBrowserOptIns({
+                                  browserTestingOptIn: true,
+                                  browserInternalsOptIn: true,
+                                })
+                              }
                             >
-                              New Audit
+                              Enable
                             </button>
-                            <button
-                              type="button"
-                              className="ghost-btn small danger-text"
-                              disabled={!activeRun || running}
-                              onClick={() => activeRun && void handleDeleteRun(activeRun.id)}
-                              title="Delete Run"
-                            >
-                              <TrashIcon size={13} />
+                          </div>
+                        )}
+
+                        {missingCoreAgents && (
+                          <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 10 }}>
+                            <span>Configure Recon, Designer, Analyst, and Reporter keys first.</span>
+                            <button type="button" className="ghost-btn small" onClick={() => setTab('settings')}>
+                              Settings
                             </button>
+                          </div>
+                        )}
+
+                        {!dryRunOverride && settings && runnerTargetHost && !runnerHostAllowlisted && (
+                          <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 10 }}>
+                            <span>
+                              <code>{runnerTargetHost.host}</code> needs Target Allowlist approval.
+                            </span>
                             <button
                               type="button"
                               className="ghost-btn small"
-                              disabled={running}
-                              onClick={() => void handleClearProjectRuns()}
+                              onClick={() => void authorizeTargetHost(targetUrl)}
                             >
-                              Clear All
+                              Authorize
+                            </button>
+                          </div>
+                        )}
+
+                        {!missingCoreAgents && settings && browserTesting && !browserDecisionReady && (
+                          <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 10 }}>
+                            <span>Browser Decision Agent key unset — deterministic Chromium probes will run.</span>
+                            <button type="button" className="ghost-btn small" onClick={() => setTab('settings')}>
+                              Settings
                             </button>
                           </div>
                         )}
                       </div>
+                    </aside>
+                  </div>
+
+                  {projectRuns.length > 0 && (
+                    <div className="panel runner-explorer-card" style={{ marginTop: 16 }}>
+                      <div className="panel-head wrap">
+                        <span>Surface &amp; Queue Explorer</span>
+                        <div className="row wrap gap-xs">
+                          <select
+                            aria-label="Inspect run surface and queue"
+                            style={{ width: 220 }}
+                            value={selectedRunId === '__new__' ? '__new__' : (activeRun?.id ?? '__new__')}
+                            onChange={(e) => {
+                              setSelectedRunId(e.target.value);
+                              if (e.target.value !== '__new__') setMonitorCleared(false);
+                            }}
+                          >
+                            <option value="__new__">New audit (clean view)</option>
+                            {projectRuns.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {formatRunName(r)}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="ghost-btn small"
+                            onClick={() => {
+                              setSelectedRunId('__new__');
+                              setAuditLabel('');
+                            }}
+                          >
+                            New Audit
+                          </button>
+                          <button
+                            type="button"
+                            className="ghost-btn small danger-text"
+                            disabled={!activeRun || running}
+                            onClick={() => activeRun && void handleDeleteRun(activeRun.id)}
+                            title="Delete Run"
+                          >
+                            <TrashIcon size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="ghost-btn small"
+                            disabled={running}
+                            onClick={() => void handleClearProjectRuns()}
+                          >
+                            Clear All
+                          </button>
+                        </div>
+                      </div>
 
                       {!activeRun ? (
                         <div className="empty-inline">
-                          Launch an audit or choose a previous run above to inspect its crawled attack surface map and queued test cases.
+                          Select a previous run from the dropdown above to inspect its crawled Attack Surface and Test Queue.
                         </div>
                       ) : (
                         <>
@@ -1211,26 +2085,7 @@ export function App() {
                         </>
                       )}
                     </div>
-                  </div>
-
-                  <div className="preflight-strip" aria-label="Audit execution pipeline summary">
-                    <div className="preflight-cell">
-                      <span className="mono tiny muted">01 / DISCOVERY</span>
-                      <strong>Live Routes + 405 Siblings</strong>
-                    </div>
-                    <div className="preflight-cell">
-                      <span className="mono tiny muted">02 / HUMAN GATE</span>
-                      <strong>{requireApproval ? 'Approval Required' : 'Auto-Execute Queue'}</strong>
-                    </div>
-                    <div className="preflight-cell">
-                      <span className="mono tiny muted">03 / SWARM ENGINE</span>
-                      <strong>{dryRunOverride ? 'Dry-Run Only' : 'HTTP + Docker Chromium CDP'}</strong>
-                    </div>
-                    <div className="preflight-cell">
-                      <span className="mono tiny muted">04 / REPORT ARTIFACT</span>
-                      <strong>Layered Exploits vs Runner Health</strong>
-                    </div>
-                  </div>
+                  )}
                 </section>
               </motion.div>
             )}
@@ -1548,6 +2403,17 @@ export function App() {
                                 </strong>
                               </div>
                             </div>
+                            {latestSimSample && (
+                              <div className="sim-live-strip mono tiny">
+                                <span>VUs {latestSimSample.users}</span>
+                                <span>{latestSimSample.rps} req/s</span>
+                                <span>fail {latestSimSample.failRatioPct}%</span>
+                                <span>p95 {latestSimSample.p95Ms}ms</span>
+                                {latestSimSample.cpuPct !== undefined && (
+                                  <span>CPU {latestSimSample.cpuPct}%</span>
+                                )}
+                              </div>
+                            )}
                           </div>
 
                           <div className="telemetry-orb-box">
@@ -1620,7 +2486,11 @@ export function App() {
                 animate="animate"
                 exit="exit"
               >
-                <BrowserDiagnostics api={api} />
+                <BrowserDiagnostics
+                  api={api}
+                  defaultTargetUrl={targetUrl}
+                  onInspectArtifact={(k) => void handleInspectArtifact(k)}
+                />
               </motion.div>
             )}
 
@@ -1683,7 +2553,7 @@ export function App() {
             onClick={() => setArtifactModal(null)}
           >
             <motion.div
-              className="modal"
+              className={`modal ${artifactModal.key.endsWith('.html') ? 'modal-wide' : ''}`}
               initial={{ opacity: 0, scale: 0.96, y: 12 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.96, y: 8 }}
@@ -1692,11 +2562,39 @@ export function App() {
             >
               <div className="panel-head">
                 <span className="mono">Artifact: {artifactModal.key}</span>
-                <button type="button" className="ghost-btn small" onClick={() => setArtifactModal(null)}>
-                  Close
-                </button>
+                <div className="row gap-xs">
+                  {artifactModal.key.endsWith('.html') && (
+                    <button
+                      type="button"
+                      className="ghost-btn small"
+                      onClick={() => {
+                        const blob = new Blob([artifactModal.body], { type: 'text/html' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = artifactModal.key;
+                        a.click();
+                        setTimeout(() => URL.revokeObjectURL(url), 1000);
+                      }}
+                    >
+                      Download .html
+                    </button>
+                  )}
+                  <button type="button" className="ghost-btn small" onClick={() => setArtifactModal(null)}>
+                    Close
+                  </button>
+                </div>
               </div>
-              <pre>{artifactModal.body}</pre>
+              {artifactModal.key.endsWith('.html') ? (
+                <iframe
+                  title={`Artifact ${artifactModal.key}`}
+                  srcDoc={artifactModal.body}
+                  sandbox="allow-scripts"
+                  className="artifact-html-frame"
+                />
+              ) : (
+                <pre>{artifactModal.body}</pre>
+              )}
             </motion.div>
           </motion.div>
         )}
