@@ -15,11 +15,23 @@ const guideSchema = {
       image: "https://vibebreaker.vercel.app/og-card.png",
       url: CANONICAL,
       author: { "@type": "Person", name: "Dvij Joshi", url: "https://github.com/Dvij-Joshi" },
-      publisher: { "@type": "Organization", name: "VibeBreaker", url: "https://vibebreaker.vercel.app" },
+      publisher: {
+        "@type": "Organization",
+        name: "VibeBreaker",
+        url: "https://vibebreaker.vercel.app/",
+        logo: {
+          "@type": "ImageObject",
+          url: "https://vibebreaker.vercel.app/icon-512.png",
+          width: 512,
+          height: 512,
+        },
+      },
       datePublished: "2026-12-14",
-      dateModified: "2026-12-14",
+      dateModified: "2026-12-18",
       about: [
         "Vibe coding security",
+        "Real-environment website load testing",
+        "Slow 3G network chaos simulation",
         "IDOR and Broken Object-Level Authorization",
         "Chrome DevTools security testing",
         "DOM XSS remediation",
@@ -54,17 +66,17 @@ const guideSchema = {
 export const Route = createFileRoute("/fix-vibe-coded-apps")({
   head: () => ({
     meta: [
-      { title: "How to Fix a Vibe-Coded Website (7 Checks) | VibeBreaker" },
+      { title: "How to Test & Fix a Vibe-Coded Website (8 Checks) | VibeBreaker" },
       {
         name: "description",
         content:
-          "Step-by-step guide to fix vibe-coded websites built with Cursor, Lovable, Bolt, or Replit. Close IDOR, token leaks, role spoofing, and DOM XSS locally.",
+          "Test and fix vibe-coded websites built with Cursor, Lovable, Bolt, or Replit against Slow 3G, traffic spikes, IDOR, token leaks, and DOM XSS locally.",
       },
-      { property: "og:title", content: "How to Fix a Vibe-Coded Website (7 Checks) | VibeBreaker" },
+      { property: "og:title", content: "How to Test & Fix a Vibe-Coded Website (8 Checks) | VibeBreaker" },
       {
         property: "og:description",
         content:
-          "7 runtime flaws hiding in AI-generated web apps and how to verify every fix locally with VibeBreaker.",
+          "8 real-environment load, network, browser DevTools, and security checks for AI-generated web apps — plus how to verify every fix locally with VibeBreaker.",
       },
       { property: "og:image", content: "https://vibebreaker.vercel.app/og-card.png" },
       { name: "twitter:image", content: "https://vibebreaker.vercel.app/og-card.png" },
@@ -89,13 +101,13 @@ function FixVibeCodedApps() {
       <Link to="/" className="text-link">← Back to VibeBreaker</Link>
       <p className="eyebrow" style={{ marginTop: 48 }}>SECURITY FIELD GUIDE / VIBE-CODED APPS</p>
       <h1 style={{ fontSize: "clamp(2.2rem,5vw,3.9rem)", marginTop: 14 }}>
-        How to fix a vibe-coded website before production.
+        How to test and fix a vibe-coded website before production.
       </h1>
       <p className="font-mono text-xs text-muted-foreground mt-4">
-        BY DVIJ JOSHI · UPDATED DECEMBER 14, 2026
+        BY DVIJ JOSHI · UPDATED DECEMBER 18, 2026
       </p>
       <p className="mt-5 text-base leading-7 text-muted-foreground" style={{ maxWidth: 680 }}>
-        Apps scaffolded rapidly with Cursor, Lovable, Bolt, Replit, or v0 often pass typechecks and happy-path clicks while hiding critical trust gaps at runtime. Use this 7-point checklist (or automate it locally on your machine with VibeBreaker) before opening your app to users.
+        Apps scaffolded rapidly with Cursor, Lovable, Bolt, Replit, or v0 often pass typechecks and happy-path clicks while breaking under concurrent users, Slow 3G throttling, or runtime security probes. Use this 8-point checklist (or automate it locally with VibeBreaker) before opening your app to real traffic.
       </p>
 
       <ol style={{ listStyle: "none", padding: 0, marginTop: 48 }}>

@@ -26,16 +26,17 @@ export const noise = [
 export const proof = ["Bring your own models", "Built-in safety controls", "Evidence-based findings"];
 
 export const problems = [
-  { t: "Runtime, not just static", d: "Vibe-coded apps often pass linters yet leak data or skip auth on live routes." },
-  { t: "Browser-level visibility", d: "Storage, cookies, client flags and DOM sinks inspected inside isolated Chromium." },
-  { t: "Proof you can fix", d: "Reproducible HTTP traces and concrete fixes kept apart from runner noise." },
+  { t: "Real traffic, not happy paths", d: "Vibe-coded apps pass manual clicks with one user, yet crash DB pools, fail under Slow 3G double-clicks, or skip auth on live sibling routes." },
+  { t: "Browser-level visibility", d: "Storage, cookies, client flags and DOM sinks inspected inside isolated Chromium DevTools alongside Lighthouse checks." },
+  { t: "Proof you can fix", d: "Reproducible HTTP traces, network latency charts, and concrete fixes kept apart from runner noise." },
 ];
 
 export const deep = [
-  { tag: "Browser inspection", t: "See your app through the browser's eyes.", items: ["Playwright + DevTools Protocol", "Cookie & storage inspection", "Live viewport stream"], code: "cookie session  HttpOnly ✓  Secure ✓  SameSite=Lax" },
+  { tag: "Browser inspection", t: "See your app through the browser's eyes.", items: ["Playwright + DevTools Protocol", "Cookie & storage inspection", "Lighthouse Core Web Vitals & CSP"], code: "cookie session  HttpOnly ✓  Secure ✓  SameSite=Lax" },
+  { tag: "Real-environment load", t: "Simulate Fiber, 4G, Slow 3G & traffic spikes.", items: ["AI shopper journeys via Locust", "4-tier Toxiproxy throttling & packet drops", "Playwright Slow-3G double-submit detection"], code: "launch_spike · 150 VUs · Slow-3G p95 1.4s · DB pool 503" },
   { tag: "Developer control", t: "Automation without losing control.", items: ["Editable plans", "Per-scenario approval", "Full history"], code: "plan v3 · 58/64 approved · awaiting you" },
-  { tag: "Manifest reconciliation", t: "Docs that match reality.", items: ["security_audit.breaker (YAML)", "Expected vs observed", "Prompts for Cursor, Claude Code, Windsurf"], code: "/admin  expected: auth  observed: auth ✓" },
-  { tag: "Bounded chaos", t: "What happens when dependencies fail?", items: ["Latency & outages via Toxiproxy", "Fault windows", "Auto rollback"], code: "redis +400ms · 60s window · recovered ✓" },
+  { tag: "Blueprint verification", t: "Docs & features that match reality.", items: ["security_audit.breaker (YAML features & workflows)", "Expected vs observed boundaries", "Prompts for Cursor, Claude Code, Windsurf"], code: "/admin  expected: auth  observed: auth ✓" },
+  { tag: "Bounded chaos", t: "What happens when dependencies fail?", items: ["Latency & outages via Toxiproxy", "Prometheus /metrics & container RAM telemetry", "Auto rollback"], code: "redis +400ms · 60s window · recovered ✓" },
   { tag: "Findings & history", t: "Sessions become improvements.", items: ["Severity + confidence", "Run-to-run diff", "Markdown · JSON · PDF"], code: "run #14 vs #13  fixed 4  new 0" },
 ];
 
@@ -44,10 +45,12 @@ export const safety = ["Target allowlist", "Emergency stop", "Request limits", "
 export const providers = ["Groq", "Anthropic", "OpenAI-compatible", "Ollama", "vLLM"];
 
 export const faq = [
+  { q: "How do I test a vibe-coded website in a real environment before deploying?", a: "Run your app locally alongside VibeBreaker to test it under realistic traffic spikes (40 to 320 virtual users via Locust), real network conditions (Fiber, 4G, Slow 3G, and packet loss via Toxiproxy), isolated Chrome DevTools inspection, Lighthouse Core Web Vitals, and API authorization checks without touching production." },
+  { q: "Does VibeBreaker simulate slow internet speeds and concurrent users?", a: "Yes. VibeBreaker pairs Toxiproxy network profiles (10ms Fiber, 100ms 4G, 400ms Slow 3G, and flaky drops) with Locust user journeys and a Playwright Slow-3G browser probe to catch duplicate checkout submits, race conditions, and database pool exhaustion before real users hit your site." },
   { q: "How do I fix security bugs in a vibe-coded website?", a: "Start your app locally and probe its live routes, cookies, localStorage, and API authorization boundaries instead of relying only on code reviews. VibeBreaker automates that workflow across six agents and gives you concrete HTTP traces and fixes you can paste back into Cursor, Claude Code, or Lovable." },
-  { q: "Why do apps built with Cursor, Lovable, Bolt, or Replit fail at runtime?", a: "AI generators optimize one file or feature at a time, often leaving unauthenticated sibling routes, sequential IDOR bugs, tokens in localStorage, non-HttpOnly cookies, or DOM XSS sinks that static checks never catch." },
+  { q: "Why do apps built with Cursor, Lovable, Bolt, or Replit fail at runtime?", a: "AI generators optimize one file or feature at a time, often leaving unauthenticated sibling routes, sequential IDOR bugs, tokens in localStorage, non-HttpOnly cookies, race conditions under load, or DOM XSS sinks that static checks never catch." },
   { q: "Does it upload my code or reports?", a: "No. Everything runs and is stored locally. It only talks to the targets and model providers you configure." },
-  { q: "Do I need a security manifest?", a: "No, it's optional. Discovery finds routes and endpoints on its own." },
+  { q: "Do I need a security manifest?", a: "No, live discovery works out of the box on any URL. Attaching security_audit.breaker adds full awareness of unlinked APIs, product features, roles, and multi-step workflows so business logic can be tested too." },
   { q: "Why does browser testing use Docker?", a: "To keep automated sessions isolated from your own desktop browser." },
   { q: "Can it hit production by accident?", a: "It only tests hosts and ports on your allowlist, and redirects are checked against it." },
   { q: "Which models are supported?", a: "Groq, Anthropic, OpenAI-compatible endpoints, Ollama and vLLM (with a separate model per agent if you like)." },
@@ -99,18 +102,25 @@ export const fixGuideSteps = [
   },
   {
     n: "07",
+    title: "Stress-test concurrency, DB pools, and Slow-3G double submits",
+    symptom: "Apps built on SQLite, JSON stores, or unguarded fetch handlers accept negative transfers, oversell coupons under parallel requests, return 503 pool errors under traffic spikes, or fire duplicate POSTs on Slow 3G.",
+    fix: "Add atomic mutex/transaction locking on inventory and wallet updates, reject negative/client-trusted totals server-side, rate-limit sensitive routes with HTTP 429, and disable submit buttons while requests are in flight.",
+    probe: "Locust Launch Spike (150 VUs) + Slow-3G Toxiproxy → DB pool 503 & duplicate POST",
+  },
+  {
+    n: "08",
     title: "Verify every fix live with VibeBreaker before deploying",
     symptom: "Manually clicking happy paths misses regression bugs when prompts rewrite backend or frontend handlers later.",
-    fix: "Run VibeBreaker against your localhost build, approve the generated test plan, export reproducible traces to paste into your AI editor, and re-run to confirm fixed findings.",
+    fix: "Run VibeBreaker against your localhost build, review the generated test plan, export reproducible traces to paste into your AI editor, and re-run to confirm fixed findings.",
     probe: "run #2 vs #1 → Backend 0 · Browser 0 · Frontend 0",
   },
 ] as const;
 
 export const landing = {
-  eyebrow: "LOCAL-FIRST / MULTI-AGENT SECURITY",
+  eyebrow: "REAL-ENVIRONMENT QA & SECURITY TESTING",
   headline: "Find the cracks.",
   headlineEnd: "Before they find you.",
-  description: "Six local agents that find and fix security bugs in vibe-coded websites across APIs, Chrome DevTools, and runtime chaos on your machine.",
+  description: "Test vibe-coded websites built with Cursor, Lovable, Bolt, or Replit against real traffic spikes, Slow 3G networks, Chrome DevTools tampering, and runtime vulnerabilities—locally on your machine.",
   introTitle: "Something slipped through.",
   introFixed: "Let’s put things in order.",
   architectureTitle: "Different minds.\nOne mission.",
