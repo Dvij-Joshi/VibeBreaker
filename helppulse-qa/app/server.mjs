@@ -206,6 +206,7 @@ export function createAppServer(options = {}) {
 
   const server = http.createServer(async (req, res) => {
     totalHttpRequests += 1;
+    try {
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = reqUrl.pathname;
     const method = (req.method || 'GET').toUpperCase();
@@ -703,6 +704,10 @@ export function createAppServer(options = {}) {
     }
 
     return sendJson(res, 404, { error: 'Route not found' });
+    } catch {
+      total5xxResponses += 1;
+      if (!res.headersSent) return sendJson(res, 500, { error: 'Internal server error' });
+    }
   });
 
   return server;

@@ -126,6 +126,29 @@ export function buildInitialState() {
 }
 
 let saveTail = Promise.resolve();
+const lastValidRaw = new Map();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function atomicWriteJson(targetPath, snapshot) {
+  const resolved = path.resolve(targetPath);
+  const tmp = `${resolved}.${process.pid}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+  await fs.mkdir(path.dirname(resolved), { recursive: true });
+  try {
+    await fs.writeFile(tmp, snapshot, 'utf8');
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      try {
+        await fs.rename(tmp, resolved);
+        lastValidRaw.set(resolved, snapshot);
+        return;
+      } catch (err) {
+        if (attempt === 6) throw err;
+        await sleep(8 * attempt);
+      }
+    }
+  } finally {
+    await fs.unlink(tmp).catch(() => {});
+  }
+}
 
 export async function ensureSeedState(statePath = defaultStatePath) {
   try {
@@ -137,15 +160,30 @@ export async function ensureSeedState(statePath = defaultStatePath) {
 
 export async function resetSeedState(statePath = defaultStatePath) {
   const data = buildInitialState();
-  await fs.mkdir(path.dirname(statePath), { recursive: true });
-  await fs.writeFile(statePath, JSON.stringify(data, null, 2), 'utf8');
+  const snapshot = JSON.stringify(data, null, 2);
+  await atomicWriteJson(statePath, snapshot);
   return data;
 }
 
 export async function loadState(statePath = defaultStatePath) {
   await ensureSeedState(statePath);
-  const raw = await fs.readFile(statePath, 'utf8');
-  const parsed = JSON.parse(raw);
+  const resolved = path.resolve(statePath);
+  let parsed;
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const raw = await fs.readFile(resolved, 'utf8');
+      if (!raw.trim()) throw new SyntaxError('Empty state file');
+      parsed = JSON.parse(raw);
+      lastValidRaw.set(resolved, raw);
+      break;
+    } catch {
+      if (attempt < 5) await sleep(6 * attempt);
+    }
+  }
+  if (!parsed) {
+    const cached = lastValidRaw.get(resolved);
+    parsed = cached ? JSON.parse(cached) : await resetSeedState(resolved);
+  }
   if (process.env.GROQ_API_KEY && !parsed.orgSettings?.groqApiKey) {
     parsed.orgSettings.groqApiKey = process.env.GROQ_API_KEY;
   }
@@ -155,17 +193,7 @@ export async function loadState(statePath = defaultStatePath) {
 export async function safeSaveState(state, statePath = defaultStatePath) {
   const snapshot = JSON.stringify(state, null, 2);
   saveTail = saveTail
-    .then(async () => {
-      const tmp = `${statePath}.${process.pid}.${Math.random().toString(36).slice(2, 7)}.tmp`;
-      try {
-        await fs.writeFile(tmp, snapshot, 'utf8');
-        await fs.rename(tmp, statePath);
-      } catch {
-        await fs.writeFile(statePath, snapshot, 'utf8').catch(() => {});
-      } finally {
-        await fs.unlink(tmp).catch(() => {});
-      }
-    })
+    .then(() => atomicWriteJson(statePath, snapshot))
     .catch(() => {});
   await saveTail;
 }
