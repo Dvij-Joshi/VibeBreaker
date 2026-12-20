@@ -603,7 +603,8 @@ export class ApiExecutor implements Executor {
           sibling1.status === 200 &&
           sibling2.status === 200 &&
           sibling2.body !== sibling1.body &&
-          (!useSessionForProbes || /order|receipt|invoice|profile|user|account/i.test(rawPath))
+          (!useSessionForProbes ||
+            /order|receipt|invoice|profile|user|account|note|ticket|doc|report|message|thread|workspace/i.test(rawPath))
         ) {
           observations.push(
             `IDOR potential: sibling identifiers on ${rawPath} both returned distinct records without authorization`
@@ -682,7 +683,7 @@ export class ApiExecutor implements Executor {
         }
 
         const numericFields = knownFields.filter((f) =>
-          /^(amount|price|total|shippingFee|discount|discountPercent|quantity|qty|balance|delta|bonusCredit|credit)$/i.test(
+          /^(amount|price|seatPrice|seats|total|shippingFee|discount|discountPercent|quantity|qty|balance|delta|bonusCredit|credit)$/i.test(
             f
           )
         );
@@ -808,7 +809,7 @@ export class ApiExecutor implements Executor {
         }
 
         if (/file|path|doc|receipt|template|download/i.test(`${qParam} ${rawPath}`)) {
-          for (const candidate of ['../seed.mjs', '../server.mjs', 'state.json']) {
+          for (const candidate of ['../seed.mjs', '....//seed.mjs', '../server.mjs', 'state.json']) {
             const travUrl = new URL(url1);
             travUrl.searchParams.set(qParam, candidate);
             const trav = await recordProbe('path_traversal_probe', travUrl.toString(), {
@@ -817,7 +818,7 @@ export class ApiExecutor implements Executor {
             });
             if (
               trav.status === 200 &&
-              /(?:export function|createAppServer|"apiToken"|"password")/.test(trav.body)
+              /(?:export function|createAppServer|buildInitialState|"apiToken"|"password")/.test(trav.body)
             ) {
               observations.push(`Path traversal exposed server source or state files via ${qParam}=${candidate} on ${rawPath}`);
               break;
