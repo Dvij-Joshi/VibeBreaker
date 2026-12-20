@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import type { AetherDesktopAPI } from '../electron/preload';
+import { isAgentReadyWithGateway, isGatewayEntryReady } from '../shared/gateway';
 import {
   AppSettings,
   LighthousePreset,
@@ -14,6 +15,7 @@ import {
 } from '../shared/types';
 import { AgentFlow } from './AgentFlow';
 import { BrowserDiagnostics } from './BrowserDiagnostics';
+import { GatewayView } from './GatewayView';
 import { HomeProjectsView } from './HomeProjectsView';
 import {
   ActivityIcon,
@@ -37,6 +39,7 @@ import {
   PlayTriangleIcon,
   PlusIcon,
   ReportShieldIcon,
+  ServerIcon,
   SettingsIcon,
   SmartphoneIcon,
   StopOctagonIcon,
@@ -59,7 +62,7 @@ declare global {
   }
 }
 
-type Tab = 'home' | 'run' | 'monitor' | 'diagnostics' | 'reports' | 'settings';
+type Tab = 'home' | 'run' | 'monitor' | 'diagnostics' | 'reports' | 'gateway' | 'settings';
 type RunnerExploreTab = 'surface' | 'queue';
 type RunnerStepId = 'configure' | 'checks' | 'simulation' | 'review';
 type ChecksPresetKey = 'recommended' | 'recon_dry' | 'full_chaos' | 'api_fast';
@@ -87,6 +90,7 @@ function NavIcon({ tab }: { tab: Tab }) {
   if (tab === 'monitor') return <ActivityIcon size={17} />;
   if (tab === 'diagnostics') return <MonitorIcon size={17} />;
   if (tab === 'reports') return <ReportShieldIcon size={17} />;
+  if (tab === 'gateway') return <ServerIcon size={17} />;
   return <SettingsIcon size={17} />;
 }
 
@@ -633,10 +637,11 @@ export function App() {
 
   const runnerTargetHost = parseHttpHost(targetUrl);
   const runnerHostAllowlisted = isHostInAllowlist(targetUrl, settings?.safety.allowlist);
-  const isAgentReady = (role: keyof AppSettings['agents']) => {
-    const cfg = settings?.agents[role];
-    return Boolean(cfg?.model?.trim() && (cfg.provider === 'local' || cfg.apiKey?.trim()));
-  };
+  const isAgentReady = (role: keyof AppSettings['agents']) =>
+    settings ? isAgentReadyWithGateway(role, settings) : false;
+  const readyGatewayCount = (settings?.gateway?.pool ?? []).filter(
+    (e) => e.enabled !== false && isGatewayEntryReady(e)
+  ).length;
   const missingCoreAgents = settings
     ? (['recon', 'designer', 'analyst', 'reporter'] as const).some((r) => !isAgentReady(r))
     : false;
@@ -786,6 +791,7 @@ export function App() {
     { id: 'monitor', label: 'Live Monitor', badge: running ? events.length : undefined },
     { id: 'diagnostics', label: 'Browser Diagnostics' },
     { id: 'reports', label: 'Findings & Reports', badge: reportRun?.findings.length || undefined },
+    { id: 'gateway', label: 'LLM Gateway', badge: readyGatewayCount || undefined },
     { id: 'settings', label: 'Settings' },
   ];
 
@@ -1856,9 +1862,9 @@ export function App() {
 
                         {missingCoreAgents && (
                           <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 10 }}>
-                            <span>Configure Recon, Designer, Analyst, and Reporter keys first.</span>
-                            <button type="button" className="ghost-btn small" onClick={() => setTab('settings')}>
-                              Settings
+                            <span>Add at least one enabled API in LLM Gateway to power agents.</span>
+                            <button type="button" className="ghost-btn small" onClick={() => setTab('gateway')}>
+                              LLM Gateway
                             </button>
                           </div>
                         )}
@@ -1880,9 +1886,9 @@ export function App() {
 
                         {!missingCoreAgents && settings && browserTesting && !browserDecisionReady && (
                           <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 10 }}>
-                            <span>Browser Decision Agent key unset — deterministic Chromium probes will run.</span>
-                            <button type="button" className="ghost-btn small" onClick={() => setTab('settings')}>
-                              Settings
+                            <span>Browser Decision virtual key has no active API — deterministic Chromium probes will run.</span>
+                            <button type="button" className="ghost-btn small" onClick={() => setTab('gateway')}>
+                              LLM Gateway
                             </button>
                           </div>
                         )}
@@ -2517,6 +2523,32 @@ export function App() {
               </motion.div>
             )}
 
+            {tab === 'gateway' && (
+              <motion.div
+                key="page-gateway"
+                className="page-pane"
+                variants={routeVariants}
+                initial="initial"
+                animate="animate"
+                exit="exit"
+              >
+                {settings && (
+                  <GatewayView
+                    settings={settings}
+                    onSave={async (next) => {
+                      await api.saveSettings(next);
+                      setSettings(next);
+                      setDryRunOverride(next.safety.dryRun);
+                    }}
+                    onTestEntry={(entry) => api.testGatewayEntry(entry)}
+                    onFetchStatus={() => api.getGatewayStatus()}
+                    onFetchUsage={() => api.getGatewayUsage()}
+                    onClearUsage={() => api.clearGatewayUsage()}
+                  />
+                )}
+              </motion.div>
+            )}
+
             {tab === 'settings' && (
               <motion.div
                 key="page-settings"
@@ -2534,7 +2566,7 @@ export function App() {
                       setSettings(next);
                       setDryRunOverride(next.safety.dryRun);
                     }}
-                    onTest={(role, cfg) => api.testConnectivity(role, cfg)}
+                    onOpenGateway={() => setTab('gateway')}
                   />
                 )}
               </motion.div>

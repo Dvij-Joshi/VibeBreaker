@@ -5,6 +5,7 @@ import { createResourceTelemetryCollector, runSlowUxProbe } from './telemetry.js
 import type {
   AgentLLMConfig,
   AttackSurfaceMap,
+  AuthSessionContext,
   Finding,
   MonitorEvent,
   NetworkProfileId,
@@ -49,20 +50,65 @@ function materializeSimPath(rawPath: string): string {
     .replace(/\/+$/, '') || '/';
 }
 
-function buildSampleBodyForRoute(inputFields: string[], pathStr: string): Record<string, unknown> {
+function isHealthySimRoute(
+  route: AttackSurfaceMap['routes'][number],
+  hasAuth: boolean
+): boolean {
+  const pathStr = String(route.path || '').trim();
+  if (!pathStr || /admin|redirect|debug|logout|delete|receipt|export|reset|forgot|webhook|transfer|coupon|flash|claim/i.test(pathStr)) {
+    return false;
+  }
+  if (
+    route.observedStatus === 404 ||
+    route.observedStatus === 405 ||
+    (route.observedStatus !== undefined && route.observedStatus >= 500)
+  ) {
+    return false;
+  }
+  if (!hasAuth && (route.observedRequiresAuth || route.observedStatus === 401 || route.observedStatus === 403)) {
+    return false;
+  }
+  if (/\/:[a-zA-Z0-9_]+|\/\{[^}]+\}/.test(pathStr) && (route.observedStatus === undefined || route.observedStatus >= 400)) {
+    return false;
+  }
+  return true;
+}
+
+function buildSampleBodyForRoute(
+  inputFields: string[],
+  pathStr: string,
+  sampleValues?: Record<string, string>,
+  authEmail?: string
+): Record<string, unknown> {
   const body: Record<string, unknown> = {};
   for (const field of inputFields) {
     const f = field.toLowerCase();
-    if (f.includes('email')) body[field] = 'sim.user@aether.local';
-    else if (f.includes('pass')) body[field] = 'sim-probe-pass';
-    else if (f.includes('qty') || f.includes('quantity')) body[field] = 1;
-    else if (f.includes('id') || f.includes('item')) body[field] = 1;
-    else if (f.includes('price') || f.includes('amount')) body[field] = 10;
-    else body[field] = 'probe';
+    const direct = sampleValues?.[field] ?? sampleValues?.[f];
+    if (f.includes('email')) body[field] = authEmail || direct || 'sim.user@aether.local';
+    else if (f.includes('pass')) body[field] = sampleValues?.password || direct || 'sim-probe-pass';
+    else if (f.includes('qty') || f.includes('quantity')) body[field] = Number(direct) || 1;
+    else if (f.includes('sku')) body[field] = direct || sampleValues?.sku || 'SKU-1';
+    else if (f.includes('coupon') || f.includes('promo') || f === 'code') body[field] = direct || sampleValues?.coupon || sampleValues?.code || 'PROBE';
+    else if (f.includes('url')) body[field] = 'https://example.com';
+    else if (f.includes('id') || f.includes('item')) body[field] = direct || 1;
+    else if (f.includes('price') || f.includes('amount')) body[field] = Number(direct) || 10;
+    else body[field] = direct || 'Load test sample';
   }
   if (Object.keys(body).length === 0) {
     if (/login|auth|signin/i.test(pathStr)) {
-      return { email: 'sim.user@aether.local', password: 'sim-probe-pass' };
+      return {
+        email: authEmail || sampleValues?.email || 'sim.user@aether.local',
+        password: sampleValues?.password || 'sim-probe-pass',
+      };
+    }
+    if (/coupon|promo/i.test(pathStr)) {
+      return { code: sampleValues?.code || sampleValues?.coupon || 'PROBE' };
+    }
+    if (/quote|ship|webhook/i.test(pathStr)) {
+      return { url: 'https://example.com' };
+    }
+    if (/cart|checkout|order/i.test(pathStr)) {
+      return sampleValues?.sku ? { sku: sampleValues.sku, qty: 1 } : { itemId: 1, quantity: 1 };
     }
     return { itemId: 1, quantity: 1 };
   }
@@ -70,15 +116,14 @@ function buildSampleBodyForRoute(inputFields: string[], pathStr: string): Record
 }
 
 export function buildDefaultPopulationPlan(
-  surface?: AttackSurfaceMap
+  surface?: AttackSurfaceMap,
+  authSession?: AuthSessionContext,
+  sampleValues?: Record<string, string>
 ): SimulationPersonaSpec[] {
-  const routes = surface?.routes ?? [];
+  const hasAuth = Boolean(authSession?.cookieHeader || authSession?.bearerToken);
+  const routes = (surface?.routes ?? []).filter((r) => isHealthySimRoute(r, hasAuth));
   const safeGetPaths = routes
-    .filter(
-      (r) =>
-        r.method.toUpperCase() === 'GET' &&
-        !/admin|redirect|debug|logout|delete/i.test(r.path)
-    )
+    .filter((r) => r.method.toUpperCase() === 'GET')
     .map((r) => materializeSimPath(r.path));
 
   const uniqueGets = [...new Set(['/', ...safeGetPaths])].slice(0, 4);
@@ -91,7 +136,7 @@ export function buildDefaultPopulationPlan(
     routes.find(
       (r) =>
         r.method.toUpperCase() === 'POST' &&
-        /cart|checkout|order|review|support|login|auth/i.test(r.path)
+        /review|support|cart|checkout|order/i.test(r.path)
     ) ?? routes.find((r) => r.method.toUpperCase() === 'POST');
 
   const writeSteps: SimulationStepSpec[] = [
@@ -102,7 +147,12 @@ export function buildDefaultPopulationPlan(
           {
             method: 'POST' as const,
             path: materializeSimPath(postRoute.path),
-            body: buildSampleBodyForRoute(postRoute.inputFields, postRoute.path),
+            body: buildSampleBodyForRoute(
+              postRoute.inputFields,
+              postRoute.path,
+              sampleValues,
+              authSession?.email
+            ),
           },
         ]
       : []),
@@ -152,16 +202,17 @@ export async function planPopulationSimulation(
   surface: AttackSurfaceMap | undefined,
   llm?: LLMClient,
   designerConfig?: AgentLLMConfig,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  authSession?: AuthSessionContext,
+  sampleValues?: Record<string, string>
 ): Promise<SimulationPersonaSpec[]> {
-  const baseline = buildDefaultPopulationPlan(surface);
-  const observedPaths = new Set((surface?.routes ?? []).map((r) => materializeSimPath(r.path)));
-  for (const feat of surface?.features ?? []) {
-    for (const entry of feat.entryRoutes) {
-      const cleaned = entry.trim().split('(')[0].replace(/^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/i, '').trim();
-      if (cleaned) observedPaths.add(materializeSimPath(cleaned));
-    }
-  }
+  const baseline = buildDefaultPopulationPlan(surface, authSession, sampleValues);
+  const hasAuth = Boolean(authSession?.cookieHeader || authSession?.bearerToken);
+  const healthyRoutes = (surface?.routes ?? []).filter((r) => isHealthySimRoute(r, hasAuth));
+  const healthyRouteByPath = new Map(
+    healthyRoutes.map((r) => [`${r.method.toUpperCase()} ${materializeSimPath(r.path)}`, r])
+  );
+  const observedPaths = new Set(healthyRoutes.map((r) => materializeSimPath(r.path)));
   observedPaths.add('/');
 
   if (
@@ -169,7 +220,7 @@ export async function planPopulationSimulation(
     !designerConfig ||
     !designerConfig.model?.trim() ||
     !(designerConfig.provider === 'local' || designerConfig.apiKey?.trim()) ||
-    (surface?.routes.length ?? 0) === 0
+    healthyRoutes.length === 0
   ) {
     return baseline;
   }
@@ -192,11 +243,12 @@ export async function planPopulationSimulation(
         'Return strict JSON: {"personas":[{"id":"...","name":"...","weightPct":45,"networkProfile":"average_mobile","thinkTimeMinMs":600,"thinkTimeMaxMs":1600,"steps":[{"method":"GET","path":"/"}]}]}',
       ].join('\n'),
       JSON.stringify({
-        routes: (surface?.routes ?? []).slice(0, 12).map((r) => ({
+        routes: healthyRoutes.slice(0, 12).map((r) => ({
           method: r.method,
           path: materializeSimPath(r.path),
           inputFields: r.inputFields,
         })),
+        ...(sampleValues && Object.keys(sampleValues).length > 0 ? { knownSampleValues: sampleValues } : {}),
         features: (surface?.features ?? []).slice(0, 8).map((f) => ({
           name: f.name,
           entryRoutes: f.entryRoutes,
@@ -207,6 +259,28 @@ export async function planPopulationSimulation(
       signal
     );
 
+    const hydrateStepBody = (
+      rawBody: unknown,
+      fallbackBody: Record<string, unknown> | undefined
+    ): Record<string, unknown> | undefined => {
+      if (!rawBody || typeof rawBody !== 'object') return fallbackBody;
+      const merged: Record<string, unknown> = { ...(fallbackBody ?? {}), ...(rawBody as Record<string, unknown>) };
+      for (const [k, v] of Object.entries(merged)) {
+        const lk = k.toLowerCase();
+        const sVal = String(v ?? '');
+        if (lk.includes('sku') && sampleValues?.sku && /^(probe|sku|item|prod|abc|\d+|example)/i.test(sVal)) {
+          merged[k] = sampleValues.sku;
+        } else if ((lk === 'code' || lk.includes('coupon') || lk.includes('promo')) && (sampleValues?.code || sampleValues?.coupon)) {
+          if (/^(probe|test|promo|discount|save|code)/i.test(sVal)) {
+            merged[k] = sampleValues.code ?? sampleValues.coupon;
+          }
+        } else if (lk.includes('email') && authSession?.email && /example\.com|test\.com|probe|sim\.user/i.test(sVal)) {
+          merged[k] = authSession.email;
+        }
+      }
+      return merged;
+    };
+
     const parsed = Array.isArray(response?.personas) ? response.personas : [];
     const validated: SimulationPersonaSpec[] = [];
     for (const p of parsed.slice(0, 5)) {
@@ -216,10 +290,21 @@ export async function planPopulationSimulation(
         const cleanPath = materializeSimPath(String(s.path || '/'));
         if (!observedPaths.has(cleanPath)) continue;
         const method = String(s.method || 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET';
+        const matchedRoute = healthyRouteByPath.get(`${method} ${cleanPath}`);
+        if (cleanPath !== '/' && !matchedRoute) continue;
+        const fallbackBody =
+          method === 'POST'
+            ? buildSampleBodyForRoute(
+                matchedRoute?.inputFields ?? [],
+                cleanPath,
+                sampleValues,
+                authSession?.email
+              )
+            : undefined;
         safeSteps.push({
           method,
           path: cleanPath,
-          ...(method === 'POST' && s.body && typeof s.body === 'object' ? { body: s.body } : {}),
+          ...(method === 'POST' ? { body: hydrateStepBody(s.body, fallbackBody) } : {}),
         });
       }
       if (safeSteps.length === 0) continue;
@@ -266,6 +351,7 @@ export interface RunLocustParams {
   personas: SimulationPersonaSpec[];
   proxyHosts: Partial<Record<NetworkProfileId, string>>;
   toxiproxyUsed: boolean;
+  authSession?: AuthSessionContext;
   signal?: AbortSignal;
   sampleResourceTick?: () => { cpuPct?: number; memMb?: number; memPct?: number } | undefined;
   finalizeResources?: () => Promise<ResourceTelemetrySummary | undefined> | ResourceTelemetrySummary | undefined;
@@ -304,6 +390,14 @@ export async function runLocustSimulation(params: RunLocustParams): Promise<Simu
     message: `Starting Locust population simulation (${spec.label}) across ${params.personas.length} personas${params.toxiproxyUsed ? ' via Toxiproxy network tiers' : ''}`,
   });
 
+  const authHeaders: Record<string, string> = {};
+  if (params.authSession?.cookieHeader) {
+    authHeaders.Cookie = params.authSession.cookieHeader;
+  }
+  if (params.authSession?.bearerToken) {
+    authHeaders.Authorization = `Bearer ${params.authSession.bearerToken}`;
+  }
+
   const startRes = await fetch(`${base}/simulate`, {
     method: 'POST',
     headers: {
@@ -318,6 +412,7 @@ export async function runLocustSimulation(params: RunLocustParams): Promise<Simu
       durationSec: spec.durationSec,
       personas: params.personas,
       proxyHosts: params.proxyHosts,
+      authHeaders,
     }),
     signal: params.signal,
   });
@@ -645,6 +740,8 @@ export interface ExecuteFullSimulationParams {
   surface?: AttackSurfaceMap;
   llm?: LLMClient;
   designerConfig?: AgentLLMConfig;
+  authSession?: AuthSessionContext;
+  sampleValues?: Record<string, string>;
   ensureSimulationReady?: (signal: AbortSignal) => Promise<{
     browserUrl: string;
     locustUrl: string;
@@ -691,7 +788,9 @@ export async function executeFullSimulation(
         params.surface,
         params.llm,
         params.designerConfig,
-        controller.signal
+        controller.signal,
+        params.authSession,
+        params.sampleValues
       ),
       collector.init(),
       openManagedToxiproxySession({
@@ -753,6 +852,7 @@ export async function executeFullSimulation(
       personas,
       proxyHosts: toxiSession.proxyHosts,
       toxiproxyUsed: toxiSession.active,
+      authSession: params.authSession,
       signal: controller.signal,
       sampleResourceTick: collector.sampleTick,
       finalizeResources: collector.finalize,

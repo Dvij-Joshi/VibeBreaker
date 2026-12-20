@@ -18,10 +18,12 @@ import { createDockerBrowserAdapter } from '../core/browser-adapter.js';
 import { getRegisteredBrowserExecutor, registerBrowserExecutor } from '../core/executors.js';
 import { redactValue } from '../core/safety.js';
 import { DataStore } from '../core/store.js';
+import { resolveEffectiveAgentConfig } from '../shared/gateway.js';
 import {
   AgentLLMConfig,
   AgentRole,
   AppSettings,
+  GatewayPoolEntry,
   LighthousePreset,
   RunStartOptions,
   SimulationPreset,
@@ -33,7 +35,14 @@ let mainWindow: BrowserWindow | null = null;
 let store: DataStore;
 let orchestrator: RunOrchestrator;
 let standaloneSimAbort: AbortController | null = null;
-const llmClient = new HttpLLMClient(fetch, async () => (await store.getSettings()).groqLimits);
+const llmClient = new HttpLLMClient(
+  fetch,
+  async () => (await store.getSettings()).groqLimits,
+  () => store.getSettings(),
+  (ev) => {
+    void store?.appendGatewayUsage(ev);
+  }
+);
 
 function resolveAppIcon() {
   const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
@@ -154,7 +163,7 @@ function registerIpcHandlers(): void {
           allowlist: settings.safety.allowlist,
           containerName: options.containerName,
           llm: llmClient,
-          designerConfig: settings.agents.designer,
+          designerConfig: resolveEffectiveAgentConfig('designer', settings),
           ensureSimulationReady: (sig) => ensureSimulationReady(sig),
           signal: controller.signal,
           saveArtifact: (nameHint, content, ext) => store.saveArtifact(nameHint, content, ext),
@@ -199,11 +208,24 @@ function registerIpcHandlers(): void {
     }
   );
   ipcMain.handle('settings:get', () => store.getSettings());
-  ipcMain.handle('settings:save', (_ev, settings: AppSettings) => store.saveSettings(settings));
+  ipcMain.handle('settings:save', async (_ev, settings: AppSettings) => {
+    await store.saveSettings(settings);
+    llmClient.resetGatewayHealth();
+  });
   ipcMain.handle('settings:test', (_ev, role: AgentRole, config: AgentLLMConfig) =>
     llmClient.testConnectivity(role, config)
   );
   ipcMain.handle('settings:models', (_ev, config: AgentLLMConfig) => listModels(config));
+  ipcMain.handle('gateway:status', () => llmClient.getGatewayStatus());
+  ipcMain.handle('gateway:test-entry', (_ev, entry: GatewayPoolEntry) =>
+    llmClient.testPoolEntry(entry)
+  );
+  ipcMain.handle('gateway:usage', () => store.listGatewayUsage());
+  ipcMain.handle('gateway:clear-usage', async () => {
+    llmClient.clearUsageHistory();
+    await store.clearGatewayUsage();
+    return true;
+  });
   ipcMain.handle('projects:list', () => store.listProjects());
   ipcMain.handle('projects:save', (_ev, project: TargetProject) => store.saveProject(project));
   ipcMain.handle('projects:delete', (_ev, projectId: string) => store.deleteProject(projectId));
@@ -300,7 +322,8 @@ app.whenReady().then(async () => {
   registerBrowserExecutor(
     createDockerBrowserAdapter({
       llm: llmClient,
-      getDecisionConfig: async () => (await store.getSettings()).agents.browser_decision,
+      getDecisionConfig: async () =>
+        resolveEffectiveAgentConfig('browser_decision', await store.getSettings()),
       ensureRunnerReady: (signal) => ensureBrowserRunnerReady(signal),
     })
   );

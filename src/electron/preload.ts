@@ -4,6 +4,10 @@ import {
   AgentRole,
   AppSettings,
   ConnectivityResult,
+  GatewayEntryHealth,
+  GatewayPoolEntry,
+  GatewayTestResult,
+  GatewayUsageEvent,
   LighthouseAuditReport,
   LighthousePreset,
   ModelListResult,
@@ -39,6 +43,10 @@ export interface AetherDesktopAPI {
   saveSettings(settings: AppSettings): Promise<void>;
   testConnectivity(role: AgentRole, config: AgentLLMConfig): Promise<ConnectivityResult>;
   listModels(config: AgentLLMConfig): Promise<ModelListResult>;
+  getGatewayStatus(): Promise<GatewayEntryHealth[]>;
+  testGatewayEntry(entry: GatewayPoolEntry): Promise<GatewayTestResult>;
+  getGatewayUsage(): Promise<GatewayUsageEvent[]>;
+  clearGatewayUsage(): Promise<boolean>;
   listProjects(): Promise<TargetProject[]>;
   saveProject(project: TargetProject): Promise<TargetProject[]>;
   deleteProject(projectId: string): Promise<TargetProject[]>;
@@ -70,6 +78,10 @@ const api: AetherDesktopAPI = {
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
   testConnectivity: (role, config) => ipcRenderer.invoke('settings:test', role, config),
   listModels: (config) => ipcRenderer.invoke('settings:models', config),
+  getGatewayStatus: () => ipcRenderer.invoke('gateway:status'),
+  testGatewayEntry: (entry) => ipcRenderer.invoke('gateway:test-entry', entry),
+  getGatewayUsage: () => ipcRenderer.invoke('gateway:usage'),
+  clearGatewayUsage: () => ipcRenderer.invoke('gateway:clear-usage'),
   listProjects: () => ipcRenderer.invoke('projects:list'),
   saveProject: (project) => ipcRenderer.invoke('projects:save', project),
   deleteProject: (projectId) => ipcRenderer.invoke('projects:delete', projectId),

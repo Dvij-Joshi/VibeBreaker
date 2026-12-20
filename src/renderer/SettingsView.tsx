@@ -1,32 +1,11 @@
 import { useEffect, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { isGatewayEntryReady } from '../shared/gateway';
 import {
-  AgentLLMConfig,
   DEFAULT_GROQ_LIMITS,
-  AgentRole,
   AppSettings,
   ChaosTargetSpec,
-  ConnectivityResult,
-  ProviderType,
 } from '../shared/types';
-import { CheckIcon, CopyIcon, PlusIcon, RefreshIcon, SettingsIcon, TrashIcon, ZapIcon } from './Icons';
-import { SPRING_SNAPPY } from './MotionPrimitives';
-
-const ROLE_LABELS: Record<AgentRole, string> = {
-  recon: 'Recon Agent (Brain)',
-  designer: 'Test Case Designer (Brain)',
-  analyst: 'Analyst Agent (Brain)',
-  reporter: 'Reporter Agent (Brain)',
-  chaos: 'Chaos Agent (Brain)',
-  browser_decision: 'Browser Decision Agent (CDP DevTools)',
-};
-
-const PROVIDER_URL_HINTS: Record<ProviderType, string> = {
-  'openai-compatible': 'https://api.openai.com/v1',
-  groq: 'https://api.groq.com/openai/v1',
-  anthropic: 'https://api.anthropic.com/v1',
-  local: 'http://localhost:11434/v1',
-};
+import { ArrowUpRightIcon, CheckIcon, PlusIcon, ServerIcon, TrashIcon } from './Icons';
 
 const ALL_FAULTS: ChaosTargetSpec['allowedFaults'] = [
   'latency',
@@ -40,81 +19,23 @@ const ALL_FAULTS: ChaosTargetSpec['allowedFaults'] = [
 interface Props {
   settings: AppSettings;
   onSave: (next: AppSettings) => Promise<void>;
-  onTest: (role: AgentRole, config: AgentLLMConfig) => Promise<ConnectivityResult>;
+  onOpenGateway?: () => void;
 }
 
-export function SettingsView({ settings, onSave, onTest }: Props) {
+export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
   const [draft, setDraft] = useState<AppSettings>(() => structuredClone(settings));
   const [allowlistText, setAllowlistText] = useState(() => settings.safety.allowlist.join('\n'));
-  const [connResults, setConnResults] = useState<Partial<Record<AgentRole, ConnectivityResult>>>({});
-  const [testingRole, setTestingRole] = useState<AgentRole | null>(null);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [modelOptions, setModelOptions] = useState<Partial<Record<AgentRole, string[]>>>({});
-  const [manualModelRoles, setManualModelRoles] = useState<Partial<Record<AgentRole, boolean>>>({});
-  const [loadingModels, setLoadingModels] = useState<AgentRole | null>(null);
-  const [selectedRole, setSelectedRole] = useState<AgentRole>('recon');
 
   useEffect(() => {
     setDraft(structuredClone(settings));
     setAllowlistText(settings.safety.allowlist.join('\n'));
   }, [settings]);
 
-  const updateAgent = (role: AgentRole, patch: Partial<AgentLLMConfig>) => {
-    setConnResults((prev) => {
-      if (!prev[role]) return prev;
-      const next = { ...prev };
-      delete next[role];
-      return next;
-    });
-    setDraft((prev) => ({
-      ...prev,
-      agents: {
-        ...prev.agents,
-        [role]: { ...prev.agents[role], ...patch },
-      },
-    }));
-  };
-
-  const copyReconToAll = () => {
-    const src = draft.agents.recon;
-    setDraft((prev) => {
-      const nextAgents = { ...prev.agents };
-      for (const role of Object.keys(nextAgents) as AgentRole[]) {
-        nextAgents[role] = { ...src };
-      }
-      return { ...prev, agents: nextAgents };
-    });
-    setStatusMsg('Copied Recon config to all agents (click Save Settings to persist).');
-  };
-
-  const handleTest = async (role: AgentRole) => {
-    setTestingRole(role);
-    try {
-      const res = await onTest(role, draft.agents[role]);
-      setConnResults((prev) => ({ ...prev, [role]: res }));
-    } finally {
-      setTestingRole(null);
-    }
-  };
-
-  const handleLoadModels = async (role: AgentRole) => {
-    setLoadingModels(role);
-    try {
-      const result = await window.aetherBreaker?.listModels(draft.agents[role]);
-      if (result?.models.length) {
-        setModelOptions((prev) => ({ ...prev, [role]: result.models }));
-        setManualModelRoles((prev) => ({ ...prev, [role]: false }));
-        if (!result.models.includes(draft.agents[role].model)) updateAgent(role, { model: result.models[0] });
-      } else {
-        setConnResults((prev) => ({ ...prev, [role]: { role, ok: false, latencyMs: 0, message: result?.message ?? 'No models returned.' } }));
-      }
-    } catch (err) {
-      setConnResults((prev) => ({ ...prev, [role]: { role, ok: false, latencyMs: 0, message: err instanceof Error ? err.message : String(err) } }));
-    } finally {
-      setLoadingModels(null);
-    }
-  };
+  const activePool = (draft.gateway?.pool ?? []).filter(
+    (e) => e.enabled !== false && isGatewayEntryReady(e)
+  );
 
   const handleSave = async () => {
     setSaving(true);
@@ -166,10 +87,10 @@ export function SettingsView({ settings, onSave, onTest }: Props) {
     <div className="page-stage">
       <div className="page-header">
         <div>
-          <span className="hero-eyebrow">Providers &amp; Safety</span>
+          <span className="hero-eyebrow">Safety &amp; Runtime Controls</span>
           <h1 className="page-title">Settings &amp; Guardrails</h1>
           <p className="page-subtitle">
-            Configure standalone per-agent LLM providers, host allowlists, Groq rate limits, and opt-in execution gates.
+            Configure host allowlists, default Groq rate caps, Toxiproxy chaos permissions, and opt-in execution gates. Manage multi-key API pools and virtual agent routing in LLM Gateway.
           </p>
         </div>
         <button className="btn btn-primary hero-cta" onClick={handleSave} disabled={saving}>
@@ -387,231 +308,26 @@ export function SettingsView({ settings, onSave, onTest }: Props) {
       <div className="panel">
         <div className="panel-head wrap">
           <span className="row gap-xs">
-            <SettingsIcon size={16} />
-            <span>Per-Agent LLM Configuration (Standalone — Zero Gateway Dependency)</span>
+            <ServerIcon size={16} />
+            <span>LLM Gateway &amp; Virtual Agent Routing</span>
           </span>
-          <button type="button" className="ghost-btn small" onClick={copyReconToAll}>
-            <CopyIcon size={13} />
-            <span>Copy Recon Config to All Agents</span>
-          </button>
+          {onOpenGateway && (
+            <button type="button" className="ghost-btn small" onClick={onOpenGateway}>
+              <span>Manage API Pool</span>
+              <ArrowUpRightIcon size={13} />
+            </button>
+          )}
         </div>
-
-        {/* Clean 3x2 Agent Matrix */}
-        <div className="agent-role-matrix" role="tablist" aria-label="Select agent to configure">
-          {(Object.keys(ROLE_LABELS) as AgentRole[]).map((role) => {
-            const cfg = draft.agents[role];
-            const res = connResults[role];
-            const active = selectedRole === role;
-            const configured = Boolean(cfg.model && (cfg.apiKey || cfg.provider === 'local'));
-            return (
-              <button
-                key={role}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className={`agent-role-tile ${active ? 'is-selected' : ''}`}
-                onClick={() => setSelectedRole(role)}
-              >
-                {active && (
-                  <motion.span
-                    layoutId="settingsAgentActiveRing"
-                    className="agent-role-indicator"
-                    transition={SPRING_SNAPPY}
-                  />
-                )}
-                <div className="agent-role-tile-inner">
-                  <div className="row between gap-xs">
-                    <strong className="agent-role-name">{ROLE_LABELS[role]}</strong>
-                    {res ? (
-                      <span className={`pill ${res.ok ? 'pill-ok' : 'pill-crit'}`}>
-                        {res.ok ? `PASS ${res.latencyMs}ms` : 'FAIL'}
-                      </span>
-                    ) : (
-                      <span className={`pill ${configured ? 'pill-ok' : 'pill-warn'}`}>
-                        {configured ? 'Ready' : 'Needs Key'}
-                      </span>
-                    )}
-                  </div>
-                  <div className="agent-role-sub mono">
-                    {cfg.provider} · {cfg.model || 'unassigned'}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
+        <div className="row between wrap gap-xs">
+          <span className="muted">
+            {activePool.length > 0
+              ? `${activePool.length} ready API endpoint(s) active across virtual agent keys (${activePool.map((e) => e.label).join(', ')}).`
+              : 'No gateway API keys configured yet — add one or more endpoints in LLM Gateway.'}
+          </span>
+          <span className={`pill ${activePool.length > 0 ? 'pill-ok' : 'pill-warn'}`}>
+            {activePool.length > 0 ? `${activePool.length} Ready` : 'Needs Setup'}
+          </span>
         </div>
-
-        {/* Single Spacious Focused Agent Credential Editor */}
-        <AnimatePresence mode="wait" initial={false}>
-          {(() => {
-            const role = selectedRole;
-            const cfg = draft.agents[role];
-            const res = connResults[role];
-            return (
-              <motion.div
-                key={role}
-                initial={{ opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0, transition: { duration: 0.14 } }}
-                exit={{ opacity: 0, y: -3, transition: { duration: 0.08 } }}
-                className="agent-editor-panel"
-              >
-                <div className="row between wrap gap-xs mb-sm">
-                  <div>
-                    <strong style={{ fontSize: 15 }}>{ROLE_LABELS[role]}</strong>
-                    <div className="muted tiny">
-                      Changes here only affect this agent role until you click Copy Recon Config or Save All Settings.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    onClick={() => handleTest(role)}
-                    disabled={testingRole === role}
-                  >
-                    <ZapIcon size={13} />
-                    <span>{testingRole === role ? 'Testing...' : 'Test Connection'}</span>
-                  </button>
-                </div>
-
-                {res && (
-                  <div className={res.ok ? 'alert-ok' : 'alert-error'} style={{ marginBottom: 12 }}>
-                    {res.ok ? 'PASS' : 'FAIL'} ({res.latencyMs}ms): {res.message}
-                  </div>
-                )}
-
-                <div className="settings-agent-row-top">
-                  <div className="field">
-                    <label>Provider</label>
-                    <select
-                      value={cfg.provider}
-                      onChange={(e) => {
-                        const provider = e.target.value as ProviderType;
-                        updateAgent(role, {
-                          provider,
-                          baseUrl: PROVIDER_URL_HINTS[provider],
-                        });
-                        setModelOptions((prev) => ({ ...prev, [role]: [] }));
-                        setManualModelRoles((prev) => ({ ...prev, [role]: false }));
-                      }}
-                    >
-                      <option value="openai-compatible">OpenAI-Compatible</option>
-                      <option value="groq">Groq</option>
-                      <option value="anthropic">Anthropic</option>
-                      <option value="local">Local (Ollama / vLLM)</option>
-                    </select>
-                  </div>
-
-                  <div className="field">
-                    <label>
-                      Model Identifier{' '}
-                      {modelOptions[role]?.length ? `(${modelOptions[role]!.length} loaded)` : ''}
-                    </label>
-                    <div className="row gap-xs">
-                      {modelOptions[role]?.length && !manualModelRoles[role] ? (
-                        <select
-                          style={{ flex: 1, minWidth: 0 }}
-                          value={cfg.model}
-                          onChange={(e) => {
-                            if (e.target.value === '__manual__') {
-                              setManualModelRoles((prev) => ({ ...prev, [role]: true }));
-                            } else {
-                              updateAgent(role, { model: e.target.value });
-                            }
-                          }}
-                        >
-                          {modelOptions[role].map((model) => (
-                            <option key={model} value={model}>
-                              {model}
-                            </option>
-                          ))}
-                          <option value="__manual__">Enter a model ID manually…</option>
-                        </select>
-                      ) : (
-                        <input
-                          style={{ flex: 1, minWidth: 0 }}
-                          type="text"
-                          value={cfg.model}
-                          placeholder="Load models or enter an ID"
-                          onChange={(e) => updateAgent(role, { model: e.target.value })}
-                        />
-                      )}
-                      <button
-                        className="ghost-btn"
-                        type="button"
-                        onClick={() => handleLoadModels(role)}
-                        disabled={loadingModels === role || cfg.provider === 'anthropic'}
-                      >
-                        <RefreshIcon size={13} />
-                        <span>{loadingModels === role ? 'Loading...' : 'Load models'}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="field">
-                    <label>Temperature</label>
-                    <input
-                      type="number"
-                      step="0.1"
-                      min={0}
-                      max={2}
-                      value={cfg.temperature}
-                      onChange={(e) =>
-                        updateAgent(role, { temperature: Number(e.target.value) || 0 })
-                      }
-                    />
-                  </div>
-
-                  <div className="field">
-                    <label>Max Tokens</label>
-                    <input
-                      type="number"
-                      min={128}
-                      step={128}
-                      value={cfg.maxTokens}
-                      onChange={(e) =>
-                        updateAgent(role, { maxTokens: Number(e.target.value) || 1024 })
-                      }
-                    />
-                  </div>
-                </div>
-
-                <div className="grid-2">
-                  <div className="field" style={{ marginBottom: 0 }}>
-                    <label>Base URL</label>
-                    <div className="row gap-xs">
-                      <input
-                        style={{ flex: 1 }}
-                        type="text"
-                        value={cfg.baseUrl}
-                        placeholder={PROVIDER_URL_HINTS[cfg.provider]}
-                        onChange={(e) => updateAgent(role, { baseUrl: e.target.value })}
-                      />
-                      <button
-                        className="ghost-btn"
-                        type="button"
-                        onClick={() =>
-                          updateAgent(role, { baseUrl: PROVIDER_URL_HINTS[cfg.provider] })
-                        }
-                      >
-                        Hint
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="field" style={{ marginBottom: 0 }}>
-                    <label>API Key {cfg.provider === 'local' ? '(optional for local)' : ''}</label>
-                    <input
-                      type="password"
-                      value={cfg.apiKey}
-                      placeholder="Enter credential..."
-                      onChange={(e) => updateAgent(role, { apiKey: e.target.value })}
-                    />
-                  </div>
-                </div>
-              </motion.div>
-            );
-          })()}
-        </AnimatePresence>
       </div>
     </div>
   );

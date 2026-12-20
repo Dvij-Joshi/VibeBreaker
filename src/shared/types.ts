@@ -8,6 +8,8 @@ export type AgentRole =
 
 export type ProviderType = 'openai-compatible' | 'anthropic' | 'groq' | 'local';
 
+export type GatewayRoutingMode = 'pool' | 'prefer_entry' | 'pin_entry';
+
 export interface AgentLLMConfig {
   provider: ProviderType;
   baseUrl: string;
@@ -15,6 +17,136 @@ export interface AgentLLMConfig {
   model: string;
   temperature: number;
   maxTokens: number;
+}
+
+export interface GatewayPoolEntry {
+  id: string;
+  label: string;
+  provider: ProviderType;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  temperature: number;
+  maxTokens: number;
+  rpmLimit?: number;
+  tpmLimit?: number;
+  enabled: boolean;
+  priority: number;
+}
+
+export interface VirtualAgentRoute {
+  virtualKey: string;
+  mode: GatewayRoutingMode;
+  preferredEntryId?: string;
+  sameProviderOnly?: boolean;
+}
+
+export interface LLMGatewayConfig {
+  enabled: boolean;
+  pool: GatewayPoolEntry[];
+  virtualRoutes: Record<AgentRole, VirtualAgentRoute>;
+}
+
+export interface GatewayEntryHealth {
+  entryId: string;
+  status: 'ready' | 'cooldown' | 'auth_failed' | 'error';
+  cooldownUntil?: number;
+  requestsServed: number;
+  tokensServed: number;
+  windowRequestsUsed?: number;
+  windowTokensUsed?: number;
+  windowRpmCap?: number;
+  windowTpmCap?: number;
+  lastError?: string;
+  lastUsedAt?: string;
+}
+
+export type GatewayCallOutcome =
+  | 'ok'
+  | 'rate_limited'
+  | 'length_cutoff'
+  | 'auth_failed'
+  | 'error';
+
+export interface GatewayUsageEvent {
+  id: string;
+  timestamp: string;
+  runId?: string;
+  role: AgentRole;
+  virtualKey: string;
+  entryId?: string;
+  entryLabel: string;
+  provider: ProviderType;
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  latencyMs: number;
+  status: GatewayCallOutcome;
+  httpStatus?: number;
+  failoverAttempt: number;
+  error?: string;
+}
+
+export interface GatewayRoleBreakdown {
+  role: AgentRole;
+  virtualKey: string;
+  calls: number;
+  okCalls: number;
+  failoverCalls: number;
+  errorCalls: number;
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  avgLatencyMs: number;
+  tokenSharePct: number;
+}
+
+export interface GatewayEndpointBreakdown {
+  key: string;
+  entryId?: string;
+  label: string;
+  provider: ProviderType;
+  model: string;
+  calls: number;
+  okCalls: number;
+  rateLimitedCount: number;
+  lengthCutoffCount: number;
+  errorCount: number;
+  failoverRescues: number;
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  avgLatencyMs: number;
+  tokenSharePct: number;
+}
+
+export interface GatewayAnalyticsSummary {
+  totalCalls: number;
+  okCalls: number;
+  failedCalls: number;
+  failoverRescues: number;
+  rateLimitHits: number;
+  lengthCutoffs: number;
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+  byRole: GatewayRoleBreakdown[];
+  byEndpoint: GatewayEndpointBreakdown[];
+  insights: string[];
+}
+
+export interface GatewayTestResult {
+  entryId: string;
+  ok: boolean;
+  latencyMs: number;
+  message: string;
 }
 
 export interface ModelListResult {
@@ -42,6 +174,7 @@ export interface SafetyConfig {
 
 export interface AppSettings {
   groqLimits?: typeof DEFAULT_GROQ_LIMITS;
+  gateway?: LLMGatewayConfig;
   agents: Record<AgentRole, AgentLLMConfig>;
   safety: SafetyConfig;
 }
@@ -130,7 +263,7 @@ export interface AttackSurfaceForm {
   pageUrl: string;
   action: string;
   method: string;
-  inputs: Array<{ name: string; type: string }>;
+  inputs: Array<{ name: string; type: string; defaultValue?: string; placeholder?: string }>;
   observed: boolean;
   manifestSourced: boolean;
 }
@@ -524,6 +657,14 @@ export interface RunStartOptions {
   simulationContainerName?: string;
 }
 
+export interface AuthSessionContext {
+  cookieHeader?: string;
+  bearerToken?: string;
+  jwtPayload?: Record<string, unknown>;
+  email?: string;
+  loginPath?: string;
+}
+
 export interface ExecutorContext {
   runId: string;
   targetBaseUrl: string;
@@ -533,6 +674,8 @@ export interface ExecutorContext {
   emit: (event: Omit<MonitorEvent, 'id' | 'runId' | 'timestamp'>) => void;
   saveArtifact: (nameHint: string, content: string | Buffer, ext?: string) => Promise<string>;
   guardedFetch: (url: string, init?: RequestInit) => Promise<Response>;
+  authSession?: AuthSessionContext;
+  sampleValues?: Record<string, string>;
 }
 
 export interface Executor {

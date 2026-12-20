@@ -1,10 +1,21 @@
 import { createHash } from 'node:crypto';
 import {
+  isGatewayEntryReady,
+  isReasoningModel,
+  resolveAgentPoolCandidates,
+  VIRTUAL_AGENT_KEYS,
+} from '../shared/gateway.js';
+import {
   AgentLLMConfig,
   DEFAULT_GROQ_LIMITS,
   AgentRole,
   AppSettings,
   ConnectivityResult,
+  GatewayCallOutcome,
+  GatewayEntryHealth,
+  GatewayPoolEntry,
+  GatewayTestResult,
+  GatewayUsageEvent,
   ModelListResult,
   ProviderType,
 } from '../shared/types.js';
@@ -24,6 +35,7 @@ export interface LLMMessage {
 export interface CompleteOptions {
   jsonMode?: boolean;
   noInlineJsonFallback?: boolean;
+  skipReasoningEffort?: boolean;
 }
 
 class JsonModeRejectedError extends Error {
@@ -33,9 +45,34 @@ class JsonModeRejectedError extends Error {
   }
 }
 
+class ReasoningRejectedError extends Error {
+  constructor(detail: string) {
+    super(`Provider rejected reasoning_effort parameter: ${detail.slice(0, 240)}`);
+    this.name = 'ReasoningRejectedError';
+  }
+}
+
+class CompletionLengthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CompletionLengthError';
+  }
+}
+
+class HttpProviderError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string
+  ) {
+    super(message);
+    this.name = 'HttpProviderError';
+  }
+}
+
 export interface LLMClient {
   observeRequests?(signal: AbortSignal, listener: RequestObserver): void;
-  getPromptTokenBudget?(config: AgentLLMConfig): Promise<number | undefined>;
+  bindRunSettings?(signal: AbortSignal, settings: AppSettings, runId?: string): void;
+  getPromptTokenBudget?(config: AgentLLMConfig, role?: AgentRole, signal?: AbortSignal): Promise<number | undefined>;
   complete(
     role: AgentRole,
     config: AgentLLMConfig,
@@ -84,6 +121,13 @@ export function validateAgentConfig(role: AgentRole, config?: AgentLLMConfig): A
 
 export function assertAgentsConfigured(settings: AppSettings, requiredRoles: AgentRole[]): void {
   for (const role of requiredRoles) {
+    if (resolveAgentPoolCandidates(role, settings).length > 0) continue;
+    if (settings.gateway?.enabled !== false && (settings.gateway?.pool?.length ?? 0) > 0) {
+      throw new MissingAgentConfigError(
+        role,
+        'no enabled API entry in LLM Gateway (enable or add an API key in LLM Gateway)'
+      );
+    }
     validateAgentConfig(role, settings.agents[role]);
   }
 }
@@ -111,16 +155,23 @@ async function callOpenAICompatible(
 
   const useJsonFormat =
     Boolean(options?.jsonMode) && (config.provider === 'groq' || config.provider === 'openai-compatible');
+  const useReasoningEffort =
+    !options?.skipReasoningEffort &&
+    (config.provider === 'groq' || config.provider === 'openai-compatible') &&
+    isReasoningModel(config.model);
 
-  const sendReq = async (withJsonFormat: boolean) => {
+  const sendReq = async (withJsonFormat: boolean, withReasoningEffort: boolean) => {
     const payload: Record<string, unknown> = {
       model: config.model.trim(),
       temperature: config.temperature ?? 0.2,
-      max_tokens: config.maxTokens ?? 2048,
+      max_tokens: config.maxTokens ?? 4096,
       messages,
     };
     if (withJsonFormat) {
       payload.response_format = { type: 'json_object' };
+    }
+    if (withReasoningEffort) {
+      payload.reasoning_effort = 'low';
     }
     const res = await fetchImpl(endpoint, {
       method: 'POST',
@@ -132,20 +183,39 @@ async function callOpenAICompatible(
     return { res, text };
   };
 
-  let { res, text } = await sendReq(useJsonFormat);
+  let curJson = useJsonFormat;
+  let curReasoning = useReasoningEffort;
+  let { res, text } = await sendReq(curJson, curReasoning);
+
   if (
-    useJsonFormat &&
+    curReasoning &&
+    res.status === 400 &&
+    /reasoning_effort|reasoning\b|unrecognized|unknown/i.test(text)
+  ) {
+    if (options?.noInlineJsonFallback) {
+      throw new ReasoningRejectedError(text);
+    }
+    curReasoning = false;
+    ({ res, text } = await sendReq(curJson, false));
+  }
+
+  if (
+    curJson &&
     res.status === 400 &&
     /response_format|json_object|json_validate_failed|output_parse_failed|failed_generation/i.test(text)
   ) {
     if (options?.noInlineJsonFallback) {
       throw new JsonModeRejectedError(text);
     }
-    ({ res, text } = await sendReq(false));
+    curJson = false;
+    ({ res, text } = await sendReq(false, curReasoning));
   }
 
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status} from ${config.provider}: ${text.slice(0, 240)}`);
+    throw new HttpProviderError(
+      res.status,
+      `HTTP ${res.status} from ${config.provider}: ${text.slice(0, 240)}`
+    );
   }
   const parsed = JSON.parse(text) as {
     choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
@@ -153,10 +223,13 @@ async function callOpenAICompatible(
   const content = parsed.choices?.[0]?.message?.content;
   if (!content) {
     const reason = parsed.choices?.[0]?.finish_reason;
+    if (reason === 'length') {
+      throw new CompletionLengthError(
+        `${config.provider} used the completion token limit before producing an answer. Increase Max Tokens or choose another chat model.`
+      );
+    }
     throw new Error(
-      reason === 'length'
-        ? `${config.provider} used the completion token limit before producing an answer. Increase Max Tokens or choose another chat model.`
-        : `No text response from ${config.provider}/${config.model}${reason ? ` (finish reason: ${reason})` : ''}. Choose a text chat model.`
+      `No text response from ${config.provider}/${config.model}${reason ? ` (finish reason: ${reason})` : ''}. Choose a text chat model.`
     );
   }
   return content;
@@ -189,14 +262,17 @@ async function callAnthropic(
       model: config.model.trim(),
       system: systemText || undefined,
       temperature: config.temperature ?? 0.2,
-      max_tokens: config.maxTokens ?? 2048,
+      max_tokens: config.maxTokens ?? 4096,
       messages: userMessages,
     }),
   });
 
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status} from anthropic: ${text.slice(0, 240)}`);
+    throw new HttpProviderError(
+      res.status,
+      `HTTP ${res.status} from anthropic: ${text.slice(0, 240)}`
+    );
   }
   const parsed = JSON.parse(text) as {
     content?: Array<{ type?: string; text?: string }>;
@@ -241,31 +317,261 @@ function estimateTokens(text: string): number {
 type RequestObserver = (role: AgentRole, kind: 'model_request' | 'model_response',
   model: string, message: string, tokens?: number) => void;
 
+interface ResolvedCandidate {
+  entryId?: string;
+  label?: string;
+  config: AgentLLMConfig;
+  rpmLimit?: number;
+  tpmLimit?: number;
+}
+
+class CandidateFailoverError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CandidateFailoverError';
+  }
+}
+
 export class HttpLLMClient implements LLMClient {
   private readonly observers = new WeakMap<AbortSignal, RequestObserver>();
+  private readonly runSettings = new WeakMap<AbortSignal, AppSettings>();
+  private readonly runIds = new WeakMap<AbortSignal, string>();
+  private readonly usage = new Map<string, { at: number; tokens: number }[]>();
+  private readonly cooldown = new Map<string, number>();
+  private readonly disableJsonMode = new Set<string>();
+  private readonly disableReasoning = new Set<string>();
+  private readonly entryHealth = new Map<string, GatewayEntryHealth>();
+  private readonly entryWindowMeta = new Map<string, { bucketKey: string; rpmCap?: number; tpmCap?: number }>();
+  private readonly usageLog: GatewayUsageEvent[] = [];
+
+  constructor(
+    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly readLimits: () => Promise<typeof DEFAULT_GROQ_LIMITS | undefined> = async () =>
+      DEFAULT_GROQ_LIMITS,
+    private readonly readSettings?: () => Promise<AppSettings | undefined>,
+    private readonly onUsage?: (event: GatewayUsageEvent) => void
+  ) {}
 
   observeRequests(signal: AbortSignal, listener: RequestObserver) {
     this.observers.set(signal, listener);
   }
 
-  async getPromptTokenBudget(config: AgentLLMConfig): Promise<number | undefined> {
-    if (config.provider !== 'groq') return undefined;
-    const limits = (await this.readLimits()) ?? DEFAULT_GROQ_LIMITS;
-    const outputReserve = Math.min(
-      config.maxTokens ?? 2048,
-      Math.max(256, Math.floor(limits.tokensPerMinute * 0.25))
-    );
-    return Math.max(600, Math.floor((limits.tokensPerMinute - outputReserve) * 0.85));
+  bindRunSettings(signal: AbortSignal, settings: AppSettings, runId?: string) {
+    this.runSettings.set(signal, settings);
+    if (runId) this.runIds.set(signal, runId);
   }
-  private readonly usage = new Map<string, { at: number; tokens: number }[]>();
-  private readonly cooldown = new Map<string, number>();
-  private readonly disableJsonMode = new Set<string>();
 
-  constructor(
-    private readonly fetchImpl: typeof fetch = fetch,
-    private readonly readLimits: () => Promise<typeof DEFAULT_GROQ_LIMITS | undefined> = async () =>
-      DEFAULT_GROQ_LIMITS
-  ) {}
+  resetGatewayHealth(): void {
+    this.entryHealth.clear();
+    this.entryWindowMeta.clear();
+    this.cooldown.clear();
+    this.disableJsonMode.clear();
+    this.disableReasoning.clear();
+  }
+
+  getUsageHistory(): GatewayUsageEvent[] {
+    return [...this.usageLog];
+  }
+
+  clearUsageHistory(): void {
+    this.usageLog.length = 0;
+  }
+
+  getGatewayStatus(): GatewayEntryHealth[] {
+    const now = Date.now();
+    return [...this.entryHealth.values()].map((item) => {
+      const meta = this.entryWindowMeta.get(item.entryId);
+      const activeWindow = meta
+        ? (this.usage.get(meta.bucketKey) ?? []).filter((entry) => entry.at + 60_000 > now)
+        : [];
+      const windowRequestsUsed = meta ? activeWindow.length : undefined;
+      const windowTokensUsed = meta
+        ? activeWindow.reduce((sum, entry) => sum + entry.tokens, 0)
+        : undefined;
+      const cooled = item.status === 'cooldown' && (!item.cooldownUntil || item.cooldownUntil <= now);
+      return {
+        ...item,
+        status: cooled ? 'ready' : item.status,
+        ...(cooled ? { cooldownUntil: undefined } : {}),
+        ...(meta ? { windowRequestsUsed, windowTokensUsed, windowRpmCap: meta.rpmCap, windowTpmCap: meta.tpmCap } : {}),
+      };
+    });
+  }
+
+  private emitUsageEvent(ev: GatewayUsageEvent): void {
+    this.usageLog.push(ev);
+    if (this.usageLog.length > 500) {
+      this.usageLog.splice(0, this.usageLog.length - 500);
+    }
+    try {
+      this.onUsage?.(ev);
+    } catch {
+      // Usage listener failure must never break model completion
+    }
+  }
+
+  private bucketKeyFor(config: AgentLLMConfig): string {
+    const model = config.model.trim();
+    const keyHash = createHash('sha256')
+      .update(`${config.baseUrl.trim()}|${config.apiKey.trim()}`)
+      .digest('hex')
+      .slice(0, 12);
+    return `${keyHash}:${model}`;
+  }
+
+  private recordEntryHealth(
+    entryId: string | undefined,
+    patch: Partial<GatewayEntryHealth>,
+    addTokens?: number
+  ): void {
+    if (!entryId) return;
+    const prev = this.entryHealth.get(entryId) ?? {
+      entryId,
+      status: 'ready' as const,
+      requestsServed: 0,
+      tokensServed: 0,
+    };
+    this.entryHealth.set(entryId, {
+      ...prev,
+      ...patch,
+      requestsServed: prev.requestsServed + (patch.lastUsedAt ? 1 : 0),
+      tokensServed: prev.tokensServed + (addTokens ?? 0),
+    });
+  }
+
+  private async resolveCandidates(
+    role: AgentRole,
+    rawConfig: AgentLLMConfig,
+    signal?: AbortSignal
+  ): Promise<ResolvedCandidate[]> {
+    const settings = (signal && this.runSettings.get(signal)) ?? (await this.readSettings?.());
+    const pool = resolveAgentPoolCandidates(role, settings);
+    if (pool.length > 0) {
+      return pool.map((entry) => ({
+        entryId: entry.id,
+        label: entry.label,
+        rpmLimit: entry.rpmLimit,
+        tpmLimit: entry.tpmLimit,
+        config: {
+          provider: entry.provider,
+          baseUrl: entry.baseUrl,
+          apiKey: entry.apiKey,
+          model: entry.model,
+          temperature: entry.temperature,
+          maxTokens: entry.maxTokens,
+        },
+      }));
+    }
+    if (settings?.gateway?.enabled !== false && (settings?.gateway?.pool?.length ?? 0) > 0) {
+      throw new MissingAgentConfigError(
+        role,
+        'no enabled healthy API entry matched in LLM Gateway'
+      );
+    }
+    return [{ config: validateAgentConfig(role, rawConfig) }];
+  }
+
+  private hasRateBucket(cand: ResolvedCandidate): boolean {
+    return cand.config.provider === 'groq' || Boolean(cand.rpmLimit || cand.tpmLimit);
+  }
+
+  private async getLimitsForCandidate(cand: ResolvedCandidate) {
+    const globalGroq = (await this.readLimits()) ?? DEFAULT_GROQ_LIMITS;
+    return {
+      requestsPerMinute: cand.rpmLimit ?? globalGroq.requestsPerMinute,
+      tokensPerMinute: cand.tpmLimit ?? globalGroq.tokensPerMinute,
+    };
+  }
+
+  private orderCandidates(candidates: ResolvedCandidate[], estimatedInputTokens: number): ResolvedCandidate[] {
+    if (candidates.length <= 1) return candidates;
+    const now = Date.now();
+    const healthy: ResolvedCandidate[] = [];
+    const saturated: ResolvedCandidate[] = [];
+    const cooling: ResolvedCandidate[] = [];
+
+    for (const cand of candidates) {
+      const h = cand.entryId ? this.entryHealth.get(cand.entryId) : undefined;
+      if (h?.status === 'auth_failed') continue;
+      const bucket = this.bucketKeyFor(cand.config);
+      const retryAt = Math.max(this.cooldown.get(bucket) ?? 0, h?.cooldownUntil ?? 0);
+      if (retryAt > now) {
+        cooling.push(cand);
+        continue;
+      }
+      if (cand.config.provider === 'groq') {
+        const records = (this.usage.get(bucket) ?? []).filter((e) => e.at + 60_000 > now);
+        const usedTokens = records.reduce((sum, e) => sum + e.tokens, 0);
+        const tpmCap = cand.tpmLimit ?? DEFAULT_GROQ_LIMITS.tokensPerMinute;
+        const rpmCap = cand.rpmLimit ?? DEFAULT_GROQ_LIMITS.requestsPerMinute;
+        if (records.length >= rpmCap || usedTokens + estimatedInputTokens + 256 > tpmCap) {
+          saturated.push(cand);
+          continue;
+        }
+      }
+      healthy.push(cand);
+    }
+
+    cooling.sort((a, b) => {
+      const ta = Math.max(
+        this.cooldown.get(this.bucketKeyFor(a.config)) ?? 0,
+        (a.entryId && this.entryHealth.get(a.entryId)?.cooldownUntil) || 0
+      );
+      const tb = Math.max(
+        this.cooldown.get(this.bucketKeyFor(b.config)) ?? 0,
+        (b.entryId && this.entryHealth.get(b.entryId)?.cooldownUntil) || 0
+      );
+      return ta - tb;
+    });
+
+    const ordered = [...healthy, ...saturated, ...cooling];
+    return ordered.length > 0 ? ordered : candidates;
+  }
+
+  async getPromptTokenBudget(
+    config: AgentLLMConfig,
+    role?: AgentRole,
+    signal?: AbortSignal
+  ): Promise<number | undefined> {
+    let activeConfig = config;
+    let tpmCap: number | undefined;
+    if (role) {
+      const settings = (signal && this.runSettings.get(signal)) ?? (await this.readSettings?.());
+      const pool = resolveAgentPoolCandidates(role, settings);
+      if (pool.length > 0) {
+        const ordered = this.orderCandidates(
+          pool.map((e) => ({
+            entryId: e.id,
+            label: e.label,
+            rpmLimit: e.rpmLimit,
+            tpmLimit: e.tpmLimit,
+            config: {
+              provider: e.provider,
+              baseUrl: e.baseUrl,
+              apiKey: e.apiKey,
+              model: e.model,
+              temperature: e.temperature,
+              maxTokens: e.maxTokens,
+            },
+          })),
+          600
+        );
+        const top = ordered[0];
+        if (top) {
+          activeConfig = top.config;
+          tpmCap = top.tpmLimit;
+        }
+      }
+    }
+    if (activeConfig.provider !== 'groq' && !tpmCap) return undefined;
+    const limits = (await this.readLimits()) ?? DEFAULT_GROQ_LIMITS;
+    const tpm = tpmCap ?? limits.tokensPerMinute;
+    const outputReserve = Math.min(
+      activeConfig.maxTokens ?? 4096,
+      Math.max(256, Math.floor(tpm * 0.25))
+    );
+    return Math.max(600, Math.floor((tpm - outputReserve) * 0.85));
+  }
 
   async complete(
     role: AgentRole,
@@ -274,117 +580,287 @@ export class HttpLLMClient implements LLMClient {
     signal?: AbortSignal,
     options?: CompleteOptions
   ): Promise<string> {
-    const config = validateAgentConfig(role, rawConfig);
+    const settings = (signal && this.runSettings.get(signal)) ?? (await this.readSettings?.());
+    const virtualKey = settings?.gateway?.virtualRoutes?.[role]?.virtualKey || VIRTUAL_AGENT_KEYS[role];
+    const runId = signal ? this.runIds.get(signal) : undefined;
+    const candidates = await this.resolveCandidates(role, rawConfig, signal);
+    const inputEstimate = estimateTokens(JSON.stringify(messages));
+    const ordered = this.orderCandidates(candidates, inputEstimate);
+    let lastError: unknown;
+
+    for (let i = 0; i < ordered.length; i++) {
+      signal?.throwIfAborted();
+      const cand = ordered[i];
+      const hasFallback = i < ordered.length - 1;
+      try {
+        return await this.completeCandidate(
+          role,
+          cand,
+          messages,
+          signal,
+          options,
+          hasFallback,
+          i,
+          virtualKey,
+          runId
+        );
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        lastError = err;
+        if (hasFallback) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastError instanceof Error ? lastError : new Error('All LLM Gateway endpoints failed.');
+  }
+
+  private async completeCandidate(
+    role: AgentRole,
+    cand: ResolvedCandidate,
+    messages: LLMMessage[],
+    signal: AbortSignal | undefined,
+    options: CompleteOptions | undefined,
+    hasFallback: boolean,
+    failoverAttempt: number,
+    virtualKey: string,
+    runId?: string
+  ): Promise<string> {
+    const config = validateAgentConfig(role, cand.config);
     const driver = PROVIDER_DRIVERS[config.provider];
     if (!driver) {
       throw new MissingAgentConfigError(role, `unsupported provider "${config.provider}"`);
     }
+
+    const attemptStartedAt = Date.now();
     const observe = signal && this.observers.get(signal);
-    const modelLabel = `${config.provider}/${config.model}`;
-    const send: typeof fetch = observe ? async (url, init) => {
-      observe(role, 'model_request', modelLabel, 'Sent model request');
+    const modelLabel = cand.label
+      ? `${cand.label} · ${config.provider}/${config.model}`
+      : `${config.provider}/${config.model}`;
+    const viaSuffix = cand.label ? ` via ${cand.label}` : '';
+    const inputReserve = estimateTokens(JSON.stringify(messages));
+    let metrics = {
+      promptTokens: inputReserve,
+      completionTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: inputReserve,
+      httpStatus: undefined as number | undefined,
+    };
+
+    const recordAttempt = (status: GatewayCallOutcome, errorMsg?: string) => {
+      this.emitUsageEvent({
+        id: `gwu_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: new Date().toISOString(),
+        ...(runId ? { runId } : {}),
+        role,
+        virtualKey,
+        ...(cand.entryId ? { entryId: cand.entryId } : {}),
+        entryLabel: cand.label || `${config.provider}/${config.model}`,
+        provider: config.provider,
+        model: config.model.trim(),
+        promptTokens: metrics.promptTokens,
+        completionTokens: metrics.completionTokens,
+        reasoningTokens: metrics.reasoningTokens,
+        totalTokens: metrics.totalTokens,
+        latencyMs: Math.max(0, Date.now() - attemptStartedAt),
+        status,
+        ...(metrics.httpStatus !== undefined ? { httpStatus: metrics.httpStatus } : {}),
+        failoverAttempt,
+        ...(errorMsg ? { error: errorMsg.slice(0, 240) } : {}),
+      });
+    };
+
+    const send: typeof fetch = async (url, init) => {
+      observe?.(role, 'model_request', modelLabel, `Sent model request${viaSuffix}`);
       let response: Response;
       try {
         response = await this.fetchImpl(url, init);
       } catch (err) {
-        observe(role, 'model_response', modelLabel, 'Request ended without a response');
+        observe?.(role, 'model_response', modelLabel, `Request ended without a response${viaSuffix}`);
         throw err;
       }
-      const usage = response.ok ? (await response.clone().json().catch(() => null))?.usage : undefined;
-      const total = usage?.total_tokens ?? (usage?.input_tokens + usage?.output_tokens +
-        (usage?.cache_creation_input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0));
-      observe(role, 'model_response', modelLabel, `HTTP ${response.status}`,
-        Number.isSafeInteger(total) && total >= 0 ? total : undefined);
-      return response;
-    } : this.fetchImpl;
-    if (config.provider !== 'groq') return driver(config, messages, send, signal, options);
+      metrics.httpStatus = response.status;
+      const body = await response.clone().json().catch(() => null);
+      const usage = body?.usage;
+      const promptTok = Number(usage?.prompt_tokens ?? usage?.input_tokens);
+      const completionTok = Number(usage?.completion_tokens ?? usage?.output_tokens);
+      const reasonTok = Number(
+        usage?.completion_tokens_details?.reasoning_tokens ?? usage?.reasoning_tokens ?? 0
+      );
+      const totalTok = Number(
+        usage?.total_tokens ??
+          (Number.isFinite(promptTok) && Number.isFinite(completionTok)
+            ? promptTok +
+              completionTok +
+              (Number(usage?.cache_creation_input_tokens ?? 0) || 0) +
+              (Number(usage?.cache_read_input_tokens ?? 0) || 0)
+            : NaN)
+      );
+      if (Number.isFinite(promptTok) && promptTok >= 0) metrics.promptTokens = Math.round(promptTok);
+      if (Number.isFinite(completionTok) && completionTok >= 0) {
+        metrics.completionTokens = Math.round(completionTok);
+      }
+      if (Number.isFinite(reasonTok) && reasonTok > 0) metrics.reasoningTokens = Math.round(reasonTok);
+      if (Number.isFinite(totalTok) && totalTok > 0) {
+        metrics.totalTokens = Math.round(totalTok);
+      } else {
+        metrics.totalTokens = metrics.promptTokens + metrics.completionTokens;
+      }
 
-    const limits = (await this.readLimits()) ?? DEFAULT_GROQ_LIMITS;
-    if (![limits.requestsPerMinute, limits.tokensPerMinute].every((n) => Number.isSafeInteger(n) && n > 0)) {
+      observe?.(
+        role,
+        'model_response',
+        modelLabel,
+        `HTTP ${response.status}${viaSuffix}`,
+        Number.isSafeInteger(metrics.totalTokens) && metrics.totalTokens > 0 ? metrics.totalTokens : undefined
+      );
+      return response;
+    };
+
+    const bucketKey = this.bucketKeyFor(config);
+    const useRateBucket = this.hasRateBucket(cand);
+    const limits = useRateBucket ? await this.getLimitsForCandidate(cand) : DEFAULT_GROQ_LIMITS;
+    if (cand.entryId && useRateBucket) {
+      this.entryWindowMeta.set(cand.entryId, {
+        bucketKey,
+        rpmCap: limits.requestsPerMinute,
+        tpmCap: limits.tokensPerMinute,
+      });
+    }
+    if (
+      useRateBucket &&
+      ![limits.requestsPerMinute, limits.tokensPerMinute].every((n) => Number.isSafeInteger(n) && n > 0)
+    ) {
       throw new Error('Set positive whole numbers for the Groq usage limits in Settings.');
     }
 
-    const model = config.model.trim();
-    const keyHash = createHash('sha256').update(config.apiKey.trim()).digest('hex').slice(0, 12);
-    const bucketKey = `${keyHash}:${model}`;
-
-    const inputReserve = estimateTokens(JSON.stringify(messages));
-    const requestedOutput = config.maxTokens ?? 2048;
-    const remaining = limits.tokensPerMinute - inputReserve;
-    if (remaining < Math.min(128, requestedOutput)) {
-      throw new Error(
-        `Local Groq budget for ${role}: prompt estimate (~${inputReserve} tokens) leaves insufficient room under ${limits.tokensPerMinute} tokensPerMinute. Increase Tokens per minute in Settings.`
-      );
+    const baseRequested = config.maxTokens ?? 4096;
+    const requestedOutput = isReasoningModel(config.model)
+      ? Math.max(baseRequested, 4096)
+      : baseRequested;
+    const remaining = useRateBucket ? limits.tokensPerMinute - inputReserve : requestedOutput;
+    if (useRateBucket && remaining < Math.min(128, requestedOutput)) {
+      const msg = `Local Groq budget for ${role}: prompt estimate (~${inputReserve} tokens) leaves insufficient room under ${limits.tokensPerMinute} tokensPerMinute. Increase Tokens per minute in Settings.`;
+      this.recordEntryHealth(cand.entryId, {
+        status: 'cooldown',
+        cooldownUntil: Date.now() + 20_000,
+        lastError: msg,
+      });
+      recordAttempt('rate_limited', msg);
+      if (hasFallback) throw new CandidateFailoverError(msg);
+      throw new Error(msg);
     }
 
-    const maxTokens = Math.min(requestedOutput, remaining);
-    const outputReserve = Math.min(maxTokens, Math.max(256, Math.floor(limits.tokensPerMinute * 0.25)));
-    const reserveTokens = Math.min(limits.tokensPerMinute, inputReserve + outputReserve);
+    let effectiveMaxTokens = useRateBucket ? Math.min(requestedOutput, remaining) : requestedOutput;
+    const outputReserve = useRateBucket
+      ? Math.min(effectiveMaxTokens, Math.max(256, Math.floor(limits.tokensPerMinute * 0.25)))
+      : 0;
+    const reserveTokens = useRateBucket
+      ? Math.min(limits.tokensPerMinute, inputReserve + outputReserve)
+      : 0;
 
     const max429Retries = 4;
     const maxPacingWaits = 12;
     let upstream429Retries = 0;
     let pacingWaits = 0;
     let jsonFallbackUsed = false;
+    let reasoningFallbackUsed = false;
+    let lengthRetryUsed = false;
 
     while (true) {
       signal?.throwIfAborted();
-      const now = Date.now();
-      const retryAt = this.cooldown.get(bucketKey) ?? 0;
-      if (retryAt > now) {
-        const waitMs = retryAt - now;
-        if (waitMs > 65_000) {
-          throw new Error(`Groq requested a cooldown. Try again in ${Math.ceil(waitMs / 1000)} seconds.`);
+      if (useRateBucket) {
+        const now = Date.now();
+        const retryAt = this.cooldown.get(bucketKey) ?? 0;
+        if (retryAt > now) {
+          const waitMs = retryAt - now;
+          if (hasFallback) {
+            recordAttempt('rate_limited', `${cand.label ?? config.model} cooling down`);
+            throw new CandidateFailoverError(`${cand.label ?? config.model} cooling down`);
+          }
+          if (waitMs > 65_000) {
+            const msg = `Groq requested a cooldown. Try again in ${Math.ceil(waitMs / 1000)} seconds.`;
+            recordAttempt('rate_limited', msg);
+            throw new Error(msg);
+          }
+          if (pacingWaits >= maxPacingWaits) {
+            const msg = `Shared Groq limit for ${config.model} exceeded after waiting. Increase Tokens per minute in Settings.`;
+            recordAttempt('rate_limited', msg);
+            throw new Error(msg);
+          }
+          pacingWaits += 1;
+          await sleepWithSignal(waitMs + 100, signal);
+          continue;
         }
-        if (pacingWaits >= maxPacingWaits) {
-          throw new Error(
-            `Shared Groq limit for ${model} exceeded after waiting. Increase Tokens per minute in Settings.`
-          );
+
+        const records = (this.usage.get(bucketKey) ?? []).filter((entry) => entry.at + 60_000 > Date.now());
+        let reserved = records.reduce((total, entry) => total + entry.tokens, 0);
+        let expired = 0;
+        while (
+          records.length - expired >= limits.requestsPerMinute ||
+          reserved + reserveTokens > limits.tokensPerMinute
+        ) {
+          reserved -= records[expired++].tokens;
         }
-        pacingWaits += 1;
-        await sleepWithSignal(waitMs + 100, signal);
-        continue;
+        if (expired > 0) {
+          if (hasFallback) {
+            recordAttempt('rate_limited', `${cand.label ?? config.model} rate window saturated`);
+            throw new CandidateFailoverError(`${cand.label ?? config.model} rate window saturated`);
+          }
+          if (pacingWaits >= maxPacingWaits) {
+            const msg = `Shared Groq limit for ${config.model} exceeded after retries. Increase Tokens per minute in Settings.`;
+            recordAttempt('rate_limited', msg);
+            throw new Error(msg);
+          }
+          pacingWaits += 1;
+          const waitMs = Math.max(250, records[expired - 1].at + 60_050 - Date.now());
+          this.usage.set(bucketKey, records);
+          await sleepWithSignal(waitMs, signal);
+          continue;
+        }
       }
 
-      const records = (this.usage.get(bucketKey) ?? []).filter((entry) => entry.at + 60_000 > Date.now());
-      let reserved = records.reduce((total, entry) => total + entry.tokens, 0);
-      let expired = 0;
-      while (records.length - expired >= limits.requestsPerMinute || reserved + reserveTokens > limits.tokensPerMinute) {
-        reserved -= records[expired++].tokens;
-      }
-      if (expired > 0) {
-        if (pacingWaits >= maxPacingWaits) {
-          throw new Error(
-            `Shared Groq limit for ${model} exceeded after retries. Increase Tokens per minute in Settings.`
-          );
-        }
-        pacingWaits += 1;
-        const waitMs = Math.max(250, records[expired - 1].at + 60_050 - Date.now());
-        this.usage.set(bucketKey, records);
-        await sleepWithSignal(waitMs, signal);
-        continue;
-      }
-
+      const records = useRateBucket
+        ? (this.usage.get(bucketKey) ?? []).filter((entry) => entry.at + 60_000 > Date.now())
+        : [];
       const reservation = { at: Date.now(), tokens: reserveTokens };
-      records.push(reservation);
-      this.usage.set(bucketKey, records);
+      if (useRateBucket) {
+        records.push(reservation);
+        this.usage.set(bucketKey, records);
+      }
 
       const useJsonForAttempt = Boolean(options?.jsonMode) && !this.disableJsonMode.has(bucketKey);
+      const skipReasoning = Boolean(options?.skipReasoningEffort) || this.disableReasoning.has(bucketKey);
 
       try {
         const reply = await driver(
-          { ...config, maxTokens },
+          { ...config, maxTokens: effectiveMaxTokens },
           messages,
           async (url, init) => {
             const response = await send(url, init);
             if (response.status === 429) {
               const seconds = Math.min(65, Math.max(1, Number(response.headers.get('retry-after')) || 15));
-              this.cooldown.set(bucketKey, Math.max(this.cooldown.get(bucketKey) ?? 0, Date.now() + seconds * 1000));
+              this.cooldown.set(
+                bucketKey,
+                Math.max(this.cooldown.get(bucketKey) ?? 0, Date.now() + seconds * 1000)
+              );
+              this.recordEntryHealth(cand.entryId, {
+                status: 'cooldown',
+                cooldownUntil: Date.now() + seconds * 1000,
+                lastError: `HTTP 429 (retry in ${seconds}s)`,
+              });
               throw new Error(`GROQ_429:${seconds}`);
             }
             if (response.status === 400 && useJsonForAttempt) {
               const preview = await response.clone().text().catch(() => '');
-              if (/response_format|json_object|json_validate_failed|output_parse_failed|failed_generation/i.test(preview)) {
+              if (
+                useRateBucket &&
+                /response_format|json_object|json_validate_failed|output_parse_failed|failed_generation/i.test(
+                  preview
+                )
+              ) {
                 this.disableJsonMode.add(bucketKey);
                 let parsed400: { usage?: { total_tokens?: number } } | null = null;
                 try {
@@ -402,34 +878,135 @@ export class HttpLLMClient implements LLMClient {
             if (response.ok) {
               const body = await response.clone().json().catch(() => null);
               const actual = body?.usage?.total_tokens;
-              if (Number.isSafeInteger(actual) && actual > 0) reservation.tokens = actual;
+              if (useRateBucket && Number.isSafeInteger(actual) && actual > 0) reservation.tokens = actual;
             }
             return response;
           },
           signal,
-          { ...options, jsonMode: useJsonForAttempt, noInlineJsonFallback: true }
+          {
+            ...options,
+            jsonMode: useJsonForAttempt,
+            noInlineJsonFallback: true,
+            skipReasoningEffort: skipReasoning,
+          }
         );
+        this.recordEntryHealth(
+          cand.entryId,
+          { status: 'ready', cooldownUntil: undefined, lastError: undefined, lastUsedAt: new Date().toISOString() },
+          metrics.totalTokens || inputReserve
+        );
+        recordAttempt('ok');
         return reply;
       } catch (err) {
+        if (err instanceof ReasoningRejectedError && !reasoningFallbackUsed) {
+          this.disableReasoning.add(bucketKey);
+          reasoningFallbackUsed = true;
+          continue;
+        }
         if (err instanceof JsonModeRejectedError && !jsonFallbackUsed) {
           this.disableJsonMode.add(bucketKey);
           jsonFallbackUsed = true;
           continue;
         }
+        if (err instanceof CompletionLengthError) {
+          const bumpedMax = useRateBucket ? Math.min(4096, remaining) : Math.max(effectiveMaxTokens * 2, 4096);
+          if (!lengthRetryUsed && bumpedMax > effectiveMaxTokens) {
+            effectiveMaxTokens = bumpedMax;
+            lengthRetryUsed = true;
+            continue;
+          }
+          this.recordEntryHealth(cand.entryId, {
+            status: 'cooldown',
+            cooldownUntil: Date.now() + 20_000,
+            lastError: err.message,
+          });
+          recordAttempt('length_cutoff', err.message);
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.startsWith('GROQ_429:')) {
-          const list = this.usage.get(bucketKey) ?? [];
-          this.usage.set(bucketKey, list.filter((r) => r !== reservation));
+          if (useRateBucket) {
+            const list = this.usage.get(bucketKey) ?? [];
+            this.usage.set(bucketKey, list.filter((r) => r !== reservation));
+          }
           const sec = Number(msg.slice('GROQ_429:'.length)) || 15;
+          if (hasFallback) {
+            recordAttempt('rate_limited', `HTTP 429 from ${config.provider}/${config.model}`);
+            throw new CandidateFailoverError(`HTTP 429 from ${config.provider}/${config.model}`);
+          }
           upstream429Retries += 1;
           if (upstream429Retries <= max429Retries) {
             await sleepWithSignal(sec * 1000 + 100, signal);
             continue;
           }
-          throw new Error(`Groq rate limit reached after retries. Try again in ${Math.ceil(sec)} seconds.`);
+          const rateMsg = `Groq rate limit reached after retries. Try again in ${Math.ceil(sec)} seconds.`;
+          recordAttempt('rate_limited', rateMsg);
+          throw new Error(rateMsg);
+        }
+        if (err instanceof HttpProviderError && (err.statusCode === 401 || err.statusCode === 403)) {
+          this.recordEntryHealth(cand.entryId, {
+            status: 'auth_failed',
+            cooldownUntil: undefined,
+            lastError: msg,
+          });
+          recordAttempt('auth_failed', msg);
+        } else {
+          this.recordEntryHealth(cand.entryId, {
+            status: 'error',
+            cooldownUntil: Date.now() + 10_000,
+            lastError: msg,
+          });
+          recordAttempt('error', msg);
         }
         throw err;
       }
+    }
+  }
+
+  async testPoolEntry(entry: GatewayPoolEntry): Promise<GatewayTestResult> {
+    const started = Date.now();
+    try {
+      const cfg: AgentLLMConfig = {
+        provider: entry.provider,
+        baseUrl: entry.baseUrl,
+        apiKey: entry.apiKey,
+        model: entry.model,
+        temperature: entry.temperature,
+        maxTokens: Math.max(entry.maxTokens || 0, 512),
+      };
+      const valid = validateAgentConfig('recon', cfg);
+      const driver = PROVIDER_DRIVERS[valid.provider];
+      const reply = await driver(
+        { ...valid, temperature: 0 },
+        [{ role: 'user', content: 'Reply with OK.' }],
+        this.fetchImpl,
+        AbortSignal.timeout(15_000),
+        { skipReasoningEffort: !isReasoningModel(valid.model) }
+      );
+      this.recordEntryHealth(entry.id, {
+        status: 'ready',
+        cooldownUntil: undefined,
+        lastError: undefined,
+        lastUsedAt: new Date().toISOString(),
+      });
+      return {
+        entryId: entry.id,
+        ok: true,
+        latencyMs: Date.now() - started,
+        message: `Connected (${valid.provider}/${valid.model}): "${reply.trim().slice(0, 40)}"`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.recordEntryHealth(entry.id, {
+        status: err instanceof HttpProviderError && (err.statusCode === 401 || err.statusCode === 403) ? 'auth_failed' : 'error',
+        lastError: msg,
+      });
+      return {
+        entryId: entry.id,
+        ok: false,
+        latencyMs: Date.now() - started,
+        message: msg,
+      };
     }
   }
 
@@ -437,10 +1014,11 @@ export class HttpLLMClient implements LLMClient {
     const started = Date.now();
     try {
       const config = validateAgentConfig(role, rawConfig);
-      const reply = await this.complete(
-        role,
+      const driver = PROVIDER_DRIVERS[config.provider];
+      const reply = await driver(
         { ...config, maxTokens: Math.max(config.maxTokens || 0, 512), temperature: 0 },
         [{ role: 'user', content: 'Reply with OK.' }],
+        this.fetchImpl,
         AbortSignal.timeout(15_000)
       );
       return {

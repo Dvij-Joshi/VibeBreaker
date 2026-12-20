@@ -54,6 +54,12 @@ def build_locustfile_source(payload: dict) -> str:
     use_proxy = parsed_target.scheme.lower() == "http" and isinstance(payload.get("proxyHosts"), dict)
     proxy_hosts = payload.get("proxyHosts") or {}
     personas = payload.get("personas") or []
+    raw_auth = payload.get("authHeaders") or {}
+    auth_headers = (
+        {str(k): str(v) for k, v in raw_auth.items() if str(k).strip() and str(v).strip()}
+        if isinstance(raw_auth, dict)
+        else {}
+    )
 
     lines = [
         "import json",
@@ -94,7 +100,10 @@ def build_locustfile_source(payload: dict) -> str:
         lines.append("")
         lines.append("    @task")
         lines.append("    def run_journey(self):")
-        hdr_expr = json.dumps({"Host": orig_host_header}) if pass_host_header else "{}"
+        base_hdrs = dict(auth_headers)
+        if pass_host_header:
+            base_hdrs["Host"] = orig_host_header
+        hdr_expr = json.dumps(base_hdrs)
         for step in safe_steps:
             label = f"[{pname}] {step['method']} {step['path']}"
             path_lit = json.dumps(step["path"])
@@ -105,11 +114,35 @@ def build_locustfile_source(payload: dict) -> str:
                     f"        hdrs = dict({hdr_expr}); hdrs['Content-Type'] = 'application/json'"
                 )
                 lines.append(
-                    f"        self.client.post({path_lit}, data=json.dumps({body_lit}), headers=hdrs, name={label_lit})"
+                    f"        with self.client.post({path_lit}, data=json.dumps({body_lit}), headers=hdrs, name={label_lit}, catch_response=True) as resp:"
+                )
+                lines.append(
+                    "            if resp.status_code >= 500 or resp.status_code in (401, 403, 404, 405):"
+                )
+                lines.append(
+                    "                resp.failure(f'HTTP {resp.status_code}')"
+                )
+                lines.append(
+                    "            elif resp.status_code in (400, 409, 422, 429):"
+                )
+                lines.append(
+                    "                resp.success()"
                 )
             else:
                 lines.append(
-                    f"        self.client.get({path_lit}, headers={hdr_expr}, name={label_lit})"
+                    f"        with self.client.get({path_lit}, headers={hdr_expr}, name={label_lit}, catch_response=True) as resp:"
+                )
+                lines.append(
+                    "            if resp.status_code == 429:"
+                )
+                lines.append(
+                    "                resp.success()"
+                )
+                lines.append(
+                    "            elif resp.status_code >= 400:"
+                )
+                lines.append(
+                    "                resp.failure(f'HTTP {resp.status_code}')"
                 )
         lines.append("")
 

@@ -1517,7 +1517,8 @@ table tr:last-child td {
 }
 
 .bench-table-wrap {
-  overflow-x: auto;
+  max-height: 310px;
+  overflow: auto;
 }
 
 .bench-table {
@@ -1535,6 +1536,10 @@ table tr:last-child td {
 }
 
 .bench-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--paper-soft);
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -3172,7 +3177,8 @@ table tr:last-child td {
 }
 
 .bench-table-wrap {
-  overflow-x: auto;
+  max-height: 310px;
+  overflow: auto;
 }
 
 .bench-table {
@@ -3190,6 +3196,10 @@ table tr:last-child td {
 }
 
 .bench-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--paper-soft);
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.04em;

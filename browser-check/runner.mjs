@@ -776,6 +776,53 @@ async function runAuditJob(jobId, payload) {
             pushLog('error', 'Client promo discount tamper succeeded', msg);
           }
         }
+
+        // Hidden / client-supplied numeric form field tampering (e.g. negative fee/price/discount)
+        const hiddenTamperResults = await page.evaluate(async () => {
+          const out = [];
+          for (const form of document.querySelectorAll('form')) {
+            const method = (form.getAttribute('method') || 'GET').toUpperCase();
+            if (method !== 'POST') continue;
+            const action = form.getAttribute('action') || '';
+            if (!action) continue;
+            const hiddenInputs = [...form.querySelectorAll('input[type="hidden"][name]')];
+            const numericHidden = hiddenInputs.find((inp) => {
+              const n = inp.getAttribute('name') || '';
+              const val = inp.getAttribute('value') ?? '';
+              return /fee|price|total|amount|discount|shipping|qty|quantity|credit/i.test(n) || /^-?\d+(\.\d+)?$/.test(val.trim());
+            });
+            if (!numericHidden) continue;
+
+            const body = {};
+            for (const el of form.querySelectorAll('input[name], textarea[name], select[name]')) {
+              const name = el.getAttribute('name');
+              if (!name) continue;
+              body[name] = el.value || el.getAttribute('value') || 'probe';
+            }
+            const fieldName = numericHidden.getAttribute('name');
+            numericHidden.value = '-50';
+            body[fieldName] = -50;
+            try {
+              const r = await fetch(action, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              });
+              const text = await r.text();
+              if (r.status >= 200 && r.status < 300) {
+                out.push({ action, fieldName, status: r.status, preview: text.slice(0, 140) });
+              }
+            } catch {
+              // ignore fetch failure
+            }
+          }
+          return out;
+        });
+        for (const ht of hiddenTamperResults) {
+          const msg = `Hidden/client form field tamper accepted (${ht.fieldName}=-50 -> HTTP ${ht.status}) on ${ht.action}`;
+          findings.push(msg);
+          pushLog('error', 'Hidden form input tampering accepted', msg);
+        }
       }
 
       if (/csp|header|security/i.test(`${testCase.target} ${testCase.hypothesis}`)) {
@@ -1304,6 +1351,7 @@ async function runSlowUxJob(jobId, payload) {
 
     const navStart = Date.now();
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {});
     await delay(500);
     if (aborted) return;
 
@@ -1317,22 +1365,47 @@ async function runSlowUxJob(jobId, payload) {
         : { dcl: 0, load: 0 };
     }).catch(() => ({ dcl: Date.now() - navStart, load: 0 }));
 
-    // Double-click safe benign action button (add/cart/submit/check, never delete/logout) to test Slow-3G double-submit guard
-    const targetBtnIndex = await page.evaluate(() => {
+    // If a prefilled demo login form exists, sign in first so authenticated cart/checkout buttons fire real POSTs
+    await page.evaluate(async () => {
+      const loginForm = document.querySelector('form:has(input[type="password"])');
+      if (!loginForm) return;
+      const emailEl = loginForm.querySelector('input[type="email"], input[name*="email" i], input[name*="user" i]');
+      const passEl = loginForm.querySelector('input[type="password"]');
+      const btn = loginForm.querySelector('button[type="submit"]');
+      if (emailEl?.value && passEl?.value && btn && !btn.disabled) {
+        btn.click();
+      }
+    }).catch(() => {});
+    await delay(600);
+    // Clear pre-UX login/setup POSTs before running rapid double-click probes
+    postTimestamps.clear();
+
+    // Double-click up to 2 safe mutation buttons (never search/GET/filter/delete/logout/login) under Slow-3G
+    const actionBtnIndices = await page.evaluate(() => {
       const btns = [...document.querySelectorAll('button, input[type="submit"]')];
+      const candidates = [];
       for (let i = 0; i < btns.length; i++) {
         const el = btns[i];
         const rect = el.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0 || el.disabled) continue;
+        const form = el.closest('form');
+        const formMethod = (form?.getAttribute('method') || '').toUpperCase();
+        if (formMethod === 'GET') continue;
         const label = `${el.textContent || ''} ${el.getAttribute('value') || ''}`.trim();
-        if (/delete|remove|logout|sign out|reset|clear|abort/i.test(label)) continue;
-        if (/add|cart|buy|checkout|submit|search|apply|save|order/i.test(label)) return i;
+        if (!label) continue;
+        if (/delete|remove|logout|sign out|sign in|login|reset|clear|abort|search|filter|find/i.test(label)) continue;
+        const isPostFormBtn = formMethod === 'POST';
+        if (isPostFormBtn || /add|cart|buy|checkout|claim|apply|redeem|save|submit|order|post/i.test(label)) {
+          candidates.push({ index: i, priority: /add|cart|claim|checkout|order/i.test(label) ? 0 : 1 });
+        }
       }
-      return -1;
-    }).catch(() => -1);
+      candidates.sort((a, b) => a.priority - b.priority);
+      return candidates.slice(0, 2).map((c) => c.index);
+    }).catch(() => []);
 
-    if (targetBtnIndex >= 0 && !aborted) {
-      const btn = page.locator('button, input[type="submit"]').nth(targetBtnIndex);
+    for (const btnIdx of actionBtnIndices) {
+      if (aborted) break;
+      const btn = page.locator('button, input[type="submit"]').nth(btnIdx);
       await btn.click({ timeout: 3000 }).catch(() => {});
       await delay(80);
       await btn.click({ timeout: 1200, noWaitAfter: true }).catch(() => {});

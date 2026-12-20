@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { analyzeResultsAndAdapt, compileFinalReport, designTestCases, parseManifestYaml, runLiveRecon } from '../src/core/agents.ts';
+import { acquireRunSessionContext, analyzeResultsAndAdapt, compileFinalReport, consolidateFindings, designTestCases, normalizeRoutePath, parseManifestYaml, runLiveRecon } from '../src/core/agents.ts';
 import { splitCaseOutcomes } from '../src/shared/caseOutcomes.ts';
 import { createDockerBrowserAdapter, filterBrowserActionsForScope } from '../src/core/browser-adapter.ts';
 import {
@@ -22,7 +22,14 @@ import {
   simulationReportToFindings,
 } from '../src/core/population.ts';
 import { parseDockerStatsMemMb, parsePrometheusMetricsText } from '../src/core/telemetry.ts';
-import { callAgentJson, extractJson, HttpLLMClient, LLMClient, MissingAgentConfigError } from '../src/core/llm.ts';
+import { assertAgentsConfigured, callAgentJson, extractJson, HttpLLMClient, LLMClient, MissingAgentConfigError } from '../src/core/llm.ts';
+import {
+  aggregateGatewayAnalytics,
+  formatGatewayUsageCsv,
+  isReasoningModel,
+  resolveAgentPoolCandidates,
+  resolveEffectiveAgentConfig,
+} from '../src/shared/gateway.ts';
 import { RunOrchestrator } from '../src/core/orchestrator.ts';
 import {
   assertUrlAllowed,
@@ -2761,5 +2768,1259 @@ test('Prompt chunking splits Recon, Designer, and Analyst calls automatically wh
     assert.equal(analyzed.findings.length, 14);
   } finally {
     srv.close();
+  }
+});
+
+test('Recon, Designer, and Analyst tolerate malformed LLM route/target entries without .split errors', async () => {
+  assert.equal(normalizeRoutePath(undefined), '/');
+  assert.equal(normalizeRoutePath(null), '/');
+
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<html><body><a href="/catalog">Catalog</a></body></html>');
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+  const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+
+  const malformedLlm: LLMClient = {
+    async complete(role) {
+      if (role === 'recon') {
+        return JSON.stringify({
+          routes: [
+            { method: 'POST' },
+            { route: 'PUT /api/items?draft=1' },
+            'DELETE /api/orders/:id',
+          ],
+          authBoundaries: [null, 'Admin check missing'],
+          inferredDbModels: [{ columns: [] }, { name: 'orders', columns: undefined }],
+        });
+      }
+      if (role === 'designer') {
+        return JSON.stringify({
+          testCases: [
+            {
+              type: 'api_security',
+              platform: 'api',
+              params: { method: 'POST', path: '/api/pay' },
+              hypothesis: 'Check missing target fallback',
+            },
+          ],
+        });
+      }
+      if (role === 'analyst') {
+        return JSON.stringify({
+          findings: [],
+          followUpRequests: [{ method: 'POST', path: '/api/verify', hypothesis: 'Re-verify auth' }],
+        });
+      }
+      return JSON.stringify({ chaosRecoverySummary: 'ok' });
+    },
+    async testConnectivity(role: AgentRole) {
+      return { role, ok: true, latencyMs: 1, message: 'ok' };
+    },
+  };
+
+  try {
+    const surface = await runLiveRecon(
+      {
+        runId: 'r_malformed',
+        targetBaseUrl: `http://127.0.0.1:${port}`,
+        dryRun: true,
+        safety: settings.safety,
+        signal: new AbortController().signal,
+        emit: () => { },
+        saveArtifact: async () => 'art',
+        guardedFetch: fetch,
+      },
+      malformedLlm,
+      settings.agents.recon,
+      () => { }
+    );
+    assert.ok(surface.routes.some((r) => r.method === 'PUT' && r.path === '/api/items'));
+    assert.ok(surface.routes.some((r) => r.method === 'DELETE' && r.path === '/api/orders/:id'));
+    assert.deepEqual(surface.authBoundaries, ['Admin check missing']);
+    assert.equal(surface.dbModels.length, 1);
+
+    const cases = await designTestCases(
+      'r_malformed',
+      surface,
+      { targetUrl: `http://127.0.0.1:${port}`, skipLoad: true },
+      settings.safety,
+      malformedLlm,
+      settings.agents.designer,
+      () => { }
+    );
+    assert.ok(cases.some((c) => c.target === 'POST /api/pay' && c.params?.path === '/api/pay'));
+
+    const analyzed = await analyzeResultsAndAdapt(
+      'r_malformed',
+      [
+        {
+          testCaseId: cases[0].id,
+          runId: 'r_malformed',
+          executor: 'API Executor',
+          type: 'api_security',
+          ok: false,
+          summary: 'HTTP 200 returned without auth',
+          statusCode: 200,
+          latencyMs: 5,
+          evidenceKeys: [],
+          timestamp: new Date().toISOString(),
+        },
+      ],
+      [],
+      cases,
+      malformedLlm,
+      settings.agents.analyst,
+      () => { }
+    );
+    assert.equal(analyzed.followUpCases[0]?.target, '/api/verify');
+    assert.equal(analyzed.followUpCases[0]?.params?.path, '/api/verify');
+  } finally {
+    srv.close();
+  }
+});
+
+test('LLM Gateway: auto-migrates legacy settings, guards reasoning models, and fails over on 429/length without context loss', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-gw-'));
+  const legacyStore = new DataStore(tmpDir);
+  await legacyStore.init();
+
+  const defaults = createDefaultSettings();
+  await fs.writeFile(
+    path.join(tmpDir, 'settings.json'),
+    JSON.stringify({
+      agents: {
+        ...defaults.agents,
+        recon: {
+          provider: 'groq',
+          baseUrl: 'https://api.groq.com/openai/v1',
+          apiKey: 'gsk_legacy_1',
+          model: 'openai/gpt-oss-120b',
+          temperature: 0.2,
+          maxTokens: 2048,
+        },
+        designer: {
+          provider: 'groq',
+          baseUrl: 'https://api.groq.com/openai/v1',
+          apiKey: 'gsk_legacy_1',
+          model: 'openai/gpt-oss-120b',
+          temperature: 0.2,
+          maxTokens: 2048,
+        },
+        analyst: {
+          provider: 'openai-compatible',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          apiKey: 'or_legacy_2',
+          model: 'meta-llama/llama-3.3-70b-instruct',
+          temperature: 0.2,
+          maxTokens: 4096,
+        },
+      },
+      safety: { ...defaults.safety, allowlist: ['localhost:4020'] },
+    }),
+    'utf8'
+  );
+
+  const migrated = await legacyStore.getSettings();
+  assert.equal(migrated.gateway?.enabled, true);
+  assert.equal(migrated.gateway?.pool.length, 2);
+  assert.equal(migrated.gateway?.virtualRoutes.recon.virtualKey, 'vb-recon');
+  assert.equal(migrated.gateway?.virtualRoutes.analyst.mode, 'prefer_entry');
+
+  assert.equal(isReasoningModel('openai/gpt-oss-120b'), true);
+  assert.equal(isReasoningModel('llama-3.3-70b-versatile'), false);
+
+  const gatewayOnly = createDefaultSettings();
+  gatewayOnly.gateway = {
+    enabled: true,
+    pool: [
+      {
+        id: 'gw_groq_reason',
+        label: 'Groq Primary',
+        provider: 'groq',
+        baseUrl: 'https://mock-gw/v1',
+        apiKey: 'key_groq_1',
+        model: 'openai/gpt-oss-120b',
+        temperature: 0.2,
+        maxTokens: 2048,
+        rpmLimit: 30,
+        tpmLimit: 8000,
+        enabled: true,
+        priority: 1,
+      },
+      {
+        id: 'gw_groq_2',
+        label: 'Groq Same-Provider Backup',
+        provider: 'groq',
+        baseUrl: 'https://mock-gw/v1',
+        apiKey: 'key_groq_2',
+        model: 'llama-3.3-70b-versatile',
+        temperature: 0.2,
+        maxTokens: 4096,
+        rpmLimit: 30,
+        tpmLimit: 8000,
+        enabled: true,
+        priority: 2,
+      },
+      {
+        id: 'gw_openrouter',
+        label: 'OpenRouter Backup',
+        provider: 'openai-compatible',
+        baseUrl: 'https://mock-gw/or/v1',
+        apiKey: 'key_or_3',
+        model: 'meta-llama/llama-3.3-70b-instruct',
+        temperature: 0.2,
+        maxTokens: 4096,
+        enabled: true,
+        priority: 3,
+      },
+    ],
+    virtualRoutes: {
+      ...gatewayOnly.gateway!.virtualRoutes,
+      analyst: {
+        virtualKey: 'vb-analyst',
+        mode: 'prefer_entry',
+        preferredEntryId: 'gw_groq_reason',
+        sameProviderOnly: true,
+      },
+      reporter: {
+        virtualKey: 'vb-reporter',
+        mode: 'pin_entry',
+        preferredEntryId: 'gw_openrouter',
+      },
+    },
+  };
+
+  assertAgentsConfigured(gatewayOnly, ['recon', 'designer', 'analyst', 'reporter']);
+  assert.deepEqual(
+    resolveAgentPoolCandidates('analyst', gatewayOnly).map((e) => e.id),
+    ['gw_groq_reason', 'gw_groq_2']
+  );
+  assert.deepEqual(
+    resolveAgentPoolCandidates('reporter', gatewayOnly).map((e) => e.id),
+    ['gw_openrouter']
+  );
+  assert.equal(resolveEffectiveAgentConfig('reporter', gatewayOnly).model, 'meta-llama/llama-3.3-70b-instruct');
+
+  const seenBodies: Array<{ auth: string; reasoningEffort?: unknown; maxTokens?: unknown }> = [];
+  let key1Calls = 0;
+  let key2Calls = 0;
+  let key3Calls = 0;
+
+  const mockFetch: typeof fetch = async (_url, init) => {
+    const auth = String((init?.headers as Record<string, string>)?.Authorization ?? '');
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    seenBodies.push({
+      auth,
+      reasoningEffort: body.reasoning_effort,
+      maxTokens: body.max_tokens,
+    });
+
+    if (auth.includes('key_groq_1')) {
+      key1Calls++;
+      if (key1Calls === 1) {
+        return new Response(JSON.stringify({ error: { message: 'rate limited' } }), {
+          status: 429,
+          headers: { 'retry-after': '25', 'content-type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'length', message: { content: '' } }],
+          usage: { total_tokens: 4100 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+
+    if (auth.includes('key_groq_2')) {
+      key2Calls++;
+      if (key2Calls === 1) {
+        // Test finish_reason: 'length' failover down to OpenRouter backup
+        return new Response(
+          JSON.stringify({
+            choices: [{ finish_reason: 'length', message: { content: '' } }],
+            usage: { total_tokens: 4100 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content: '{"ok":"groq2"}' } }],
+          usage: { total_tokens: 180 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+
+    key3Calls++;
+    return new Response(
+      JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content: '{"ok":"openrouter"}' } }],
+        usage: { total_tokens: 150 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  };
+
+  const gwClient = new HttpLLMClient(mockFetch, async () => gatewayOnly.groqLimits, async () => gatewayOnly);
+  const t0 = Date.now();
+  const r1 = await gwClient.complete(
+    'recon',
+    gatewayOnly.agents.recon,
+    [{ role: 'user', content: 'Return json' }],
+    undefined,
+    { jsonMode: true }
+  );
+  const elapsedMs = Date.now() - t0;
+
+  assert.equal(r1, '{"ok":"openrouter"}');
+  assert.ok(elapsedMs < 3000, `Failover should rotate immediately without sleeping 25s, took ${elapsedMs}ms`);
+  assert.equal(key1Calls, 1);
+  assert.equal(key2Calls, 1);
+  assert.equal(key3Calls, 1);
+  assert.equal(seenBodies[0].reasoningEffort, 'low');
+  assert.ok(Number(seenBodies[0].maxTokens) >= 4096);
+
+  // Subsequent call should skip cooling key_groq_1 & key_groq_2 and route straight to OpenRouter
+  const r2 = await gwClient.complete(
+    'recon',
+    gatewayOnly.agents.recon,
+    [{ role: 'user', content: 'Return json 2' }]
+  );
+  assert.equal(r2, '{"ok":"openrouter"}');
+  assert.equal(key1Calls, 1);
+  assert.equal(key3Calls, 2);
+
+  const statuses = gwClient.getGatewayStatus();
+  assert.equal(statuses.find((s) => s.entryId === 'gw_groq_reason')?.status, 'cooldown');
+  assert.equal(statuses.find((s) => s.entryId === 'gw_openrouter')?.status, 'ready');
+  assert.equal(statuses.find((s) => s.entryId === 'gw_openrouter')?.requestsServed, 2);
+});
+
+test('Gateway Analytics: tracks prompt/output/reasoning tokens, rolling window, persisted ledger, and CSV export', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-gw-analytics-'));
+  const analyticsStore = new DataStore(tmpDir);
+  await analyticsStore.init();
+
+  const settings = createDefaultSettings();
+  settings.gateway = {
+    enabled: true,
+    pool: [
+      {
+        id: 'gw_p1',
+        label: 'Groq Reasoner',
+        provider: 'groq',
+        baseUrl: 'https://mock-analytics/v1',
+        apiKey: 'gsk_a1',
+        model: 'openai/gpt-oss-120b',
+        temperature: 0.2,
+        maxTokens: 4096,
+        rpmLimit: 30,
+        tpmLimit: 8000,
+        enabled: true,
+        priority: 1,
+      },
+      {
+        id: 'gw_p2',
+        label: 'OpenRouter Fast',
+        provider: 'openai-compatible',
+        baseUrl: 'https://mock-analytics/or/v1',
+        apiKey: 'or_a2',
+        model: 'meta-llama/llama-3.3-70b-instruct',
+        temperature: 0.2,
+        maxTokens: 4096,
+        enabled: true,
+        priority: 2,
+      },
+    ],
+    virtualRoutes: settings.gateway!.virtualRoutes,
+  };
+
+  let callNum = 0;
+  const mockFetch: typeof fetch = async (_url, init) => {
+    callNum += 1;
+    const auth = String((init?.headers as Record<string, string>)?.Authorization ?? '');
+    if (auth.includes('gsk_a1') && callNum === 2) {
+      return new Response(JSON.stringify({ error: { message: '429 limit' } }), {
+        status: 429,
+        headers: { 'retry-after': '20', 'content-type': 'application/json' },
+      });
+    }
+    if (auth.includes('gsk_a1')) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content: '{"routes":[]}' } }],
+          usage: {
+            prompt_tokens: 400,
+            completion_tokens: 600,
+            total_tokens: 1000,
+            completion_tokens_details: { reasoning_tokens: 350 },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content: '{"testCases":[]}' } }],
+        usage: {
+          prompt_tokens: 300,
+          completion_tokens: 200,
+          total_tokens: 500,
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  };
+
+  const pendingWrites: Promise<void>[] = [];
+  const client = new HttpLLMClient(
+    mockFetch,
+    async () => settings.groqLimits,
+    async () => settings,
+    (ev) => {
+      pendingWrites.push(analyticsStore.appendGatewayUsage(ev));
+    }
+  );
+
+  await client.complete('recon', settings.agents.recon, [{ role: 'user', content: 'recon' }]);
+  await client.complete('designer', settings.agents.designer, [{ role: 'user', content: 'design' }]);
+  await Promise.all(pendingWrites);
+
+  const history = client.getUsageHistory();
+  assert.equal(history.length, 3); // call 1 ok (recon), call 2 429 (designer), call 3 failover ok (designer)
+  assert.equal(history[0].virtualKey, 'vb-recon');
+  assert.equal(history[0].reasoningTokens, 350);
+  assert.equal(history[1].status, 'rate_limited');
+  assert.equal(history[2].status, 'ok');
+  assert.equal(history[2].failoverAttempt, 1);
+
+  const statusList = client.getGatewayStatus();
+  const groqStatus = statusList.find((s) => s.entryId === 'gw_p1');
+  assert.equal(groqStatus?.windowTpmCap, 8000);
+  assert.equal(groqStatus?.windowRpmCap, 30);
+  assert.equal(groqStatus?.windowTokensUsed, 1000);
+  assert.equal(groqStatus?.windowRequestsUsed, 1);
+
+  const reloadedStore = new DataStore(tmpDir);
+  const persisted = await reloadedStore.listGatewayUsage();
+  assert.equal(persisted.length, 3);
+
+  const agg = aggregateGatewayAnalytics(persisted);
+  assert.equal(agg.totalCalls, 3);
+  assert.equal(agg.okCalls, 2);
+  assert.equal(agg.failoverRescues, 1);
+  assert.equal(agg.rateLimitHits, 1);
+  assert.equal(agg.reasoningTokens, 350);
+  assert.ok(agg.byRole.some((r) => r.virtualKey === 'vb-recon' && r.totalTokens === 1000));
+  assert.ok(agg.byEndpoint.some((e) => e.label === 'OpenRouter Fast' && e.failoverRescues === 1));
+  assert.ok(agg.insights.some((line) => /internal reasoning|rescued/i.test(line)));
+
+  const csv = formatGatewayUsageCsv(persisted);
+  assert.ok(csv.startsWith('timestamp,runId,role,virtualKey,'));
+  assert.ok(csv.includes('vb-designer'));
+
+  await reloadedStore.clearGatewayUsage();
+  assert.equal((await reloadedStore.listGatewayUsage()).length, 0);
+});
+
+test('acquireRunSessionContext & ApiExecutor catch auth-gated JWT alg:none, negative tamper, loopback SSRF, reset leak, and race bugs without false positives', async () => {
+  const mkJwt = (alg: string, sub: string, role = 'customer') => {
+    const h = Buffer.from(JSON.stringify({ alg, typ: 'JWT' })).toString('base64url');
+    const p = Buffer.from(JSON.stringify({ sub, role })).toString('base64url');
+    return `${h}.${p}.${alg.toLowerCase() === 'none' ? '' : 'valid_sig'}`;
+  };
+  const validJwt = mkJwt('HS256', 'user-1', 'customer');
+
+  const isAuthValid = (req: http.IncomingMessage): { ok: boolean; algNone?: boolean } => {
+    const cookie = String(req.headers.cookie ?? '');
+    const auth = String(req.headers.authorization ?? '');
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (token) {
+      try {
+        const hdr = JSON.parse(Buffer.from(token.split('.')[0], 'base64url').toString('utf8')) as { alg?: string };
+        if (String(hdr.alg).toLowerCase() === 'none') return { ok: true, algNone: true };
+        if (token === validJwt) return { ok: true };
+      } catch {
+        return { ok: false };
+      }
+    }
+    if (cookie.includes('sid=member_session')) return { ok: true };
+    return { ok: false };
+  };
+
+  let baseUrl = '';
+  let raceSuccessCount = 0;
+
+  const srv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    let jsonBody: Record<string, unknown> = {};
+    try {
+      jsonBody = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+    } catch {
+      jsonBody = {};
+    }
+    const urlPath = (req.url ?? '/').split('?')[0];
+
+    if (req.method === 'GET' && urlPath === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<!doctype html><html><body>
+        <form action="/api/login" method="POST">
+          <input name="email" value="member@shop.local" />
+          <input type="password" name="password" value="member123" />
+        </form>
+        <form action="/api/coupons" method="POST">
+          <input name="code" placeholder="Promo code (SAVE20)" />
+          <input type="hidden" name="fee" value="5" />
+        </form>
+        <script>fetch('/api/catalog');</script>
+      </body></html>`);
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/catalog') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ items: [{ sku: 'ITEM-42', price: 50 }] }));
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/api/login') {
+      if (jsonBody.email === 'member@shop.local' && jsonBody.password === 'member123') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Set-Cookie': 'sid=member_session; Path=/',
+        });
+        res.end(JSON.stringify({ token: validJwt, role: 'customer' }));
+        return;
+      }
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid credentials' }));
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/api/transfer') {
+      const authState = isAuthValid(req);
+      if (!authState.ok) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const amt = Number(jsonBody.amount ?? 1);
+      if (amt < 0) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ transferred: amt, status: 'credited_negative' }));
+        return;
+      }
+      // Deliberate race-condition window for test validation
+      await new Promise((r) => setTimeout(r, 15));
+      raceSuccessCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, seq: raceSuccessCount, algNone: authState.algNone ?? false }));
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/api/auth/forgot') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, resetCode: '918273', message: 'Reset issued' }));
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/api/quote') {
+      const authState = isAuthValid(req);
+      if (!authState.ok) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const target = String(jsonBody.url ?? '');
+      if (target.startsWith(baseUrl)) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ fetchedInternal: true, target }));
+        return;
+      }
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid host' }));
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/admin/metrics') {
+      // Strictly enforces 403 for customers and even on alg:none forgery (false-positive control)
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Admin role required' }));
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  baseUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-sec-upgrade-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+    const llm = new StubBrainLLM();
+    const ctx = {
+      runId: 'run_sec_upgrade',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety: settings.safety,
+      signal: new AbortController().signal,
+      emit: () => { },
+      saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
+        store.saveArtifact(name, content, ext),
+      guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(1200), new KillSwitch()),
+    };
+
+    const surface = await runLiveRecon(ctx, llm, settings.agents.recon, () => { });
+    const loginForm = surface.forms.find((f) => f.action.includes('/api/login'));
+    assert.ok(loginForm?.inputs.some((i) => i.name === 'email' && i.defaultValue === 'member@shop.local'));
+    const couponForm = surface.forms.find((f) => f.action.includes('/api/coupons'));
+    assert.ok(couponForm?.inputs.some((i) => i.name === 'code' && i.placeholder?.includes('SAVE20')));
+
+    const sessionCtx = await acquireRunSessionContext(ctx, surface);
+    assert.equal(sessionCtx.sampleValues.sku, 'ITEM-42');
+    assert.equal(sessionCtx.sampleValues.code, 'SAVE20');
+    assert.equal(sessionCtx.authSession?.email, 'member@shop.local');
+    assert.ok(sessionCtx.authSession?.cookieHeader?.includes('sid=member_session'));
+    assert.ok(sessionCtx.authSession?.bearerToken?.startsWith('eyJ'));
+
+    const execCtx = { ...ctx, authSession: sessionCtx.authSession, sampleValues: sessionCtx.sampleValues };
+    const api = new ApiExecutor();
+    const mkSecCase = (id: string, method: string, routePath: string, params: Record<string, unknown>): TestCase => ({
+      id,
+      runId: 'run_sec_upgrade',
+      type: 'api_security',
+      platform: 'api',
+      target: `${method} ${routePath}`,
+      hypothesis: `Test ${method} ${routePath}`,
+      expected_safe_behavior: 'Enforce strict server-side guards',
+      steps: [`Probe ${method} ${routePath}`],
+      params: { method, path: routePath, ...params },
+      lineage: { source: 'recon', refId: id },
+      status: 'running',
+      createdAt: new Date().toISOString(),
+    });
+
+    const tcTransfer = mkSecCase('tc_transfer', 'POST', '/api/transfer', {
+      requiresAuth: true,
+      bodyFields: ['toEmail', 'amount'],
+      sampleBody: { toEmail: 'peer@shop.local', amount: 10 },
+    });
+    const tcForgot = mkSecCase('tc_forgot', 'POST', '/api/auth/forgot', {
+      bodyFields: ['email'],
+      sampleBody: { email: 'member@shop.local' },
+    });
+    const tcQuote = mkSecCase('tc_quote', 'POST', '/api/quote', {
+      requiresAuth: true,
+      bodyFields: ['url'],
+      sampleBody: { url: 'https://example.com' },
+    });
+    const tcAdminControl = mkSecCase('tc_admin_ctrl', 'GET', '/api/admin/metrics', {
+      requiresAuth: true,
+    });
+
+    const resTransfer = await api.execute(tcTransfer, execCtx);
+    const resForgot = await api.execute(tcForgot, execCtx);
+    const resQuote = await api.execute(tcQuote, execCtx);
+    const resAdminControl = await api.execute(tcAdminControl, execCtx);
+
+    assert.equal(resTransfer.ok, false);
+    assert.ok(resTransfer.summary.includes('JWT alg:none'));
+    assert.ok(resTransfer.summary.includes('negative'));
+    assert.ok(resTransfer.summary.includes('Concurrent race-condition window'));
+
+    assert.equal(resForgot.ok, false);
+    assert.ok(resForgot.summary.includes('Password reset code or verification token leaked'));
+
+    assert.equal(resQuote.ok, false);
+    assert.ok(resQuote.summary.includes('SSRF internal loopback'));
+
+    assert.equal(resAdminControl.ok, true, '403 control route must not false-positive');
+
+    const runRec: RunRecord = {
+      id: 'run_sec_upgrade',
+      targetUrl: baseUrl,
+      status: 'completed',
+      dryRun: false,
+      manifestProvided: false,
+      startedAt: new Date().toISOString(),
+      testCases: [tcTransfer, tcForgot, tcQuote, tcAdminControl].map((tc, i) => ({
+        ...tc,
+        status: i < 3 ? ('failed' as const) : ('passed' as const),
+      })),
+      results: [resTransfer, resForgot, resQuote, resAdminControl],
+      findings: [],
+      faultEvents: [],
+    };
+    const report = await compileFinalReport(runRec, null, llm, settings.agents.reporter, () => { });
+    const titles = report.rankedFindings.map((f) => f.title).join(' | ');
+    assert.match(titles, /JWT.*alg:none/i);
+    assert.match(titles, /SSRF/i);
+    assert.match(titles, /Password-reset or OTP/i);
+    assert.match(titles, /race[- ]condition/i);
+    assert.match(titles, /negative|tampering/i);
+    assert.ok(!report.rankedFindings.some((f) => f.target.includes('/api/admin/metrics')));
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Population planner excludes unauthenticated 401/404 routes and Markdown trims single-shot probes', async () => {
+  const mkRoute = (
+    id: string,
+    method: string,
+    routePath: string,
+    observedStatus: number,
+    inputFields: string[] = [],
+    observedRequiresAuth = false,
+    paramNames: string[] = []
+  ): import('../src/shared/types.js').AttackSurfaceRoute => ({
+    id,
+    method,
+    path: routePath,
+    observed: true,
+    observedStatus,
+    observedRequiresAuth,
+    manifestSourced: false,
+    provenance: 'observed',
+    paramNames,
+    inputFields,
+  });
+
+  const surface: import('../src/shared/types.js').AttackSurfaceMap = {
+    runId: 'run_pop_filter',
+    targetBaseUrl: 'http://127.0.0.1:4020',
+    version: 1,
+    createdAt: new Date().toISOString(),
+    routes: [
+      mkRoute('r1', 'GET', '/', 200),
+      mkRoute('r2', 'GET', '/api/catalog', 200),
+      mkRoute('r3', 'GET', '/api/orders/:id', 401, [], true, ['id']),
+      mkRoute('r4', 'POST', '/api/profile/update', 404, ['name']),
+      mkRoute('r5', 'POST', '/api/checkout', 401, ['sku', 'qty'], true),
+      mkRoute('r6', 'POST', '/api/reviews', 200, ['comment']),
+    ],
+    forms: [],
+    authBoundaries: [],
+    dbModels: [],
+    techStack: {},
+  };
+
+  const unauthPlan = buildDefaultPopulationPlan(surface);
+  const unauthSteps = unauthPlan.flatMap((p) => p.steps);
+  assert.ok(!unauthSteps.some((s) => s.path.includes('/api/orders')));
+  assert.ok(!unauthSteps.some((s) => s.path.includes('/api/profile/update')));
+  assert.ok(!unauthSteps.some((s) => s.path.includes('/api/checkout')));
+  assert.ok(unauthSteps.some((s) => s.path === '/api/reviews'));
+
+  const authPlan = buildDefaultPopulationPlan(
+    { ...surface, routes: surface.routes.filter((r) => r.path !== '/api/reviews') },
+    { cookieHeader: 'sid=ok', email: 'buyer@shop.local' },
+    { sku: 'ITEM-42' }
+  );
+  const checkoutStep = authPlan.flatMap((p) => p.steps).find((s) => s.path === '/api/checkout');
+  assert.ok(checkoutStep, 'Authenticated population plan should include healthy auth-gated write routes');
+  assert.equal((checkoutStep?.body as Record<string, unknown>)?.sku, 'ITEM-42');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-md-trim-'));
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings(['127.0.0.1:4020']);
+    const runMd: RunRecord = {
+      id: 'run_md_trim',
+      targetUrl: 'http://127.0.0.1:4020',
+      status: 'completed',
+      dryRun: false,
+      manifestProvided: false,
+      startedAt: new Date().toISOString(),
+      testCases: [
+        {
+          id: 'tc_bench',
+          runId: 'run_md_trim',
+          type: 'api_load',
+          platform: 'api',
+          target: 'GET /',
+          hypothesis: 'Sustained throughput check',
+          expected_safe_behavior: 'Sustains HTTP 200',
+          steps: ['Load GET /'],
+          lineage: { source: 'recon', refId: 'r1' },
+          status: 'passed',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'tc_probe_only',
+          runId: 'run_md_trim',
+          type: 'api_security',
+          platform: 'api',
+          target: 'POST /api/probe-only',
+          hypothesis: 'Single security check',
+          expected_safe_behavior: 'Rejects abuse',
+          steps: ['Send single probe'],
+          lineage: { source: 'recon', refId: 'r6' },
+          status: 'passed',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      results: [
+        {
+          testCaseId: 'tc_bench',
+          runId: 'run_md_trim',
+          executor: 'API Executor',
+          type: 'api_load',
+          ok: true,
+          statusCode: 200,
+          summary: 'Load benchmark',
+          latencyMs: 12,
+          evidenceKeys: [],
+          timestamp: new Date().toISOString(),
+          metrics: {
+            engine: 'autocannon',
+            totalRequests: 120,
+            errorCount: 0,
+            rpsAchieved: 60,
+            p50Ms: 10,
+            p95Ms: 18,
+            p99Ms: 25,
+            throughputKBps: 420,
+          },
+        },
+        {
+          testCaseId: 'tc_probe_only',
+          runId: 'run_md_trim',
+          executor: 'API Executor',
+          type: 'api_security',
+          ok: true,
+          statusCode: 200,
+          summary: 'Single probe',
+          latencyMs: 15,
+          evidenceKeys: [],
+          timestamp: new Date().toISOString(),
+        },
+      ],
+      findings: [],
+      faultEvents: [],
+    };
+    runMd.report = await compileFinalReport(runMd, null, new StubBrainLLM(), settings.agents.reporter, () => { });
+    const md = store.formatReportMarkdown(runMd);
+    assert.ok(md.includes('## Load & Concurrency Telemetry (autocannon)'));
+    assert.ok(md.includes('| `GET /` | 120 | 60 | 12 | 18 | 25 | 420 | 0 | 0 |'));
+    assert.ok(!md.includes('| `POST /api/probe-only` |'));
+    assert.ok(md.includes('- **Single-Probe Targets (1)**: Latency span 15ms – 15ms.'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RunOrchestrator executes API pool and Browser lane concurrently with agent_done events and race-free saveRun', async () => {
+  let apiActive = 0;
+  let browserActive = 0;
+  let maxApiConcurrent = 0;
+  let maxTotalConcurrent = 0;
+
+  const srv = http.createServer(async (req, res) => {
+    const p = (req.url ?? '/').split('?')[0];
+    if (p === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body><a href="/api/slow1">1</a><a href="/api/slow2">2</a><a href="/api/slow3">3</a></body></html>');
+      return;
+    }
+    if (p.startsWith('/api/slow')) {
+      apiActive += 1;
+      maxApiConcurrent = Math.max(maxApiConcurrent, apiActive);
+      maxTotalConcurrent = Math.max(maxTotalConcurrent, apiActive + browserActive);
+      await new Promise((r) => setTimeout(r, 120));
+      apiActive -= 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: p }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as { port: number }).port;
+  const targetUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-parallel-lanes-'));
+
+  registerBrowserExecutor({
+    name: 'ConcurrentMockBrowser',
+    supports: (tc) => tc.type === 'ui_security' || tc.type === 'browser_internals',
+    execute: async (tc) => {
+      browserActive += 1;
+      maxTotalConcurrent = Math.max(maxTotalConcurrent, apiActive + browserActive);
+      await new Promise((r) => setTimeout(r, 140));
+      browserActive -= 1;
+      return {
+        testCaseId: tc.id,
+        runId: tc.runId,
+        executor: 'ConcurrentMockBrowser',
+        type: tc.type,
+        ok: true,
+        summary: 'Browser lane ran safely in parallel',
+        latencyMs: 140,
+        evidenceKeys: [],
+        timestamp: new Date().toISOString(),
+      };
+    },
+  });
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+
+    const baseStub = new StubBrainLLM();
+    const parallelLlm: LLMClient = {
+      async complete(role, cfg, messages) {
+        if (role === 'designer') {
+          return JSON.stringify({
+            testCases: [
+              {
+                type: 'api_security',
+                platform: 'api',
+                target: 'GET /api/slow1',
+                hypothesis: 'Check /api/slow1 concurrently',
+                expected_safe_behavior: '200 OK',
+                steps: ['GET /api/slow1'],
+                params: { method: 'GET', path: '/api/slow1' },
+              },
+              {
+                type: 'api_security',
+                platform: 'api',
+                target: 'GET /api/slow2',
+                hypothesis: 'Check /api/slow2 concurrently',
+                expected_safe_behavior: '200 OK',
+                steps: ['GET /api/slow2'],
+                params: { method: 'GET', path: '/api/slow2' },
+              },
+              {
+                type: 'api_security',
+                platform: 'api',
+                target: 'GET /api/slow3',
+                hypothesis: 'Check /api/slow3 concurrently',
+                expected_safe_behavior: '200 OK',
+                steps: ['GET /api/slow3'],
+                params: { method: 'GET', path: '/api/slow3' },
+              },
+              {
+                type: 'browser_internals',
+                platform: 'web',
+                target: 'DOM storage check',
+                hypothesis: 'Verify browser lane runs alongside API pool',
+                expected_safe_behavior: 'Safe',
+                steps: ['Inspect DOM'],
+                params: { method: 'GET', path: '/' },
+              },
+            ],
+          });
+        }
+        return baseStub.complete(role, cfg, messages);
+      },
+      async testConnectivity(role) {
+        return baseStub.testConnectivity(role);
+      },
+    };
+
+    const events: MonitorEvent[] = [];
+    const orchestrator = new RunOrchestrator(store, parallelLlm);
+    const run = await orchestrator.startRun(
+      { targetUrl, skipLoad: true, requireApproval: false },
+      (ev) => events.push(ev),
+      settings
+    );
+
+    assert.equal(run.status, 'completed');
+    assert.ok(maxApiConcurrent >= 2, `Expected API pool concurrency >= 2, got ${maxApiConcurrent}`);
+    assert.ok(maxTotalConcurrent >= 2, `Expected cross-lane concurrency >= 2, got ${maxTotalConcurrent}`);
+    assert.ok(events.some((e) => e.actor === 'API Executor' && e.kind === 'agent_done'));
+    assert.ok(events.some((e) => e.actor === 'Browser Agent' && e.kind === 'agent_done'));
+
+    // Concurrent store.saveRun stress on the same runId must not raise temp-file collisions
+    const concurrentRuns: RunRecord[] = Array.from({ length: 12 }, (_, idx) => ({
+      ...run,
+      results: [...run.results],
+      endedAt: new Date(Date.now() + idx).toISOString(),
+    }));
+    await Promise.all(concurrentRuns.map((r) => store.saveRun(r)));
+    assert.equal(store.warnings.length, 0);
+    assert.equal((await store.getRun(run.id))?.id, run.id);
+  } finally {
+    registerBrowserExecutor(null);
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ApiExecutor prioritizes live hints, runs race burst first on single-use endpoints, falls back on transfer recipient, and agents consolidate noise', async () => {
+  let couponRedeemed = false;
+  const srv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    let jsonBody: Record<string, unknown> = {};
+    try {
+      jsonBody = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+    } catch {
+      jsonBody = {};
+    }
+    const urlPath = (req.url ?? '/').split('?')[0];
+    const hasSession = String(req.headers.cookie ?? '').includes('sid=user1');
+
+    if (req.method === 'POST' && urlPath === '/api/coupons/redeem') {
+      if (!hasSession) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      if (String(jsonBody.code ?? '').toUpperCase() !== 'LIVE50') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid code' }));
+        return;
+      }
+      if (couponRedeemed) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Already redeemed' }));
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 35));
+      couponRedeemed = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, code: 'LIVE50' }));
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/api/wallet/transfer') {
+      if (!hasSession) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      // Single-user app: only the active session user exists (admin@ fails 404)
+      if (String(jsonBody.toEmail ?? '').toLowerCase() !== 'soleuser@shop.local') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Account not found' }));
+        return;
+      }
+      if (Number(jsonBody.amount ?? 1) < 0) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, creditedNegative: true }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-v15-v18-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+    const api = new ApiExecutor();
+    const ctx = {
+      runId: 'run_v15_v18',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety: settings.safety,
+      signal: new AbortController().signal,
+      emit: () => {},
+      saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
+        store.saveArtifact(name, content, ext),
+      guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(1200), new KillSwitch()),
+      authSession: { cookieHeader: 'sid=user1', email: 'soleuser@shop.local' },
+      sampleValues: { code: 'LIVE50' },
+    };
+
+    const resRedeem = await api.execute(
+      {
+        id: 'tc_redeem_race',
+        runId: 'run_v15_v18',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/coupons/redeem',
+        hypothesis: 'Single-use coupon race check',
+        expected_safe_behavior: 'Allow once',
+        steps: ['Concurrent redeem'],
+        params: {
+          method: 'POST',
+          path: '/api/coupons/redeem',
+          requiresAuth: true,
+          bodyFields: ['code'],
+          sampleBody: { code: 'DISCOUNT10' },
+        },
+        lineage: { source: 'recon', refId: 'redeem' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      ctx
+    );
+    assert.equal(resRedeem.ok, false);
+    assert.ok(resRedeem.summary.includes('Concurrent race-condition window'));
+
+    const resTransfer = await api.execute(
+      {
+        id: 'tc_transfer_neg',
+        runId: 'run_v15_v18',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/wallet/transfer',
+        hypothesis: 'Negative amount wallet transfer',
+        expected_safe_behavior: 'Reject amount <= 0',
+        steps: ['Negative tamper'],
+        params: {
+          method: 'POST',
+          path: '/api/wallet/transfer',
+          requiresAuth: true,
+          bodyFields: ['toEmail', 'amount'],
+          sampleBody: { toEmail: 'alice@example.com', amount: 25 },
+        },
+        lineage: { source: 'recon', refId: 'transfer' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      ctx
+    );
+    assert.equal(resTransfer.ok, false);
+    assert.ok(resTransfer.summary.includes('negative'));
+
+    // Shared JWT alg:none and stored XSS consolidate cleanly across endpoints/layers
+    const consolidated = consolidateFindings([
+      {
+        id: 'f1',
+        runId: 'r1',
+        testCaseId: 'tc_a',
+        title: 'JWT alg:none signature bypass accepted on GET /api/cart',
+        severity: 'critical',
+        category: 'auth',
+        target: 'GET /api/cart',
+        description: 'JWT alg:none',
+        expectedBehavior: 'Reject alg:none',
+        observedBehavior: 'JWT alg:none accepted',
+        remediation: 'Reject none',
+        evidenceKeys: ['ev_a'],
+        timestamp: new Date().toISOString(),
+      },
+      {
+        id: 'f2',
+        runId: 'r1',
+        testCaseId: 'tc_b',
+        title: 'JWT alg:none signature bypass accepted on GET /api/wallet',
+        severity: 'critical',
+        category: 'auth',
+        target: 'GET /api/wallet',
+        description: 'JWT alg:none',
+        expectedBehavior: 'Reject alg:none',
+        observedBehavior: 'JWT alg:none accepted',
+        remediation: 'Reject none',
+        evidenceKeys: ['ev_b'],
+        timestamp: new Date().toISOString(),
+      },
+      {
+        id: 'f3',
+        runId: 'r1',
+        testCaseId: 'tc_xss_1',
+        title: 'Stored HTML/XSS injection on POST /api/reviews',
+        severity: 'high',
+        category: 'security',
+        target: 'POST /api/reviews',
+        description: 'Stored HTML',
+        expectedBehavior: 'Escape HTML',
+        observedBehavior: 'Stored unescaped HTML',
+        remediation: 'Escape',
+        evidenceKeys: ['ev_x1'],
+        timestamp: new Date().toISOString(),
+      },
+      {
+        id: 'f4',
+        runId: 'r1',
+        testCaseId: 'tc_xss_2',
+        title: 'Stored HTML/XSS injection on form /api/reviews',
+        severity: 'high',
+        category: 'security',
+        target: 'form /api/reviews',
+        description: 'Stored HTML',
+        expectedBehavior: 'Escape HTML',
+        observedBehavior: 'UI form rendered unescaped elements',
+        remediation: 'Escape',
+        evidenceKeys: ['ev_x2'],
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+    assert.equal(consolidated.length, 2);
+    const jwtMerged = consolidated.find((f) => f.title.includes('2 protected routes'));
+    assert.ok(jwtMerged);
+    assert.deepEqual(jwtMerged?.evidenceKeys, ['ev_a', 'ev_b']);
+    const xssMerged = consolidated.find((f) => f.target.includes('/api/reviews'));
+    assert.ok(xssMerged);
+    assert.deepEqual(xssMerged?.evidenceKeys, ['ev_x1', 'ev_x2']);
+
+    // Unpermitted hallucinated chaos case is filtered cleanly instead of skipped noise
+    const badChaosLlm: LLMClient = {
+      async complete(role) {
+        if (role === 'designer') {
+          return JSON.stringify({
+            testCases: [
+              {
+                type: 'chaos',
+                platform: 'infra',
+                target: 'POST /api/checkout under load',
+                hypothesis: 'Should not skip unpermitted target',
+                expected_safe_behavior: 'Stay safe',
+                steps: ['Inject fault'],
+                params: { chaosTargetId: 'POST /api/checkout under load' },
+              },
+            ],
+          });
+        }
+        return '{}';
+      },
+      async testConnectivity() {
+        return { role: 'designer' as AgentRole, ok: true, latencyMs: 1, message: 'OK' };
+      },
+    };
+    const designed = await designTestCases(
+      'run_chaos_prune',
+      {
+        runId: 'run_chaos_prune',
+        targetBaseUrl: baseUrl,
+        version: 1,
+        createdAt: new Date().toISOString(),
+        routes: [],
+        forms: [],
+        authBoundaries: [],
+        dbModels: [],
+        techStack: {},
+      },
+      { targetUrl: baseUrl, skipLoad: true },
+      settings.safety,
+      badChaosLlm,
+      settings.agents.designer,
+      () => {}
+    );
+    assert.ok(!designed.some((c) => c.type === 'chaos'));
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

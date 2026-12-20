@@ -123,7 +123,7 @@ export function AgentFlow({
     }
   }, [running]);
 
-  const { nodes, activeNodeId, totalRequests, totalTokens, meteredResponses } = useMemo(() => {
+  const { nodes, activeNodeId, activeWorkingCount, totalRequests, totalTokens, meteredResponses } = useMemo(() => {
     const map = {} as Record<AgentNodeId, AgentNodeSummary>;
     (Object.keys(NODE_SPECS) as AgentNodeId[]).forEach((id) => {
       map[id] = {
@@ -255,7 +255,7 @@ export function AgentFlow({
         node.state = 'error';
       } else if (ev.kind === 'agent_done') {
         node.currentWork = ev.message;
-        node.state = 'done';
+        node.state = node.errorsCount > 0 ? 'error' : 'done';
       } else if (ev.kind === 'executor_result' && node.state === 'working') {
         node.currentWork = ev.message;
       }
@@ -291,9 +291,19 @@ export function AgentFlow({
       if (map.designer.items.length > 0) map.designer.state = 'done';
     }
 
+    const activeNodeIds = (Object.keys(map) as AgentNodeId[]).filter(
+      (id) => map[id].state === 'working' || map[id].state === 'waiting'
+    );
+    const effectiveActiveNodeId =
+      latestWorking &&
+      (map[latestWorking].state === 'working' || map[latestWorking].state === 'waiting')
+        ? latestWorking
+        : activeNodeIds[0] ?? latestWorking ?? 'recon';
+
     return {
       nodes: map,
-      activeNodeId: latestWorking ?? 'recon',
+      activeNodeId: effectiveActiveNodeId,
+      activeWorkingCount: activeNodeIds.length,
       totalRequests: totalReq,
       totalTokens: totalTok,
       meteredResponses: metered,
@@ -362,7 +372,13 @@ export function AgentFlow({
                 animate={{ scale: [1, 1.45, 1], opacity: [1, 0.5, 1] }}
                 transition={{ duration: 1.3, repeat: Infinity }}
               />
-              <span>{awaitingApproval ? 'PAUSED FOR REVIEW' : 'ACTIVE POINTER'}</span>
+              <span>
+                {awaitingApproval
+                  ? 'PAUSED FOR REVIEW'
+                  : activeWorkingCount > 1
+                    ? `PARALLEL (${activeWorkingCount} ACTIVE)`
+                    : 'ACTIVE POINTER'}
+              </span>
             </span>
           )}
         </div>

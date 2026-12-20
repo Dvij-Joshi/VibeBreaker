@@ -11,6 +11,7 @@ import {
   TestCase,
 } from '../shared/types.js';
 import {
+  acquireRunSessionContext,
   analyzeResultsAndAdapt,
   compileFinalReport,
   designTestCases,
@@ -186,6 +187,7 @@ export class RunOrchestrator {
       reporter: 'Reporter Agent', chaos: 'Chaos Agent (Brain)', browser_decision: 'Browser Decision Agent' };
     this.llm.observeRequests?.(killSwitch.signal, (role, kind, model, message, tokens) =>
       emit({ plane: 'brain', actor: actors[role], kind, message, data: { model, tokens } }));
+    this.llm.bindRunSettings?.(killSwitch.signal, settings, runId);
 
     const run: RunRecord = {
       monitorEvents,
@@ -407,20 +409,115 @@ export class RunOrchestrator {
         });
       }
 
-      // 3. Concurrent execution: Chaos overlaps API load/security, Browser Slot runs web cases
-      const chaosCases = run.testCases.filter((tc) => tc.type === 'chaos');
-      const nonChaosCases = run.testCases.filter((tc) => tc.type !== 'chaos');
+      // Acquire runtime low-privilege session & form/catalog sample hints generically (zero target hardcoding)
+      const sessionCtx = await acquireRunSessionContext(
+        ctx,
+        run.attackSurface,
+        parsedManifest,
+        emit
+      );
+      if (sessionCtx.authSession) ctx.authSession = sessionCtx.authSession;
+      ctx.sampleValues = sessionCtx.sampleValues;
 
-      const executeQueue = async (queue: TestCase[]) => {
-        for (const tc of queue) {
-          if (killSwitch.isKilled()) break;
-          const res = await runCase(tc);
-          run.results.push(res);
-          await this.store.saveRun(run);
-        }
+      // 3. Concurrent multi-agent execution: API worker pool + Browser Agent + Chaos Executor run in parallel
+      const execAndPersist = async (tc: TestCase): Promise<ExecutionResult> => {
+        const res = await runCase(tc);
+        run.results.push(res);
+        await this.store.saveRun(run);
+        return res;
       };
 
-      await Promise.all([executeQueue(nonChaosCases), executeQueue(chaosCases)]);
+      const routeKey = (tc: TestCase): string =>
+        String(tc.params?.path ?? tc.target).toLowerCase().replace(/\?.*$/, '').trim();
+
+      const summarizeLane = (actor: string, label: string, laneResults: ExecutionResult[]) => {
+        if (laneResults.length === 0 || killSwitch.isKilled()) return;
+        const passed = laneResults.filter((r) => r.ok && !r.skippedReason).length;
+        const flagged = laneResults.filter((r) => !r.ok && !r.skippedReason).length;
+        const skipped = laneResults.filter((r) => Boolean(r.skippedReason)).length;
+        emit({
+          plane: 'muscle',
+          actor,
+          kind: 'agent_done',
+          message: `${label} completed ${laneResults.length} check(s) (${passed} safe · ${flagged} flagged · ${skipped} skipped).`,
+        });
+      };
+
+      const runExecutorLanes = async (cases: TestCase[]): Promise<ExecutionResult[]> => {
+        const chaosCases = cases.filter((tc) => tc.type === 'chaos');
+        const browserCases = cases.filter(
+          (tc) => tc.type === 'ui_security' || tc.type === 'browser_internals'
+        );
+        const apiCases = cases.filter(
+          (tc) => tc.type !== 'chaos' && tc.type !== 'ui_security' && tc.type !== 'browser_internals'
+        );
+        const laneResults: ExecutionResult[] = [];
+
+        const runSerialLane = async (actor: string, label: string, queue: TestCase[]) => {
+          if (queue.length === 0) return;
+          const out: ExecutionResult[] = [];
+          for (const tc of queue) {
+            if (killSwitch.isKilled()) break;
+            const res = await execAndPersist(tc);
+            out.push(res);
+            laneResults.push(res);
+          }
+          summarizeLane(actor, label, out);
+        };
+
+        const runApiLane = async () => {
+          if (apiCases.length === 0) return;
+          const apiParallelCases = apiCases.filter((tc) => tc.type !== 'api_load');
+          const apiSerialCases = apiCases.filter((tc) => tc.type === 'api_load');
+          const out: ExecutionResult[] = [];
+
+          if (apiParallelCases.length > 0) {
+            const pending = [...apiParallelCases];
+            const busyRoutes = new Set<string>();
+            const runWorker = async () => {
+              while (pending.length > 0 && !killSwitch.isKilled()) {
+                let pickIdx = pending.findIndex((c) => !busyRoutes.has(routeKey(c)));
+                if (pickIdx < 0) {
+                  await new Promise((r) => setTimeout(r, 15));
+                  if (pending.length === 0 || killSwitch.isKilled()) break;
+                  pickIdx = pending.findIndex((c) => !busyRoutes.has(routeKey(c)));
+                  if (pickIdx < 0) pickIdx = 0;
+                }
+                const [tc] = pending.splice(pickIdx, 1);
+                if (!tc) break;
+                const rk = routeKey(tc);
+                busyRoutes.add(rk);
+                try {
+                  const res = await execAndPersist(tc);
+                  out.push(res);
+                  laneResults.push(res);
+                } finally {
+                  busyRoutes.delete(rk);
+                }
+              }
+            };
+            const workerCount = dryRun ? 1 : Math.min(4, apiParallelCases.length);
+            await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+          }
+
+          for (const tc of apiSerialCases) {
+            if (killSwitch.isKilled()) break;
+            const res = await execAndPersist(tc);
+            out.push(res);
+            laneResults.push(res);
+          }
+          summarizeLane('API Executor', 'API Executor', out);
+        };
+
+        await Promise.all([
+          runApiLane(),
+          runSerialLane('Browser Agent', 'Browser Agent', browserCases),
+          runSerialLane('Chaos Executor', 'Chaos Executor', chaosCases),
+        ]);
+        return laneResults;
+      };
+
+      await runExecutorLanes(run.testCases);
 
       // 4. Adaptive Analyst Feedback Loop (FR-24..FR-26)
       const initialAnalysis = await analyzeResultsAndAdapt(
@@ -438,13 +535,7 @@ export class RunOrchestrator {
       if (initialAnalysis.followUpCases.length > 0 && !killSwitch.isKilled()) {
         run.testCases.push(...initialAnalysis.followUpCases);
         await this.store.saveRun(run);
-        const followUpResults: ExecutionResult[] = [];
-        for (const fc of initialAnalysis.followUpCases) {
-          if (killSwitch.isKilled()) break;
-          const res = await runCase(fc);
-          run.results.push(res);
-          followUpResults.push(res);
-        }
+        const followUpResults = await runExecutorLanes(initialAnalysis.followUpCases);
         const followUpAnalysis = await analyzeResultsAndAdapt(
           runId,
           followUpResults,
@@ -532,6 +623,18 @@ export class RunOrchestrator {
               testCaseId: 'lighthouse_web_audit',
               message: `Lighthouse audit skipped/failed: ${msg}`,
             });
+          } finally {
+            if (!killSwitch.isKilled()) {
+              emit({
+                plane: 'muscle',
+                actor: 'Browser Agent',
+                kind: 'agent_done',
+                testCaseId: 'lighthouse_web_audit',
+                message: run.lighthouseReport?.error
+                  ? `Lighthouse (${preset}) skipped/failed.`
+                  : `Lighthouse (${preset}) finished: ${run.lighthouseReport?.summary ?? 'done'}.`,
+              });
+            }
           }
         }
       }
@@ -557,6 +660,8 @@ export class RunOrchestrator {
               surface: run.attackSurface,
               llm: this.llm,
               designerConfig: settings.agents.designer,
+              authSession: ctx.authSession,
+              sampleValues: ctx.sampleValues,
               ensureSimulationReady: this.ensureSimulationReady,
               signal: killSwitch.signal,
               saveArtifact: ctx.saveArtifact,
@@ -608,6 +713,25 @@ export class RunOrchestrator {
               testCaseId: 'population_sim',
               message: `Population simulation skipped/failed: ${msg}`,
             });
+          } finally {
+            if (!killSwitch.isKilled()) {
+              emit({
+                plane: 'muscle',
+                actor: 'API Executor',
+                kind: 'agent_done',
+                testCaseId: 'population_sim',
+                message: run.simulationReport?.verdict ?? `Population simulation (${preset}) finished.`,
+              });
+              if (run.simulationReport?.toxiproxyUsed) {
+                emit({
+                  plane: 'muscle',
+                  actor: 'Chaos Executor',
+                  kind: 'agent_done',
+                  testCaseId: 'population_sim',
+                  message: 'Toxiproxy network chaos tiers rolled back after simulation.',
+                });
+              }
+            }
           }
         }
       }

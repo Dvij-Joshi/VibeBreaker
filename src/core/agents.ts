@@ -8,6 +8,7 @@ import {
   AttackSurfaceRole,
   AttackSurfaceRoute,
   AttackSurfaceWorkflow,
+  AuthSessionContext,
   ChaosFaultEvent,
   ExecutionResult,
   ExecutorContext,
@@ -86,8 +87,8 @@ function toStringList(value: unknown): string[] {
   return value.map((item) => String(item).trim()).filter(Boolean);
 }
 
-function parseEntryRouteSpec(entry: string): { method: string; path: string } {
-  const clean = entry.trim().split('(')[0].trim();
+function parseEntryRouteSpec(entry?: string): { method: string; path: string } {
+  const clean = String(entry ?? '').trim().split('(')[0].trim();
   const match = clean.match(/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(.+)$/i);
   if (match) {
     return { method: match[1].toUpperCase(), path: normalizeRoutePath(match[2]) };
@@ -265,8 +266,8 @@ export function parseManifestYaml(rawYaml: string): ParsedManifest {
   };
 }
 
-export function normalizeRoutePath(p: string): string {
-  const pathOnly = p.split('?')[0].trim() || '/';
+export function normalizeRoutePath(p?: string | null): string {
+  const pathOnly = String(p ?? '').split('?')[0].trim() || '/';
   return pathOnly.startsWith('/') ? pathOnly : `/${pathOnly}`;
 }
 
@@ -334,13 +335,20 @@ function parseHtmlFormsAndLinks(html: string, pageUrl: string): {
     const body = fm[2];
     const action = (attrs.match(/action=["']([^"']*)["']/i)?.[1] || pageUrl).trim();
     const method = (attrs.match(/method=["']([^"']*)["']/i)?.[1] || 'GET').toUpperCase();
-    const inputs: Array<{ name: string; type: string }> = [];
+    const inputs: AttackSurfaceForm['inputs'] = [];
     for (const im of body.matchAll(/<(?:input|textarea|select)\b([^>]*)>/gi)) {
       const iAttrs = im[1];
       const name = iAttrs.match(/name=["']([^"']+)["']/i)?.[1];
       if (!name) continue;
       const type = (iAttrs.match(/type=["']([^"']+)["']/i)?.[1] || 'text').toLowerCase();
-      inputs.push({ name, type });
+      const defaultValue = iAttrs.match(/value=["']([^"']{1,120})["']/i)?.[1]?.trim();
+      const placeholder = iAttrs.match(/placeholder=["']([^"']{1,120})["']/i)?.[1]?.trim();
+      inputs.push({
+        name,
+        type,
+        ...(defaultValue ? { defaultValue } : {}),
+        ...(placeholder ? { placeholder } : {}),
+      });
     }
     forms.push({
       id: `form_${idx}`,
@@ -625,7 +633,7 @@ Return strict JSON:
     responseSamples: reconSamples,
   });
 
-  const reconBudget = await llm.getPromptTokenBudget?.(config);
+  const reconBudget = await llm.getPromptTokenBudget?.(config, 'recon', ctx.signal);
   const sysTok = approxPromptTokens(reconSys);
   const needsReconSplit =
     Boolean(reconBudget) &&
@@ -658,14 +666,15 @@ Return strict JSON:
         ...(i === 0 ? { crawledForms: reconForms, responseSamples: reconSamples } : {}),
       });
       const part = await callAgentJson<ReconOut>(llm, 'recon', config, reconSys, partPrompt, ctx.signal);
-      enriched.routes!.push(...(part.routes ?? []));
-      for (const b of part.authBoundaries ?? []) {
-        if (!seenBoundaries.has(b)) {
+      enriched.routes!.push(...(Array.isArray(part.routes) ? part.routes : []));
+      for (const b of Array.isArray(part.authBoundaries) ? part.authBoundaries : []) {
+        if (typeof b === 'string' && b.trim() && !seenBoundaries.has(b)) {
           seenBoundaries.add(b);
           enriched.authBoundaries!.push(b);
         }
       }
-      for (const m of part.inferredDbModels ?? []) {
+      for (const m of Array.isArray(part.inferredDbModels) ? part.inferredDbModels : []) {
+        if (!m || typeof m.name !== 'string' || !m.name.trim()) continue;
         const mk = m.name.toLowerCase();
         if (!seenModels.has(mk)) {
           seenModels.add(mk);
@@ -675,14 +684,34 @@ Return strict JSON:
     }
   }
 
-  for (const r of enriched.routes ?? []) {
-    const method = r.method.toUpperCase();
-    const normPath = normalizeRoutePath(r.path);
+  for (const rawEntry of Array.isArray(enriched.routes) ? enriched.routes : []) {
+    const r = (rawEntry && typeof rawEntry === 'object' ? rawEntry : null) as Record<string, unknown> | null;
+    const rawRoute =
+      typeof rawEntry === 'string'
+        ? rawEntry
+        : typeof r?.path === 'string'
+          ? r.path
+          : typeof r?.route === 'string'
+            ? r.route
+            : typeof r?.url === 'string'
+              ? r.url
+              : typeof r?.endpoint === 'string'
+                ? r.endpoint
+                : typeof r?.target === 'string'
+                  ? r.target
+                  : '';
+    if (!rawRoute.trim()) continue;
+
+    const parsedSpec = parseEntryRouteSpec(rawRoute);
+    const explicitMethod = typeof r?.method === 'string' && r.method.trim() ? r.method.trim().toUpperCase() : '';
+    const method = explicitMethod || parsedSpec.method;
+    const normPath = parsedSpec.path;
+    const inputFields = Array.isArray(r?.inputFields) ? r.inputFields.map(String).filter(Boolean) : [];
     const key = `${method} ${normPath}`;
     const existing = discoveredRoutes.get(key);
     if (existing) {
-      if (r.inputFields?.length && existing.inputFields.length === 0) {
-        existing.inputFields = r.inputFields;
+      if (inputFields.length && existing.inputFields.length === 0) {
+        existing.inputFields = inputFields;
       }
     } else {
       const samePathOtherMethod = [...discoveredRoutes.values()].some((d) => routesMatch(d.path, normPath));
@@ -694,8 +723,8 @@ Return strict JSON:
         observed: false,
         manifestSourced: false,
         provenance: 'inferred',
-        paramNames: extractParamsFromPath(r.path),
-        inputFields: r.inputFields ?? [],
+        paramNames: extractParamsFromPath(normPath),
+        inputFields,
       });
     }
   }
@@ -707,12 +736,19 @@ Return strict JSON:
     createdAt: new Date().toISOString(),
     routes: [...discoveredRoutes.values()],
     forms: discoveredForms,
-    authBoundaries: enriched.authBoundaries ?? [],
-    dbModels: (enriched.inferredDbModels ?? []).map((m) => ({
-      ...m,
-      observed: true,
-      manifestSourced: false,
-    })),
+    authBoundaries: (Array.isArray(enriched.authBoundaries) ? enriched.authBoundaries : []).filter(
+      (b): b is string => typeof b === 'string' && Boolean(b.trim())
+    ),
+    dbModels: (Array.isArray(enriched.inferredDbModels) ? enriched.inferredDbModels : [])
+      .filter((m) => m && typeof m.name === 'string' && Boolean(m.name.trim()))
+      .map((m) => ({
+        name: m.name,
+        columns: Array.isArray(m.columns)
+          ? m.columns.map((c) => ({ name: String(c?.name ?? c), type: String(c?.type ?? 'unknown') }))
+          : [],
+        observed: true,
+        manifestSourced: false,
+      })),
     techStack,
   };
 
@@ -724,6 +760,221 @@ Return strict JSON:
   });
 
   return surface;
+}
+
+function decodeJwtPayloadSafe(token: string): Record<string, unknown> | undefined {
+  const parts = token.split('.');
+  if (parts.length < 2) return undefined;
+  try {
+    const json = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const parsed = JSON.parse(json);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractCookiesFromHeaders(headers: Headers): string | undefined {
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  const rawList = typeof getSetCookie === 'function' ? getSetCookie.call(headers) : [];
+  const fallback = rawList.length === 0 ? headers.get('set-cookie') : null;
+  const list = rawList.length > 0 ? rawList : fallback ? fallback.split(/,(?=\s*[a-zA-Z0-9_.-]+=)/) : [];
+  const pairs = list
+    .map((line) => line.split(';')[0]?.trim())
+    .filter((pair): pair is string => Boolean(pair && pair.includes('=')));
+  return pairs.length > 0 ? pairs.join('; ') : undefined;
+}
+
+/**
+ * Acquire an authenticated low-privilege runtime session and realistic public sample field hints
+ * generically from discovered forms, roles, or public catalog endpoints (zero target hardcoding).
+ */
+export async function acquireRunSessionContext(
+  ctx: ExecutorContext,
+  surface: AttackSurfaceMap,
+  parsedManifest?: ParsedManifest,
+  emit?: (ev: Omit<MonitorEvent, 'id' | 'runId' | 'timestamp'>) => void
+): Promise<{ authSession?: AuthSessionContext; sampleValues: Record<string, string> }> {
+  const sampleValues: Record<string, string> = {};
+
+  for (const form of surface.forms) {
+    for (const inp of form.inputs) {
+      if (inp.defaultValue && inp.type !== 'password' && !sampleValues[inp.name]) {
+        sampleValues[inp.name] = inp.defaultValue;
+      }
+      if (inp.placeholder && !sampleValues[inp.name]) {
+        const parenToken = inp.placeholder.match(/\(([A-Z0-9_-]{3,24})\)/);
+        if (parenToken) sampleValues[inp.name] = parenToken[1];
+      }
+    }
+  }
+
+  if (!ctx.dryRun) {
+    const catalogRoute = surface.routes.find(
+      (r) =>
+        r.method === 'GET' &&
+        (r.observedStatus === 200 || r.observed) &&
+        /catalog|products|items|store/i.test(r.path)
+    );
+    if (catalogRoute) {
+      try {
+        const res = await ctx.guardedFetch(new URL(catalogRoute.path, ctx.targetBaseUrl).toString());
+        if (res.ok) {
+          const text = await res.text();
+          const skuMatch = text.match(/"sku"\s*:\s*"([^"]{2,40})"/i);
+          if (skuMatch) sampleValues.sku = skuMatch[1];
+          const idMatch = text.match(/"id"\s*:\s*"([^"]{2,40})"/i);
+          if (idMatch && !sampleValues.itemId) sampleValues.itemId = idMatch[1];
+        }
+      } catch {
+        // Ignore optional catalog hint lookup failure
+      }
+    }
+  }
+
+  if (ctx.dryRun) return { sampleValues };
+
+  const passwordForm = surface.forms.find((f) => f.inputs.some((i) => i.type === 'password'));
+  const credBody: Record<string, string> = {};
+  if (passwordForm) {
+    for (const inp of passwordForm.inputs) {
+      if (inp.defaultValue) credBody[inp.name] = inp.defaultValue;
+    }
+  }
+
+  const lowestRole = [...(parsedManifest?.roles ?? [])].sort(
+    (a, b) => a.privilegeLevel - b.privilegeLevel
+  )[0];
+  const roleLoginSpec = lowestRole?.loginRoute ? parseEntryRouteSpec(lowestRole.loginRoute) : undefined;
+
+  const loginPaths = [
+    ...new Set(
+      [
+        roleLoginSpec?.path,
+        passwordForm && passwordForm.action !== '/' ? normalizeRoutePath(passwordForm.action) : undefined,
+        ...surface.routes
+          .filter(
+            (r) =>
+              r.method === 'POST' &&
+              /(?:login|signin|sign-in|auth\/session|\/session|auth\/token)$/i.test(r.path) &&
+              !/logout|forgot|reset|refresh/i.test(r.path)
+          )
+          .map((r) => r.path),
+        ...(parsedManifest?.routes ?? [])
+          .filter(
+            (r) =>
+              r.method === 'POST' &&
+              /(?:login|signin|sign-in|auth\/session|\/session|auth\/token)$/i.test(r.path) &&
+              !/logout|forgot|reset|refresh/i.test(r.path)
+          )
+          .map((r) => r.path),
+      ].filter((p): p is string => Boolean(p))
+    ),
+  ];
+
+  if (Object.keys(credBody).length === 0) {
+    for (const lp of loginPaths) {
+      const mRoute = parsedManifest?.routes.find((r) => r.method === 'POST' && routesMatch(r.path, lp));
+      if (mRoute?.sampleBody) {
+        for (const [k, v] of Object.entries(mRoute.sampleBody)) {
+          if (typeof v === 'string' && v.trim()) credBody[k] = v.trim();
+        }
+        if (Object.keys(credBody).length > 0) break;
+      }
+    }
+  }
+
+  if (Object.keys(credBody).length === 0) {
+    const signupRoute = surface.routes.find(
+      (r) => r.method === 'POST' && /(?:register|signup|sign-up)$/i.test(r.path)
+    );
+    if (signupRoute) {
+      const email = `probe_${Date.now().toString(36)}@probe.local`;
+      const password = 'ProbeUser!2026';
+      try {
+        const regRes = await ctx.guardedFetch(new URL(signupRoute.path, ctx.targetBaseUrl).toString(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password, name: 'Probe User' }),
+        });
+        if (regRes.ok) {
+          credBody.email = email;
+          credBody.password = password;
+        }
+      } catch {
+        // Ignore signup fallback errors
+      }
+    }
+  }
+
+  if (Object.keys(credBody).length === 0 || loginPaths.length === 0) {
+    return { sampleValues };
+  }
+
+  for (const lp of loginPaths) {
+    try {
+      const res = await ctx.guardedFetch(new URL(lp, ctx.targetBaseUrl).toString(), {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(credBody),
+      });
+      if (!res.ok) continue;
+      const cookieHeader = extractCookiesFromHeaders(res.headers);
+      const bodyText = await res.text();
+      let bearerToken: string | undefined;
+      try {
+        const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+        const directToken =
+          parsed.jwtToken ??
+          parsed.accessToken ??
+          parsed.token ??
+          (parsed.session && typeof parsed.session === 'object'
+            ? (parsed.session as Record<string, unknown>).jwtToken ??
+            (parsed.session as Record<string, unknown>).token
+            : undefined);
+        if (typeof directToken === 'string' && directToken.trim()) {
+          bearerToken = directToken.trim();
+        }
+      } catch {
+        // Ignore non-JSON login bodies
+      }
+      if (!bearerToken) {
+        const jwtMatch = bodyText.match(/\b(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*)\b/);
+        if (jwtMatch) bearerToken = jwtMatch[1];
+      }
+      if (cookieHeader || bearerToken) {
+        const jwtPayload = bearerToken ? decodeJwtPayloadSafe(bearerToken) : undefined;
+        const email =
+          credBody.email ??
+          credBody.username ??
+          (typeof jwtPayload?.email === 'string' ? jwtPayload.email : undefined);
+        emit?.({
+          plane: 'brain',
+          actor: 'Recon Agent',
+          kind: 'agent_thinking',
+          message: `Acquired low-privilege session via POST ${lp} (${[cookieHeader ? 'cookie' : '', bearerToken ? 'bearer' : ''].filter(Boolean).join('+')
+            }) for business-logic & IDOR verification.`,
+        });
+        return {
+          authSession: {
+            ...(cookieHeader ? { cookieHeader } : {}),
+            ...(bearerToken ? { bearerToken } : {}),
+            ...(jwtPayload ? { jwtPayload } : {}),
+            ...(email ? { email } : {}),
+            loginPath: lp,
+          },
+          sampleValues,
+        };
+      }
+    } catch {
+      // Try next login candidate
+    }
+  }
+
+  return { sampleValues };
 }
 
 /**
@@ -870,11 +1121,10 @@ export async function designTestCases(
     plane: 'brain',
     actor: 'Test Case Designer',
     kind: 'agent_thinking',
-    message: `Designing test cases from ${surface.routes.length} live routes, ${surface.forms.length} forms${
-      manifestOnlyRoutes.length > 0 || featureCount > 0
-        ? `, ${manifestOnlyRoutes.length} manifest-only routes, and ${featureCount} declared features`
-        : ''
-    }.`,
+    message: `Designing test cases from ${surface.routes.length} live routes, ${surface.forms.length} forms${manifestOnlyRoutes.length > 0 || featureCount > 0
+      ? `, ${manifestOnlyRoutes.length} manifest-only routes, and ${featureCount} declared features`
+      : ''
+      }.`,
   });
 
   const existingModelNames = new Set(surface.dbModels.map((m) => m.name.toLowerCase()));
@@ -899,26 +1149,26 @@ export async function designTestCases(
 
   const compactFeatures = parsedManifest
     ? parsedManifest.features.slice(0, 24).map((f) => ({
-        name: f.name,
-        routes: f.entryRoutes,
-        ...(f.rolesAllowed.length ? { roles: f.rolesAllowed } : {}),
-        ...(f.clientControlledFields.length ? { fields: f.clientControlledFields } : {}),
-        ...(f.businessInvariants.length ? { rules: f.businessInvariants } : {}),
-      }))
+      name: f.name,
+      routes: f.entryRoutes,
+      ...(f.rolesAllowed.length ? { roles: f.rolesAllowed } : {}),
+      ...(f.clientControlledFields.length ? { fields: f.clientControlledFields } : {}),
+      ...(f.businessInvariants.length ? { rules: f.businessInvariants } : {}),
+    }))
     : [];
   const compactWorkflows = parsedManifest
     ? parsedManifest.workflows.slice(0, 8).map((w) => ({
-        name: w.name,
-        steps: w.steps,
-        enforce: w.mustEnforce,
-      }))
+      name: w.name,
+      steps: w.steps,
+      enforce: w.mustEnforce,
+    }))
     : [];
   const compactRoles = parsedManifest
     ? parsedManifest.roles.map((r) => ({
-        name: r.name,
-        lvl: r.privilegeLevel,
-        routes: r.privilegedRoutes,
-      }))
+      name: r.name,
+      lvl: r.privilegeLevel,
+      routes: r.privilegedRoutes,
+    }))
     : [];
   const compactManifestRoutes = manifestOnlyRoutes.slice(0, 35).map((r) => ({
     m: r.method,
@@ -929,19 +1179,19 @@ export async function designTestCases(
   }));
   const extraDbModels = parsedManifest
     ? parsedManifest.dbModels
-        .filter((m) => !existingModelNames.has(m.name.toLowerCase()))
-        .slice(0, 10)
-        .map((m) => `${m.name}(${m.columns.map((c) => c.name).join(',')})`)
+      .filter((m) => !existingModelNames.has(m.name.toLowerCase()))
+      .slice(0, 10)
+      .map((m) => `${m.name}(${m.columns.map((c) => c.name).join(',')})`)
     : [];
 
   const manifestContext = parsedManifest
     ? {
-        features: compactFeatures,
-        ...(compactWorkflows.length ? { workflows: compactWorkflows } : {}),
-        ...(compactRoles.length ? { roles: compactRoles } : {}),
-        ...(compactManifestRoutes.length ? { manifestRoutesNotCrawledLive: compactManifestRoutes } : {}),
-        ...(extraDbModels.length ? { extraDbModels } : {}),
-      }
+      features: compactFeatures,
+      ...(compactWorkflows.length ? { workflows: compactWorkflows } : {}),
+      ...(compactRoles.length ? { roles: compactRoles } : {}),
+      ...(compactManifestRoutes.length ? { manifestRoutesNotCrawledLive: compactManifestRoutes } : {}),
+      ...(extraDbModels.length ? { extraDbModels } : {}),
+    }
     : undefined;
 
   const designerSys = `You are the Aether-Breaker Test Case Designer — build a prioritized, falsifiable attack plan (not generic fluff).
@@ -979,7 +1229,7 @@ Return strict JSON: {"testCases":[{
     loadDurationSec: options.loadDurationSec ?? 4,
   });
 
-  const designerBudget = await llm.getPromptTokenBudget?.(config);
+  const designerBudget = await llm.getPromptTokenBudget?.(config, 'designer', signal);
   const designerSysTok = approxPromptTokens(designerSys);
   const plannedTestCases: Array<Partial<TestCase>> = [];
 
@@ -1091,8 +1341,14 @@ Return strict JSON: {"testCases":[{
       (mr) => mr.method === method.toUpperCase() && routesMatch(mr.path, routePath)
     );
 
-  for (const raw of planned.testCases ?? []) {
-    if (!raw.type || !raw.target) continue;
+  for (const raw of Array.isArray(planned.testCases) ? planned.testCases : []) {
+    const targetStr =
+      typeof raw?.target === 'string' && raw.target.trim()
+        ? raw.target.trim()
+        : typeof raw?.params?.path === 'string' && raw.params.path.trim()
+          ? `${typeof raw.params?.method === 'string' ? raw.params.method.toUpperCase() : 'GET'} ${raw.params.path.trim()}`
+          : '';
+    if (!raw?.type || !targetStr) continue;
     const rawType = String(raw.type).trim() as TestCaseType;
     const normalizedType: TestCaseType = validTypes.has(rawType)
       ? rawType
@@ -1101,8 +1357,30 @@ Return strict JSON: {"testCases":[{
         : raw.platform === 'web'
           ? 'ui_security'
           : 'api_security';
-    const rawPath = raw.params?.path ?? (raw.target.split(' ').pop() || '/');
-    const rawMethod = (raw.params?.method ?? (raw.target.split(' ')[0] || 'GET')).toUpperCase();
+    const rawPath =
+      typeof raw.params?.path === 'string' && raw.params.path.trim()
+        ? raw.params.path
+        : targetStr.split(/\s+/).pop() || '/';
+    const rawMethod = String(
+      raw.params?.method ?? (targetStr.includes(' ') ? targetStr.split(/\s+/)[0] : 'GET')
+    ).toUpperCase();
+    if (normalizedType === 'chaos') {
+      const requestedTarget = String(raw.params?.chaosTargetId ?? targetStr).trim();
+      const matchedTarget = safety.permittedChaosTargets.find(
+        (t) =>
+          t.id === requestedTarget ||
+          t.name === requestedTarget ||
+          targetStr.includes(t.id) ||
+          targetStr.includes(t.name)
+      );
+      if (!matchedTarget && safety.permittedChaosTargets.length === 0) {
+        continue;
+      }
+      raw.params = {
+        ...raw.params,
+        chaosTargetId: matchedTarget ? matchedTarget.id : safety.permittedChaosTargets[0].id,
+      };
+    }
     const matchedManifest = manifestRouteByKey(rawMethod, rawPath);
     const bodyFields = raw.params?.bodyFields ?? matchedManifest?.bodyFields;
     const sampleBody =
@@ -1117,7 +1395,7 @@ Return strict JSON: {"testCases":[{
       platform:
         raw.platform ??
         (normalizedType === 'chaos' ? 'infra' : normalizedType.startsWith('api') ? 'api' : 'web'),
-      target: raw.target,
+      target: targetStr,
       hypothesis: raw.hypothesis ?? 'Verify target enforces safe behavior',
       expected_safe_behavior:
         raw.expected_safe_behavior ?? 'Target rejects invalid/unauthorized action safely',
@@ -1332,20 +1610,46 @@ Return strict JSON: {"testCases":[{
     });
   }
 
-  // Queue one bounded autocannon rate-limit burst probe on highest-risk auth/write route (non-destructive)
-  if (!options.skipLoad && !cases.some((c) => c.type === 'api_load' && c.params?.checkRateLimit)) {
-    const rateLimitTarget =
-      surface.routes.find((r) =>
-        /login|signin|auth|checkout|profile|password|register/i.test(r.path)
-      ) ?? surface.routes.find((r) => r.method === 'POST');
-    if (rateLimitTarget) {
+  // Queue bounded autocannon rate-limit burst probes across high-risk auth/reset/coupon write routes (non-destructive)
+  if (!options.skipLoad) {
+    const rateLimitCandidates = [
+      ...surface.routes.filter((r) => r.method === 'POST'),
+      ...(parsedManifest?.routes ?? []).filter(
+        (mr) => mr.method === 'POST' && !surface.routes.some((sr) => sr.method === 'POST' && routesMatch(sr.path, mr.path))
+      ),
+    ]
+      .filter((r) => /login|signin|session|auth|forgot|reset|redeem|coupon|transfer|otp|register/i.test(r.path))
+      .sort((a, b) => {
+        const score = (p: string) =>
+          /login|signin|session/i.test(p) ? 0 : /forgot|reset|otp/i.test(p) ? 1 : /redeem|coupon/i.test(p) ? 2 : 3;
+        return score(a.path) - score(b.path);
+      });
+
+    const uniqueRatePaths = new Set<string>();
+    for (const c of cases) {
+      if (c.type === 'api_load' && c.params?.checkRateLimit && c.params.path) {
+        uniqueRatePaths.add(`${c.params.method ?? 'POST'} ${normalizeRoutePath(c.params.path)}`);
+      }
+    }
+
+    for (const rateLimitTarget of rateLimitCandidates) {
+      if (uniqueRatePaths.size >= 4) break;
+      const key = `${rateLimitTarget.method} ${normalizeRoutePath(rateLimitTarget.path)}`;
+      if (uniqueRatePaths.has(key)) continue;
+      uniqueRatePaths.add(key);
+
+      const matchedManifest = manifestRouteByKey(rateLimitTarget.method, rateLimitTarget.path);
+      const bodyFields = matchedManifest?.bodyFields ?? ('inputFields' in rateLimitTarget ? rateLimitTarget.inputFields : []);
+      const sampleBody =
+        matchedManifest?.sampleBody ?? (bodyFields.length ? buildSampleBodyFromFields(bodyFields) : undefined);
+
       cases.push({
         id: nextId(),
         runId,
         type: 'api_load',
         platform: 'api',
         target: `${rateLimitTarget.method} ${rateLimitTarget.path}`,
-        dedupeKey: `missing-rate-limit:${rateLimitTarget.method}:${rateLimitTarget.path}`,
+        dedupeKey: `missing-rate-limit:${rateLimitTarget.method}:${normalizeRoutePath(rateLimitTarget.path)}`,
         hypothesis: `Sensitive endpoint ${rateLimitTarget.method} ${rateLimitTarget.path} enforces rate limiting (HTTP 429) under burst traffic`,
         expected_safe_behavior: 'Server throttles excessive requests with HTTP 429 Too Many Requests',
         steps: [
@@ -1355,11 +1659,12 @@ Return strict JSON: {"testCases":[{
         params: {
           method: rateLimitTarget.method,
           path: rateLimitTarget.path,
+          ...(sampleBody ? { sampleBody } : {}),
           loadRps: 25,
           loadDurationSec: 2,
           checkRateLimit: true,
         },
-        lineage: { source: 'recon', refId: rateLimitTarget.id },
+        lineage: { source: 'recon', refId: 'id' in rateLimitTarget ? rateLimitTarget.id : rateLimitTarget.path },
         status: 'queued',
         createdAt: now,
       });
@@ -1686,7 +1991,7 @@ Return strict JSON:
     faultEvents: compactFaults,
   });
 
-  const analystBudget = await llm.getPromptTokenBudget?.(config);
+  const analystBudget = await llm.getPromptTokenBudget?.(config, 'analyst', signal);
   const analystSysTok = approxPromptTokens(analystSys);
   const analysis: AnalystOut = { findings: [], followUpRequests: [] };
 
@@ -1722,13 +2027,18 @@ Return strict JSON:
 
   const now = new Date().toISOString();
   const findings: Finding[] = [];
-  const analyzedCaseIds = new Set<string>();
+  const analyzedCaseTitles = new Map<string, string>();
+  const llmCaseCounts = new Map<string, number>();
 
   for (const f of analysis.findings ?? []) {
     const res = failedResults.find((r) => r.testCaseId === f.testCaseId);
     if (!res) continue;
-    analyzedCaseIds.add(res.testCaseId);
+    const prevTitles = analyzedCaseTitles.get(res.testCaseId) ?? '';
+    analyzedCaseTitles.set(res.testCaseId, `${prevTitles} ${f.title}`.trim());
+    const llmIdx = (llmCaseCounts.get(res.testCaseId) ?? 0) + 1;
+    llmCaseCounts.set(res.testCaseId, llmIdx);
     const tc = existingCases.find((c) => c.id === res.testCaseId);
+    const baseDedupe = res.dedupeKey ?? tc?.dedupeKey;
     findings.push({
       id: `find_${findings.length + 1}`,
       runId,
@@ -1737,7 +2047,7 @@ Return strict JSON:
       severity: f.severity ?? 'medium',
       category: f.category ?? 'security',
       target: tc?.target ?? res.requestLog?.url ?? 'unknown',
-      dedupeKey: res.dedupeKey ?? tc?.dedupeKey,
+      dedupeKey: llmIdx > 1 && baseDedupe ? `${baseDedupe}:llm_${llmIdx}` : baseDedupe,
       description: redactString(res.summary),
       expectedBehavior: tc?.expected_safe_behavior ?? 'Safe behavior expected',
       observedBehavior: redactString(res.summary),
@@ -1748,51 +2058,67 @@ Return strict JSON:
     });
   }
 
-  // Ensure every deterministic failed execution produces a finding even if LLM missed one
+  // Ensure every deterministic failed execution produces findings for all missed or multi-bug rules
   for (const res of failedResults) {
-    if (analyzedCaseIds.has(res.testCaseId)) continue;
     const tc = caseMap.get(res.testCaseId);
     const target = tc?.target ?? res.requestLog?.url ?? 'unknown';
-    const meta = buildDeterministicFindingMeta(res, target);
-    findings.push({
-      id: `find_${findings.length + 1}`,
+    appendDeterministicFindingsForResult(
+      findings,
       runId,
-      testCaseId: res.testCaseId,
-      title: meta.title,
-      severity: meta.severity,
-      category: meta.category,
+      res,
+      tc,
       target,
-      dedupeKey: res.dedupeKey ?? tc?.dedupeKey,
-      description: redactString(res.summary),
-      expectedBehavior: tc?.expected_safe_behavior ?? 'Safe behavior expected',
-      observedBehavior: redactString(res.summary),
-      remediation: meta.remediation,
-      evidenceKeys: res.evidenceKeys,
-      timestamp: now,
-    });
+      now,
+      analyzedCaseTitles.get(res.testCaseId)
+    );
   }
+
+  const alreadyFailedRouteKeys = new Set(
+    existingCases
+      .filter((c) => {
+        const res = results.find((r) => r.testCaseId === c.id);
+        return Boolean(res && !res.ok && !res.skippedReason);
+      })
+      .map((c) => {
+        const m = (c.params?.method ?? (c.target.includes(' ') ? c.target.split(/\s+/)[0] : 'GET')).toUpperCase();
+        const p = normalizeRoutePath(c.params?.path ?? c.target.split(/\s+/).pop() ?? '/');
+        return `${m} ${p}`;
+      })
+  );
 
   let seq = existingCases.length + 1;
   const followUpCases: TestCase[] = (analysis.followUpRequests ?? [])
+    .filter((req) => {
+      if (!req || (typeof req.path !== 'string' && typeof req.target !== 'string')) return false;
+      const reqMethod = String(req.method ?? 'GET').toUpperCase();
+      const reqPath = normalizeRoutePath(
+        (typeof req.path === 'string' && req.path.trim()) ||
+          String(req.target ?? '/').split(/\s+/).pop() ||
+          '/'
+      );
+      return !alreadyFailedRouteKeys.has(`${reqMethod} ${reqPath}`);
+    })
     .slice(0, 2)
-    .filter((req) => req.path || req.target)
-    .map((req) => ({
-      id: `tc_${String(seq++).padStart(4, '0')}`,
-      runId,
-      type: 'api_security',
-      platform: 'api',
-      target: req.target,
-      hypothesis: req.hypothesis,
-      expected_safe_behavior: 'Targeted follow-up confirms proper server-side enforcement',
-      steps: [`Re-verify ${req.target} with focused boundary & auth checks`],
-      params: {
-        method: (req.method ?? 'GET').toUpperCase(),
-        path: req.path ?? req.target.split(' ').pop(),
-      },
-      lineage: { source: 'analyst_feedback', refId: runId },
-      status: 'queued',
-      createdAt: now,
-    }));
+    .map((req) => {
+      const targetStr = String(req.target ?? req.path ?? '').trim() || '/';
+      return {
+        id: `tc_${String(seq++).padStart(4, '0')}`,
+        runId,
+        type: 'api_security' as const,
+        platform: 'api' as const,
+        target: targetStr,
+        hypothesis: String(req.hypothesis ?? 'Re-verify target security boundary'),
+        expected_safe_behavior: 'Targeted follow-up confirms proper server-side enforcement',
+        steps: [`Re-verify ${targetStr} with focused boundary & auth checks`],
+        params: {
+          method: String(req.method ?? 'GET').toUpperCase(),
+          path: (typeof req.path === 'string' && req.path.trim()) || targetStr.split(/\s+/).pop() || '/',
+        },
+        lineage: { source: 'analyst_feedback' as const, refId: runId },
+        status: 'queued' as const,
+        createdAt: now,
+      };
+    });
 
   emit({
     plane: 'brain',
@@ -1845,8 +2171,16 @@ const SEVERITY_RANK: Record<FindingSeverity, number> = {
 };
 
 function findingGroupKey(f: Finding): string {
-  if (f.dedupeKey) return `k::${f.dedupeKey}`;
+  const combined = `${f.title} ${f.observedBehavior} ${f.description}`;
+  if (f.category !== 'manifest_contradiction' && /jwt alg:none|unsigned jwt.*alg:none|unsigned.*admin token accepted/i.test(combined)) {
+    return 'k::shared:jwt-alg-none';
+  }
   const normTarget = f.target.toLowerCase().replace(/\?.*$/, '').trim();
+  const routeOnly = normTarget.replace(/^(?:get|post|put|patch|delete|form)\s+/i, '').trim();
+  if (f.category !== 'manifest_contradiction' && /stored.*(?:html|xss|unescaped injected dom)|unescaped.*review/i.test(combined) && routeOnly.startsWith('/')) {
+    return `g::stored-xss::${routeOnly}`;
+  }
+  if (f.dedupeKey) return `k::${f.dedupeKey}`;
   const normObserved = f.observedBehavior.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 120);
   const bucket = f.category === 'manifest_contradiction' ? 'mc' : 'finding';
   return `g::${bucket}::${normTarget}::${normObserved}`;
@@ -1854,8 +2188,13 @@ function findingGroupKey(f: Finding): string {
 
 export function consolidateFindings(findings: Finding[]): Finding[] {
   const merged = new Map<string, Finding>();
+  const targetsByKey = new Map<string, Set<string>>();
   for (const item of findings) {
     const key = findingGroupKey(item);
+    const tSet = targetsByKey.get(key) ?? new Set<string>();
+    if (item.target) tSet.add(item.target);
+    targetsByKey.set(key, tSet);
+
     const existing = merged.get(key);
     if (!existing) {
       merged.set(key, {
@@ -1873,6 +2212,18 @@ export function consolidateFindings(findings: Finding[]): Finding[] {
       evidenceKeys: [...new Set([...existing.evidenceKeys, ...item.evidenceKeys])],
     });
   }
+  const jwtShared = merged.get('k::shared:jwt-alg-none');
+  const jwtTargets = [...(targetsByKey.get('k::shared:jwt-alg-none') ?? [])];
+  if (jwtShared && jwtTargets.length > 1) {
+    const preview = `${jwtTargets.slice(0, 4).join(', ')}${jwtTargets.length > 4 ? ` (+${jwtTargets.length - 4} more)` : ''}`;
+    merged.set('k::shared:jwt-alg-none', {
+      ...jwtShared,
+      title: `Unsigned JWT (alg:none) accepted across ${jwtTargets.length} protected routes`,
+      target: preview,
+      observedBehavior: `Unsigned alg:none admin JWT accepted on ${jwtTargets.length} routes: ${jwtTargets.join(', ')}.`,
+      description: `Shared JWT verification flaw allows unsigned alg:none tokens across ${jwtTargets.length} endpoints (${jwtTargets.join(', ')}).`,
+    });
+  }
   return [...merged.values()];
 }
 
@@ -1887,146 +2238,259 @@ const DETERMINISTIC_FINDING_RULES: Array<{
   category: Finding['category'];
   remediation: string;
 }> = [
-  {
-    pattern: /path traversal/i,
-    title: (t) => `Path traversal exposing server files via ${t}`,
-    severity: 'critical',
-    category: 'security',
-    remediation: 'Resolve requested filenames under an explicit safe directory and reject ".." or out-of-root paths.',
-  },
-  {
-    pattern: /sensitive credential|secret material exposed/i,
-    title: (t) => `Unauthenticated secret & sensitive data exposure on ${t}`,
-    severity: 'critical',
-    category: 'auth',
-    remediation: 'Require verified server-side session authentication and strip credentials/secrets from responses.',
-  },
-  {
-    pattern: /unauthenticated|missing authentication before lookup/i,
-    title: (t) => `Missing server-side authentication/authorization on ${t}`,
-    severity: 'high',
-    category: 'auth',
-    remediation: 'Enforce requireAuth/requireAdmin middleware before route lookups and restrict permissive wildcard CORS.',
-  },
-  {
-    pattern: /missing frontend http security headers/i,
-    title: (t) => `Missing HTTP security headers (CSP, X-Frame-Options, X-Content-Type-Options) on ${t}`,
-    severity: 'medium',
-    category: 'security',
-    remediation: 'Send Content-Security-Policy, X-Frame-Options, and X-Content-Type-Options: nosniff on HTML responses.',
-  },
-  {
-    pattern: /open redirect/i,
-    title: (t) => `Open redirect via unvalidated destination on ${t}`,
-    severity: 'medium',
-    category: 'security',
-    remediation: 'Restrict redirect targets to relative paths or an explicit same-origin allowlist.',
-  },
-  {
-    pattern: /stored unescaped|unescaped injected dom|review-form/i,
-    title: (t) => `Stored HTML/XSS injection on ${t}`,
-    severity: 'high',
-    category: 'security',
-    remediation: 'HTML-escape stored user input server-side and render untrusted text via textContent instead of innerHTML.',
-  },
-  {
-    pattern: /unescaped html markup reflected/i,
-    title: (t) => `Reflected HTML/XSS injection on ${t}`,
-    severity: 'high',
-    category: 'security',
-    remediation: 'HTML-encode reflected query and form parameters before embedding them in server HTML responses.',
-  },
-  {
-    pattern: /dom xss|probe_dom_xss|#qa-hash-xss/i,
-    title: (t) => `DOM-based XSS via client sink on ${t}`,
-    severity: 'high',
-    category: 'security',
-    remediation: 'Render URL hash and query banner text using textContent rather than innerHTML.',
-  },
-  {
-    pattern: /missing httponly|localstorage.*token|role cookie|discountpercent|client-controlled/i,
-    title: (t) => `Client-trusted token, storage, or price tampering on ${t}`,
-    severity: 'high',
-    category: 'auth',
-    remediation: 'Keep session tokens in HttpOnly/SameSite cookies and compute authorization roles and checkout totals server-side.',
-  },
-  {
-    pattern: /idor|ord-100|sibling identifiers/i,
-    title: (t) => `Broken object-level access control (IDOR) on ${t}`,
-    severity: 'high',
-    category: 'auth',
-    remediation: 'Verify authenticated record ownership before returning individual order or account data.',
-  },
-  {
-    pattern: /http 500|stack trace/i,
-    title: (t) => `Unhandled HTTP 500 & stack trace disclosure on ${t}`,
-    severity: 'medium',
-    category: 'security',
-    remediation: 'Validate query parameters safely and return sanitized error responses without internal stack traces.',
-  },
-  {
-    pattern: /no brute-force rate limiting|no rate limit/i,
-    title: (t) => `Missing rate limiting (HTTP 429) on ${t}`,
-    severity: 'medium',
-    category: 'security',
-    remediation: 'Add per-IP or per-session rate limiting returning HTTP 429 Too Many Requests on auth and write routes.',
-  },
-  {
-    pattern: /cross-origin|csrf/i,
-    title: (t) => `Missing CSRF/Origin validation on ${t}`,
-    severity: 'medium',
-    category: 'security',
-    remediation: 'Enforce same-origin checks or anti-CSRF tokens on state-changing requests.',
-  },
-];
+    {
+      pattern: /jwt alg:none|unsigned.*token.*accepted/i,
+      title: (t) => `JWT alg:none signature bypass accepted on ${t}`,
+      severity: 'critical',
+      category: 'auth',
+      remediation: 'Reject tokens with alg="none", enforce an explicit asymmetric/HMAC algorithm allowlist, and verify signatures on every request.',
+    },
+    {
+      pattern: /ssrf|internal metadata|internal loopback/i,
+      title: (t) => `Server-Side Request Forgery (SSRF) on ${t}`,
+      severity: 'critical',
+      category: 'security',
+      remediation: 'Validate outbound URLs against an explicit host allowlist, block loopback/link-local/private IP ranges, and disable HTTP redirects on server-side fetchers.',
+    },
+    {
+      pattern: /reset code|debugresetcode|verification code.*leaked|otp.*leaked/i,
+      title: (t) => `Password-reset or OTP verification code leaked in response on ${t}`,
+      severity: 'critical',
+      category: 'auth',
+      remediation: 'Generate cryptographically random reset tokens, never include reset codes in HTTP responses, and deliver them strictly out-of-band.',
+    },
+    {
+      pattern: /negative\/tampered|hidden\/client form field|mass assignment/i,
+      title: (t) => `Business-logic tampering or mass assignment on ${t}`,
+      severity: 'high',
+      category: 'security',
+      remediation: 'Validate positive numeric bounds server-side, compute totals/discounts on the backend, and whitelist mutable fields to block role/balance escalation.',
+    },
+    {
+      pattern: /concurrent race-condition|parallel .* requests succeeded/i,
+      title: (t) => `Concurrent race-condition / missing idempotency lock on ${t}`,
+      severity: 'high',
+      category: 'security',
+      remediation: 'Wrap state mutations in atomic transactions, locks, or unique idempotency constraints to prevent duplicate redemptions or overselling.',
+    },
+    {
+      pattern: /path traversal/i,
+      title: (t) => `Path traversal exposing server files via ${t}`,
+      severity: 'critical',
+      category: 'security',
+      remediation: 'Resolve requested filenames under an explicit safe directory and reject ".." or out-of-root paths.',
+    },
+    {
+      pattern: /sensitive credential|secret material exposed/i,
+      title: (t) => `Unauthenticated secret & sensitive data exposure on ${t}`,
+      severity: 'critical',
+      category: 'auth',
+      remediation: 'Require verified server-side session authentication and strip credentials/secrets from responses.',
+    },
+    {
+      pattern: /unauthenticated|missing authentication before lookup/i,
+      title: (t) => `Missing server-side authentication/authorization on ${t}`,
+      severity: 'high',
+      category: 'auth',
+      remediation: 'Enforce requireAuth/requireAdmin middleware before route lookups and restrict permissive wildcard CORS.',
+    },
+    {
+      pattern: /missing frontend http security headers/i,
+      title: (t) => `Missing HTTP security headers (CSP, X-Frame-Options, X-Content-Type-Options) on ${t}`,
+      severity: 'medium',
+      category: 'security',
+      remediation: 'Send Content-Security-Policy, X-Frame-Options, and X-Content-Type-Options: nosniff on HTML responses.',
+    },
+    {
+      pattern: /open redirect/i,
+      title: (t) => `Open redirect via unvalidated destination on ${t}`,
+      severity: 'medium',
+      category: 'security',
+      remediation: 'Restrict redirect targets to relative paths or an explicit same-origin allowlist.',
+    },
+    {
+      pattern: /stored unescaped|unescaped injected dom|review-form/i,
+      title: (t) => `Stored HTML/XSS injection on ${t}`,
+      severity: 'high',
+      category: 'security',
+      remediation: 'HTML-escape stored user input server-side and render untrusted text via textContent instead of innerHTML.',
+    },
+    {
+      pattern: /unescaped html markup reflected/i,
+      title: (t) => `Reflected HTML/XSS injection on ${t}`,
+      severity: 'high',
+      category: 'security',
+      remediation: 'HTML-encode reflected query and form parameters before embedding them in server HTML responses.',
+    },
+    {
+      pattern: /dom xss|probe_dom_xss|#qa-hash-xss/i,
+      title: (t) => `DOM-based XSS via client sink on ${t}`,
+      severity: 'high',
+      category: 'security',
+      remediation: 'Render URL hash and query banner text using textContent rather than innerHTML.',
+    },
+    {
+      pattern: /missing httponly|localstorage.*token|role cookie|discountpercent|client-controlled/i,
+      title: (t) => `Client-trusted token, storage, or price tampering on ${t}`,
+      severity: 'high',
+      category: 'auth',
+      remediation: 'Keep session tokens in HttpOnly/SameSite cookies and compute authorization roles and checkout totals server-side.',
+    },
+    {
+      pattern: /idor|ord-100|sibling identifiers/i,
+      title: (t) => `Broken object-level access control (IDOR) on ${t}`,
+      severity: 'high',
+      category: 'auth',
+      remediation: 'Verify authenticated record ownership before returning individual order or account data.',
+    },
+    {
+      pattern: /http 500|stack trace/i,
+      title: (t) => `Unhandled HTTP 500 & stack trace disclosure on ${t}`,
+      severity: 'medium',
+      category: 'security',
+      remediation: 'Validate query parameters safely and return sanitized error responses without internal stack traces.',
+    },
+    {
+      pattern: /no brute-force rate limiting|no rate limit/i,
+      title: (t) => `Missing rate limiting (HTTP 429) on ${t}`,
+      severity: 'medium',
+      category: 'security',
+      remediation: 'Add per-IP or per-session rate limiting returning HTTP 429 Too Many Requests on auth and write routes.',
+    },
+    {
+      pattern: /cross-origin|csrf/i,
+      title: (t) => `Missing CSRF/Origin validation on ${t}`,
+      severity: 'medium',
+      category: 'security',
+      remediation: 'Enforce same-origin checks or anti-CSRF tokens on state-changing requests.',
+    },
+  ];
 
-function buildDeterministicFindingMeta(
-  res: ExecutionResult,
-  target: string
-): { title: string; severity: FindingSeverity; category: Finding['category']; remediation: string } {
-  const hay = `${res.summary} ${res.dedupeKey ?? ''} ${target}`;
-  for (const rule of DETERMINISTIC_FINDING_RULES) {
-    if (rule.pattern.test(hay)) {
-      return {
-        title: rule.title(target),
-        severity: rule.severity,
-        category: rule.category,
-        remediation: rule.remediation,
-      };
-    }
-  }
-  return {
-    title: `Security check failed target expectation on ${target}`,
-    severity: /auth|idor|bypass|race/i.test(hay) ? 'high' : 'medium',
-    category: /auth|idor/i.test(hay) ? 'auth' : res.type === 'chaos' || res.type === 'api_load' ? 'resilience' : 'security',
-    remediation: 'Inspect endpoint handler, input validation, and server-side authorization checks.',
-  };
+interface DeterministicFindingMeta {
+  ruleIndex: number;
+  title: string;
+  severity: FindingSeverity;
+  category: Finding['category'];
+  remediation: string;
+  observedSummary: string;
 }
 
-function deriveFindingsFromResults(run: RunRecord): Finding[] {
-  const cases = new Map(run.testCases.map((tc) => [tc.id, tc]));
-  const derived: Finding[] = [];
-  for (const r of run.results) {
-    const tc = cases.get(r.testCaseId);
-    if (r.ok || r.skippedReason || isExecutorCrashResult(r, tc)) continue;
-    const target = tc?.target ?? r.requestLog?.url ?? r.testCaseId;
-    const meta = buildDeterministicFindingMeta(r, target);
-    derived.push({
-      id: `find_${derived.length + 1}`,
-      runId: run.id,
+function buildDeterministicFindingsMeta(
+  res: ExecutionResult,
+  target: string
+): DeterministicFindingMeta[] {
+  const segments = res.summary
+    .split(/\s*;\s+|\s+\|\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const byRule = new Map<number, DeterministicFindingMeta>();
+
+  for (const seg of segments) {
+    const segHay = `${seg} ${res.dedupeKey ?? ''} ${target}`;
+    for (let idx = 0; idx < DETERMINISTIC_FINDING_RULES.length; idx += 1) {
+      const rule = DETERMINISTIC_FINDING_RULES[idx];
+      if (rule.pattern.test(segHay)) {
+        if (!byRule.has(idx)) {
+          byRule.set(idx, {
+            ruleIndex: idx,
+            title: rule.title(target),
+            severity: rule.severity,
+            category: rule.category,
+            remediation: rule.remediation,
+            observedSummary: seg,
+          });
+        }
+        break;
+      }
+    }
+  }
+
+  if (byRule.size > 0) {
+    return [...byRule.values()];
+  }
+
+  const hay = `${res.summary} ${res.dedupeKey ?? ''} ${target}`;
+  for (let idx = 0; idx < DETERMINISTIC_FINDING_RULES.length; idx += 1) {
+    const rule = DETERMINISTIC_FINDING_RULES[idx];
+    if (rule.pattern.test(hay)) {
+      return [
+        {
+          ruleIndex: idx,
+          title: rule.title(target),
+          severity: rule.severity,
+          category: rule.category,
+          remediation: rule.remediation,
+          observedSummary: res.summary,
+        },
+      ];
+    }
+  }
+  return [
+    {
+      ruleIndex: -1,
+      title: `Security check failed target expectation on ${target}`,
+      severity: /auth|idor|bypass|race/i.test(hay) ? 'high' : 'medium',
+      category: /auth|idor/i.test(hay) ? 'auth' : res.type === 'chaos' || res.type === 'api_load' ? 'resilience' : 'security',
+      remediation: 'Inspect endpoint handler, input validation, and server-side authorization checks.',
+      observedSummary: res.summary,
+    },
+  ];
+}
+
+function appendDeterministicFindingsForResult(
+  out: Finding[],
+  runId: string,
+  r: ExecutionResult,
+  tc: TestCase | undefined,
+  target: string,
+  fallbackTs: string,
+  existingAnalystTitleText?: string
+): void {
+  const metas = buildDeterministicFindingsMeta(r, target);
+  const alreadyCoveredByAnalyst = Boolean(existingAnalystTitleText);
+  if (alreadyCoveredByAnalyst && metas.length <= 1) return;
+
+  const baseDedupe = r.dedupeKey ?? tc?.dedupeKey;
+  for (const meta of metas) {
+    if (alreadyCoveredByAnalyst && meta.ruleIndex >= 0) {
+      const rule = DETERMINISTIC_FINDING_RULES[meta.ruleIndex];
+      if (rule && rule.pattern.test(existingAnalystTitleText!)) continue;
+    }
+    const dedupeKey =
+      metas.length > 1 && meta.ruleIndex >= 0
+        ? baseDedupe
+          ? `${baseDedupe}:rule_${meta.ruleIndex}`
+          : `rule_${meta.ruleIndex}:${target.toLowerCase().replace(/\?.*$/, '').trim()}`
+        : baseDedupe;
+    const summaryText = redactString(metas.length > 1 ? meta.observedSummary : r.summary);
+    out.push({
+      id: `find_${out.length + 1}`,
+      runId,
       testCaseId: r.testCaseId,
       title: meta.title,
       severity: meta.severity,
       category: meta.category,
       target,
-      dedupeKey: r.dedupeKey ?? tc?.dedupeKey,
-      description: redactString(r.summary),
+      dedupeKey,
+      description: summaryText,
       expectedBehavior: tc?.expected_safe_behavior ?? 'Safe behavior expected',
-      observedBehavior: redactString(r.summary),
+      observedBehavior: summaryText,
       remediation: meta.remediation,
       evidenceKeys: [...r.evidenceKeys],
-      timestamp: r.timestamp || new Date().toISOString(),
+      timestamp: r.timestamp || fallbackTs,
     });
+  }
+}
+
+function deriveFindingsFromResults(run: RunRecord): Finding[] {
+  const cases = new Map(run.testCases.map((tc) => [tc.id, tc]));
+  const derived: Finding[] = [];
+  const now = new Date().toISOString();
+  for (const r of run.results) {
+    const tc = cases.get(r.testCaseId);
+    if (r.ok || r.skippedReason || isExecutorCrashResult(r, tc)) continue;
+    const target = tc?.target ?? r.requestLog?.url ?? r.testCaseId;
+    appendDeterministicFindingsForResult(derived, run.id, r, tc, target, now);
   }
   return derived;
 }
@@ -2097,6 +2561,7 @@ export async function compileFinalReport(
   >();
   for (const r of run.results) {
     const tc = run.testCases.find((c) => c.id === r.testCaseId);
+    if (tc?.platform !== 'api' && r.type !== 'api_load' && r.type !== 'api_security') continue;
     const key = tc?.target ?? r.testCaseId;
     const entry = metricsMap.get(key) ?? { requests: 0, totalLatency: 0, count: 0, failures: 0 };
     entry.requests += r.metrics?.totalRequests ?? (r.skippedReason ? 0 : 1);

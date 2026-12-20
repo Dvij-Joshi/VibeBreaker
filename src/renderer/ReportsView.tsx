@@ -155,6 +155,7 @@ export function ReportsView({
 }: Props) {
   const [selectedLayer, setSelectedLayer] = useState<LayerFilter>('all');
   const [subView, setSubView] = useState<ReportSubView>('inspector');
+  const [telemetryView, setTelemetryView] = useState<'charts' | 'table'>('charts');
   const [selectedFindingId, setSelectedFindingId] = useState<string>('');
   const [severityFilter, setSeverityFilter] = useState<'all' | 'high_crit'>('all');
 
@@ -533,55 +534,225 @@ export function ReportsView({
                   : ''
               }`}
             >
-              {(report?.endpointMetrics?.length ?? 0) > 0 && (
-                <div className="panel">
-                  <div className="panel-head">
-                    <div className="row gap-xs">
-                      <ZapIcon size={15} />
-                      <span>Load &amp; Rate-Limit Telemetry (autocannon)</span>
+              {(report?.endpointMetrics?.length ?? 0) > 0 && (() => {
+                const metrics = report!.endpointMetrics;
+                const totalReqs = metrics.reduce((sum, m) => sum + m.requests, 0);
+                const peakRps = Math.max(0, ...metrics.map((m) => m.rps ?? 0));
+                const total429 = metrics.reduce((sum, m) => sum + (m.statusCounts?.s429 ?? 0), 0);
+                const totalErr = metrics.reduce((sum, m) => sum + m.failures, 0);
+                const loadBenchmarks = metrics
+                  .filter((m) => m.rps !== undefined || m.requests >= 10)
+                  .slice()
+                  .sort((a, b) => b.requests - a.requests);
+                const slowestBars = metrics
+                  .filter((m) => m.requests > 0 && m.avgLatencyMs > 0)
+                  .slice()
+                  .sort((a, b) => b.avgLatencyMs - a.avgLatencyMs)
+                  .slice(0, 8);
+                const maxBarLatency = Math.max(1, ...slowestBars.map((m) => m.avgLatencyMs));
+                const sortedTableRows = metrics
+                  .slice()
+                  .sort((a, b) => (b.rps ?? 0) - (a.rps ?? 0) || b.requests - a.requests || b.avgLatencyMs - a.avgLatencyMs);
+
+                return (
+                  <div className="panel">
+                    <div className="panel-head wrap">
+                      <div className="row gap-xs">
+                        <ZapIcon size={15} />
+                        <span>Load &amp; Latency Telemetry</span>
+                        <span className="pill">{metrics.length} endpoints</span>
+                      </div>
+                      <div className="segmented-pills" role="tablist" aria-label="Telemetry display mode">
+                        {(
+                          [
+                            { id: 'charts', label: 'Charts' },
+                            { id: 'table', label: `Table (${metrics.length})` },
+                          ] as const
+                        ).map((opt) => {
+                          const active = telemetryView === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={active}
+                              className={`seg-btn ${active ? 'is-selected' : ''}`}
+                              onClick={() => setTelemetryView(opt.id)}
+                            >
+                              {active && (
+                                <motion.span
+                                  layoutId="telemetryViewPill"
+                                  className="seg-indicator seg-dark"
+                                  transition={SPRING_SNAPPY}
+                                />
+                              )}
+                              <span className="seg-text">{opt.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                    <span className="pill">{report!.endpointMetrics.length} endpoint(s)</span>
+
+                    <div className="lh-cwv-strip" style={{ marginBottom: 12 }}>
+                      <div className="lh-cwv-cell">
+                        <small>Total Reqs</small>
+                        <strong className="mono">{totalReqs.toLocaleString()}</strong>
+                      </div>
+                      <div className="lh-cwv-cell">
+                        <small>Peak RPS</small>
+                        <strong className="mono">{peakRps > 0 ? peakRps : '—'}</strong>
+                      </div>
+                      <div className="lh-cwv-cell">
+                        <small>HTTP 429s</small>
+                        <strong className="mono">{total429}</strong>
+                      </div>
+                      <div className="lh-cwv-cell">
+                        <small>Failed Probes</small>
+                        <strong className="mono">{totalErr}</strong>
+                      </div>
+                    </div>
+
+                    {telemetryView === 'charts' ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                        {loadBenchmarks.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            <div className="tiny muted" style={{ fontWeight: 600 }}>
+                              AUTOCANNON &amp; RATE-LIMIT BURSTS
+                            </div>
+                            {loadBenchmarks.slice(0, 4).map((m) => {
+                              const pMax = Math.max(1, m.p99Ms ?? m.p95Ms ?? m.avgLatencyMs);
+                              const avgW = Math.min(100, (m.avgLatencyMs / pMax) * 100);
+                              const p95W = m.p95Ms ? Math.min(100, (m.p95Ms / pMax) * 100) : avgW;
+                              return (
+                                <div key={m.target} className="agent-editor-panel" style={{ padding: '10px 12px' }}>
+                                  <div className="row between wrap gap-xs" style={{ marginBottom: 6 }}>
+                                    <span className="mono tiny" style={{ fontWeight: 600 }}>{m.target}</span>
+                                    <div className="row wrap gap-xs">
+                                      <span className="pill mono">{m.requests} reqs</span>
+                                      {m.rps !== undefined && <span className="pill pill-ok mono">{m.rps} RPS</span>}
+                                      {m.throughputKBps !== undefined && (
+                                        <span className="pill mono">{m.throughputKBps} KB/s</span>
+                                      )}
+                                      <span className={`pill ${(m.statusCounts?.s429 ?? 0) > 0 ? 'pill-ok' : ''}`}>
+                                        429: {m.statusCounts?.s429 ?? 0}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <div className="row between tiny muted mono" style={{ marginBottom: 4 }}>
+                                    <span>Avg {m.avgLatencyMs}ms</span>
+                                    {m.p95Ms !== undefined && <span>p95 {m.p95Ms}ms</span>}
+                                    {m.p99Ms !== undefined && <span>p99 {m.p99Ms}ms</span>}
+                                  </div>
+                                  <div
+                                    style={{
+                                      position: 'relative',
+                                      height: 7,
+                                      background: 'var(--border)',
+                                      borderRadius: 4,
+                                      overflow: 'hidden',
+                                    }}
+                                  >
+                                    {m.p99Ms !== undefined && (
+                                      <div style={{ position: 'absolute', inset: 0, width: '100%', background: 'var(--sun)', opacity: 0.55 }} />
+                                    )}
+                                    <div style={{ position: 'absolute', top: 0, bottom: 0, left: 0, width: `${p95W}%`, background: 'var(--warn)', opacity: 0.7 }} />
+                                    <div style={{ position: 'absolute', top: 0, bottom: 0, left: 0, width: `${avgW}%`, background: 'var(--shadow-grey)' }} />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {slowestBars.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                            <div className="row between tiny muted">
+                              <span style={{ fontWeight: 600 }}>TOP {slowestBars.length} SLOWEST CHECKS (MS)</span>
+                              <span>Peak: {maxBarLatency} ms</span>
+                            </div>
+                            {slowestBars.map((m) => {
+                              const pct = Math.max(2, (m.avgLatencyMs / maxBarLatency) * 100);
+                              const color =
+                                m.failures > 0
+                                  ? 'var(--danger)'
+                                  : m.avgLatencyMs >= 500
+                                    ? 'var(--sun)'
+                                    : 'var(--shadow-grey)';
+                              return (
+                                <div key={m.target}>
+                                  <div className="row between tiny" style={{ marginBottom: 2, gap: 8 }}>
+                                    <span
+                                      className="mono"
+                                      title={m.target}
+                                      style={{
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                        minWidth: 0,
+                                      }}
+                                    >
+                                      {m.target}
+                                    </span>
+                                    <span className="mono muted" style={{ flexShrink: 0 }}>
+                                      {m.avgLatencyMs} ms · {m.requests}r
+                                    </span>
+                                  </div>
+                                  <div
+                                    style={{
+                                      height: 6,
+                                      background: 'var(--paper-soft)',
+                                      border: '1px solid var(--border)',
+                                      borderRadius: 4,
+                                      overflow: 'hidden',
+                                    }}
+                                  >
+                                    <div style={{ width: `${pct}%`, height: '100%', background: color }} />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="bench-table-wrap">
+                        <table className="bench-table">
+                          <thead>
+                            <tr>
+                              <th>Target</th>
+                              <th>Reqs</th>
+                              <th>RPS</th>
+                              <th>Avg / p95</th>
+                              <th>429</th>
+                              <th>Err</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {sortedTableRows.map((m) => (
+                              <tr key={m.target}>
+                                <td className="mono tiny" title={m.target} style={{ maxWidth: 210, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                  {m.target}
+                                </td>
+                                <td className="mono">{m.requests}</td>
+                                <td className="mono">{m.rps ?? '—'}</td>
+                                <td className="mono">
+                                  {m.avgLatencyMs} / {m.p95Ms ?? '—'} ms
+                                </td>
+                                <td>
+                                  <span className={`pill ${(m.statusCounts?.s429 ?? 0) > 0 ? 'pill-ok' : ''}`}>
+                                    {m.statusCounts?.s429 ?? 0}
+                                  </span>
+                                </td>
+                                <td className="mono">{m.failures}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                   </div>
-                  <div className="bench-table-wrap">
-                    <table className="bench-table">
-                      <thead>
-                        <tr>
-                          <th>Target</th>
-                          <th>Reqs</th>
-                          <th>RPS</th>
-                          <th>Avg / p95 / p99</th>
-                          <th>KB/s</th>
-                          <th>HTTP 429</th>
-                          <th>Err</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {report!.endpointMetrics.map((m) => (
-                          <tr key={m.target}>
-                            <td className="mono tiny">{m.target}</td>
-                            <td className="mono">{m.requests}</td>
-                            <td className="mono">{m.rps ?? '-'}</td>
-                            <td className="mono">
-                              {m.avgLatencyMs} / {m.p95Ms ?? '-'} / {m.p99Ms ?? '-'} ms
-                            </td>
-                            <td className="mono">{m.throughputKBps ?? '-'}</td>
-                            <td>
-                              <span
-                                className={`pill ${
-                                  (m.statusCounts?.s429 ?? 0) > 0 ? 'pill-ok' : ''
-                                }`}
-                              >
-                                {m.statusCounts?.s429 ?? 0}
-                              </span>
-                            </td>
-                            <td className="mono">{m.failures}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               {reportRun.lighthouseReport && (
                 <div className="panel">

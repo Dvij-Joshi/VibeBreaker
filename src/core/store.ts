@@ -8,21 +8,14 @@ import {
   FinalReport,
   Finding,
   FindingDomain,
+  GatewayUsageEvent,
   RunRecord,
   TargetProject,
 } from '../shared/types.js';
 import { classifyFindingDomain } from './agents.js';
 import { splitCaseOutcomes } from '../shared/caseOutcomes.js';
+import { AGENT_ROLES, createDefaultGatewayConfig, ensureGatewayConfig } from '../shared/gateway.js';
 import { redactString, redactValue } from './safety.js';
-
-const ROLES: AgentRole[] = [
-  'recon',
-  'designer',
-  'analyst',
-  'reporter',
-  'chaos',
-  'browser_decision',
-];
 
 function emptyAgentConfig(): AgentLLMConfig {
   return {
@@ -31,16 +24,17 @@ function emptyAgentConfig(): AgentLLMConfig {
     apiKey: '',
     model: '',
     temperature: 0.2,
-    maxTokens: 2048,
+    maxTokens: 4096,
   };
 }
 
 export function createDefaultSettings(): AppSettings {
   const agents = Object.fromEntries(
-    ROLES.map((role) => [role, emptyAgentConfig()])
+    AGENT_ROLES.map((role) => [role, emptyAgentConfig()])
   ) as Record<AgentRole, AgentLLMConfig>;
 
   return {
+    gateway: createDefaultGatewayConfig(),
     agents,
     safety: {
       allowlist: [],
@@ -61,9 +55,13 @@ export class DataStore {
   private readonly artifactsDir: string;
   private readonly settingsPath: string;
   private readonly projectsPath: string;
+  private readonly gatewayUsagePath: string;
 
   private memoryRuns = new Map<string, RunRecord>();
   private memoryArtifacts = new Map<string, Buffer>();
+  private memoryGatewayUsage: GatewayUsageEvent[] | null = null;
+  private usageWriteQueue: Promise<void> = Promise.resolve();
+  private runSaveQueues = new Map<string, Promise<void>>();
   public readonly warnings: string[] = [];
 
   constructor(baseDir: string) {
@@ -72,6 +70,7 @@ export class DataStore {
     this.artifactsDir = path.join(baseDir, 'artifacts');
     this.settingsPath = path.join(baseDir, 'settings.json');
     this.projectsPath = path.join(baseDir, 'projects.json');
+    this.gatewayUsagePath = path.join(baseDir, 'gateway-usage.json');
   }
 
   async init(): Promise<void> {
@@ -84,10 +83,15 @@ export class DataStore {
       const raw = await fs.readFile(this.settingsPath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<AppSettings>;
       const defaults = createDefaultSettings();
-      return {
+      const merged: AppSettings = {
         groqLimits: parsed.groqLimits ?? DEFAULT_GROQ_LIMITS,
         agents: { ...defaults.agents, ...(parsed.agents ?? {}) },
         safety: { ...defaults.safety, ...(parsed.safety ?? {}) },
+        ...(parsed.gateway ? { gateway: parsed.gateway } : {}),
+      };
+      return {
+        ...merged,
+        gateway: ensureGatewayConfig(merged),
       };
     } catch {
       return createDefaultSettings();
@@ -103,16 +107,26 @@ export class DataStore {
 
   async saveRun(run: RunRecord): Promise<void> {
     this.memoryRuns.set(run.id, structuredClone(run));
-    try {
-      await fs.mkdir(this.runsDir, { recursive: true });
-      const filePath = path.join(this.runsDir, `${this.safeId(run.id)}.json`);
-      const tmp = `${filePath}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify(run, null, 2), 'utf8');
-      await fs.rename(tmp, filePath);
-    } catch (err) {
-      // NFR-11: degrade gracefully and keep run state in memory without crashing executors
-      const msg = `Store write buffered in memory for run ${run.id}: ${err instanceof Error ? err.message : String(err)}`;
-      this.warnings.push(msg);
+    const prev = this.runSaveQueues.get(run.id) ?? Promise.resolve();
+    const next = prev.then(async () => {
+      const latest = this.memoryRuns.get(run.id) ?? run;
+      try {
+        await fs.mkdir(this.runsDir, { recursive: true });
+        const filePath = path.join(this.runsDir, `${this.safeId(run.id)}.json`);
+        const tmp = `${filePath}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+        await fs.writeFile(tmp, JSON.stringify(latest, null, 2), 'utf8');
+        await fs.rename(tmp, filePath);
+      } catch (err) {
+        // NFR-11: degrade gracefully and keep run state in memory without crashing executors
+        const msg = `Store write buffered in memory for run ${run.id}: ${err instanceof Error ? err.message : String(err)}`;
+        this.warnings.push(msg);
+      }
+    });
+    const tracked = next.catch(() => {});
+    this.runSaveQueues.set(run.id, tracked);
+    await next;
+    if (this.runSaveQueues.get(run.id) === tracked) {
+      this.runSaveQueues.delete(run.id);
     }
   }
 
@@ -336,12 +350,25 @@ export class DataStore {
     lines.push(`## Infrastructure Fault Recovery Behavior`, safeReport.chaosRecoverySummary, ``);
 
     if (safeReport.endpointMetrics.length > 0) {
+      const benchMetrics = safeReport.endpointMetrics
+        .filter((m) => m.rps !== undefined || m.requests >= 10)
+        .sort((a, b) => (b.rps ?? 0) - (a.rps ?? 0) || b.requests - a.requests);
+      const singleProbes = safeReport.endpointMetrics.filter((m) => m.rps === undefined && m.requests < 10);
       lines.push(`## Load & Concurrency Telemetry (autocannon)`);
-      lines.push(`| Target | Requests | RPS | Avg (ms) | p95 (ms) | p99 (ms) | KB/s | 429 | Failures |`);
-      lines.push(`| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`);
-      for (const m of safeReport.endpointMetrics) {
+      if (benchMetrics.length > 0) {
+        lines.push(`| Target | Requests | RPS | Avg (ms) | p95 (ms) | p99 (ms) | KB/s | 429 | Failures |`);
+        lines.push(`| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`);
+        for (const m of benchMetrics) {
+          lines.push(
+            `| \`${m.target}\` | ${m.requests} | ${m.rps ?? '-'} | ${m.avgLatencyMs} | ${m.p95Ms ?? '-'} | ${m.p99Ms ?? '-'} | ${m.throughputKBps ?? '-'} | ${m.statusCounts?.s429 ?? 0} | ${m.failures} |`
+          );
+        }
+      }
+      if (singleProbes.length > 0) {
+        const fastest = Math.min(...singleProbes.filter((m) => m.requests > 0).map((m) => m.avgLatencyMs));
+        const slowest = Math.max(0, ...singleProbes.map((m) => m.avgLatencyMs));
         lines.push(
-          `| \`${m.target}\` | ${m.requests} | ${m.rps ?? '-'} | ${m.avgLatencyMs} | ${m.p95Ms ?? '-'} | ${m.p99Ms ?? '-'} | ${m.throughputKBps ?? '-'} | ${m.statusCounts?.s429 ?? 0} | ${m.failures} |`
+          `- **Single-Probe Targets (${singleProbes.length})**: Latency span ${Number.isFinite(fastest) ? fastest : 0}ms – ${slowest}ms.`
         );
       }
       lines.push(``);
@@ -461,6 +488,52 @@ export class DataStore {
     }
     await this.writeProjects(reordered);
     return this.listProjects();
+  }
+
+  async listGatewayUsage(): Promise<GatewayUsageEvent[]> {
+    if (this.memoryGatewayUsage) return structuredClone(this.memoryGatewayUsage);
+    try {
+      const raw = await fs.readFile(this.gatewayUsagePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      const list = Array.isArray(parsed) ? (parsed as GatewayUsageEvent[]) : [];
+      this.memoryGatewayUsage = list.slice(-500);
+      return structuredClone(this.memoryGatewayUsage);
+    } catch {
+      this.memoryGatewayUsage = [];
+      return [];
+    }
+  }
+
+  async appendGatewayUsage(event: GatewayUsageEvent): Promise<void> {
+    const entry = structuredClone(event);
+    this.usageWriteQueue = this.usageWriteQueue.then(async () => {
+      const cur = await this.listGatewayUsage();
+      const next = [...cur, entry].slice(-500);
+      this.memoryGatewayUsage = next;
+      try {
+        await this.init();
+        const tmp = `${this.gatewayUsagePath}.tmp`;
+        await fs.writeFile(tmp, JSON.stringify(next, null, 2), 'utf8');
+        await fs.rename(tmp, this.gatewayUsagePath);
+      } catch (err) {
+        this.warnings.push(
+          `Gateway usage write buffered in memory: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    });
+    await this.usageWriteQueue;
+  }
+
+  async clearGatewayUsage(): Promise<void> {
+    this.usageWriteQueue = this.usageWriteQueue.then(async () => {
+      this.memoryGatewayUsage = [];
+      try {
+        await fs.unlink(this.gatewayUsagePath);
+      } catch {
+        // Ignore if file doesn't exist yet
+      }
+    });
+    await this.usageWriteQueue;
   }
 
   private safeId(id: string): string {
