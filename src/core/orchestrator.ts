@@ -409,14 +409,17 @@ export class RunOrchestrator {
         });
       }
 
-      // Acquire runtime low-privilege session & form/catalog sample hints generically (zero target hardcoding)
+      // Acquire runtime multi-role sessions & form/catalog sample hints generically (zero target hardcoding)
       const sessionCtx = await acquireRunSessionContext(
         ctx,
         run.attackSurface,
         parsedManifest,
-        emit
+        emit,
+        options.roleCredentials
       );
       if (sessionCtx.authSession) ctx.authSession = sessionCtx.authSession;
+      if (sessionCtx.adminSession) ctx.adminSession = sessionCtx.adminSession;
+      if (Object.keys(sessionCtx.roleSessions).length > 0) ctx.roleSessions = sessionCtx.roleSessions;
       ctx.sampleValues = sessionCtx.sampleValues;
 
       // 3. Concurrent multi-agent execution: API worker pool + Browser Agent + Chaos Executor run in parallel

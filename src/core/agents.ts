@@ -18,12 +18,14 @@ import {
   FindingSeverity,
   MonitorEvent,
   PriorRunDiff,
+  RoleCredentialInput,
   RunRecord,
   RunStartOptions,
   SafetyConfig,
   TestCase,
   TestCaseType,
 } from '../shared/types.js';
+import { parseManifestRolesFromYaml } from '../shared/manifestRoles.js';
 import { isAgentExecutionIssue } from '../shared/caseOutcomes.js';
 import { callAgentJson, LLMClient } from './llm.js';
 import { redactString, redactValue } from './safety.js';
@@ -120,11 +122,6 @@ export function parseManifestYaml(rawYaml: string): ParsedManifest {
   const dbRaw = Array.isArray(doc.database) ? doc.database : [];
   const featuresRaw = Array.isArray(doc.features) ? doc.features : [];
   const workflowsRaw = Array.isArray(doc.workflows) ? doc.workflows : [];
-  const rolesRaw = Array.isArray(doc.roles)
-    ? doc.roles
-    : Array.isArray(doc.roles_and_identities)
-      ? doc.roles_and_identities
-      : [];
   const webhooksRaw = Array.isArray(doc.webhooks_and_jobs) ? doc.webhooks_and_jobs : [];
   const authRaw = (doc.auth && typeof doc.auth === 'object' ? doc.auth : {}) as Record<string, unknown>;
   const stackRaw = (doc.tech_stack && typeof doc.tech_stack === 'object' ? doc.tech_stack : {}) as Record<string, unknown>;
@@ -233,20 +230,7 @@ export function parseManifestYaml(rawYaml: string): ParsedManifest {
     })
     .filter((x): x is AttackSurfaceWorkflow => x !== null);
 
-  const roles: AttackSurfaceRole[] = rolesRaw
-    .map((r): AttackSurfaceRole | null => {
-      const obj = (r && typeof r === 'object' ? r : {}) as Record<string, unknown>;
-      const name = String(obj.name ?? obj.role ?? '').trim();
-      if (!name) return null;
-      const rawLogin = obj.sample_login_route ?? obj.loginRoute;
-      return {
-        name,
-        privilegeLevel: Number(obj.privilege_level ?? obj.privilegeLevel ?? 0) || 0,
-        ...(typeof rawLogin === 'string' && rawLogin.trim() ? { loginRoute: rawLogin.trim() } : {}),
-        privilegedRoutes: toStringList(obj.privileged_routes ?? obj.privilegedRoutes),
-      };
-    })
-    .filter((x): x is AttackSurfaceRole => x !== null);
+  const roles: AttackSurfaceRole[] = parseManifestRolesFromYaml(rawYaml);
 
   const webhooksAndJobs = webhooksRaw.map((item) =>
     typeof item === 'string' ? item : JSON.stringify(item)
@@ -795,9 +779,16 @@ export async function acquireRunSessionContext(
   ctx: ExecutorContext,
   surface: AttackSurfaceMap,
   parsedManifest?: ParsedManifest,
-  emit?: (ev: Omit<MonitorEvent, 'id' | 'runId' | 'timestamp'>) => void
-): Promise<{ authSession?: AuthSessionContext; sampleValues: Record<string, string> }> {
+  emit?: (ev: Omit<MonitorEvent, 'id' | 'runId' | 'timestamp'>) => void,
+  roleCredentials?: RoleCredentialInput[]
+): Promise<{
+  authSession?: AuthSessionContext;
+  adminSession?: AuthSessionContext;
+  roleSessions: Record<string, AuthSessionContext>;
+  sampleValues: Record<string, string>;
+}> {
   const sampleValues: Record<string, string> = {};
+  const roleSessions: Record<string, AuthSessionContext> = {};
 
   for (const form of surface.forms) {
     for (const inp of form.inputs) {
@@ -834,22 +825,15 @@ export async function acquireRunSessionContext(
     }
   }
 
-  if (ctx.dryRun) return { sampleValues };
+  if (ctx.dryRun) return { roleSessions, sampleValues };
 
   const passwordForm = surface.forms.find((f) => f.inputs.some((i) => i.type === 'password'));
-  const credBody: Record<string, string> = {};
-  if (passwordForm) {
-    for (const inp of passwordForm.inputs) {
-      if (inp.defaultValue) credBody[inp.name] = inp.defaultValue;
-    }
-  }
-
   const lowestRole = [...(parsedManifest?.roles ?? [])].sort(
     (a, b) => a.privilegeLevel - b.privilegeLevel
   )[0];
   const roleLoginSpec = lowestRole?.loginRoute ? parseEntryRouteSpec(lowestRole.loginRoute) : undefined;
 
-  const loginPaths = [
+  const baseLoginPaths = [
     ...new Set(
       [
         roleLoginSpec?.path,
@@ -858,7 +842,7 @@ export async function acquireRunSessionContext(
           .filter(
             (r) =>
               r.method === 'POST' &&
-              /(?:login|signin|sign-in|auth\/session|\/session|auth\/token)$/i.test(r.path) &&
+              /(?:login|signin|sign-in|auth\/login|auth\/session|\/session|auth\/token)$/i.test(r.path) &&
               !/logout|forgot|reset|refresh/i.test(r.path)
           )
           .map((r) => r.path),
@@ -866,7 +850,7 @@ export async function acquireRunSessionContext(
           .filter(
             (r) =>
               r.method === 'POST' &&
-              /(?:login|signin|sign-in|auth\/session|\/session|auth\/token)$/i.test(r.path) &&
+              /(?:login|signin|sign-in|auth\/login|auth\/session|\/session|auth\/token)$/i.test(r.path) &&
               !/logout|forgot|reset|refresh/i.test(r.path)
           )
           .map((r) => r.path),
@@ -874,107 +858,181 @@ export async function acquireRunSessionContext(
     ),
   ];
 
-  if (Object.keys(credBody).length === 0) {
-    for (const lp of loginPaths) {
-      const mRoute = parsedManifest?.routes.find((r) => r.method === 'POST' && routesMatch(r.path, lp));
-      if (mRoute?.sampleBody) {
-        for (const [k, v] of Object.entries(mRoute.sampleBody)) {
-          if (typeof v === 'string' && v.trim()) credBody[k] = v.trim();
+  const attemptLogin = async (
+    lpCandidates: string[],
+    payloadVariants: Array<Record<string, string>>,
+    roleName: string,
+    privilegeLevel: number
+  ): Promise<AuthSessionContext | undefined> => {
+    for (const lp of lpCandidates) {
+      for (const bodyObj of payloadVariants) {
+        try {
+          const res = await ctx.guardedFetch(new URL(lp, ctx.targetBaseUrl).toString(), {
+            method: 'POST',
+            redirect: 'manual',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bodyObj),
+          });
+          if (!res.ok) continue;
+          const cookieHeader = extractCookiesFromHeaders(res.headers);
+          const bodyText = await res.text();
+          let bearerToken: string | undefined;
+          try {
+            const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+            const directToken =
+              parsed.jwtToken ??
+              parsed.accessToken ??
+              parsed.token ??
+              (parsed.session && typeof parsed.session === 'object'
+                ? (parsed.session as Record<string, unknown>).jwtToken ??
+                  (parsed.session as Record<string, unknown>).token
+                : undefined);
+            if (typeof directToken === 'string' && directToken.trim()) {
+              bearerToken = directToken.trim();
+            }
+          } catch {
+            // Ignore non-JSON login bodies
+          }
+          if (!bearerToken) {
+            const jwtMatch = bodyText.match(/\b(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*)\b/);
+            if (jwtMatch) bearerToken = jwtMatch[1];
+          }
+          if (cookieHeader || bearerToken) {
+            const jwtPayload = bearerToken ? decodeJwtPayloadSafe(bearerToken) : undefined;
+            const email =
+              bodyObj.email ??
+              bodyObj.username ??
+              bodyObj.identifier ??
+              (typeof jwtPayload?.email === 'string' ? jwtPayload.email : undefined);
+            emit?.({
+              plane: 'brain',
+              actor: 'Recon Agent',
+              kind: 'agent_thinking',
+              message: `Authenticated role "${roleName}" via POST ${lp} (${[cookieHeader ? 'cookie' : '', bearerToken ? 'bearer' : ''].filter(Boolean).join('+')}) for dashboard, IDOR & role-escalation checks.`,
+            });
+            return {
+              roleName,
+              privilegeLevel,
+              ...(cookieHeader ? { cookieHeader } : {}),
+              ...(bearerToken ? { bearerToken } : {}),
+              ...(jwtPayload ? { jwtPayload } : {}),
+              ...(email ? { email } : {}),
+              loginPath: lp,
+            };
+          }
+        } catch {
+          // Try next login candidate
         }
-        if (Object.keys(credBody).length > 0) break;
       }
     }
-  }
+    return undefined;
+  };
 
-  if (Object.keys(credBody).length === 0) {
-    const signupRoute = surface.routes.find(
-      (r) => r.method === 'POST' && /(?:register|signup|sign-up)$/i.test(r.path)
+  // 1. Authenticate explicit operator-supplied role credentials (never logging passwords)
+  const suppliedCreds = (roleCredentials ?? []).filter(
+    (rc) => rc.roleName?.trim() && rc.identifier?.trim() && rc.password
+  );
+  for (const rc of suppliedCreds) {
+    const manifestRole = (parsedManifest?.roles ?? []).find(
+      (r) => r.name.toLowerCase() === rc.roleName.trim().toLowerCase()
     );
-    if (signupRoute) {
-      const email = `probe_${Date.now().toString(36)}@probe.local`;
-      const password = 'ProbeUser!2026';
-      try {
-        const regRes = await ctx.guardedFetch(new URL(signupRoute.path, ctx.targetBaseUrl).toString(), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password, name: 'Probe User' }),
-        });
-        if (regRes.ok) {
-          credBody.email = email;
-          credBody.password = password;
-        }
-      } catch {
-        // Ignore signup fallback errors
-      }
-    }
-  }
-
-  if (Object.keys(credBody).length === 0 || loginPaths.length === 0) {
-    return { sampleValues };
-  }
-
-  for (const lp of loginPaths) {
-    try {
-      const res = await ctx.guardedFetch(new URL(lp, ctx.targetBaseUrl).toString(), {
-        method: 'POST',
-        redirect: 'manual',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(credBody),
+    const privLevel = rc.privilegeLevel ?? manifestRole?.privilegeLevel ?? 0;
+    const rcLoginPath = rc.loginRoute
+      ? parseEntryRouteSpec(rc.loginRoute).path
+      : manifestRole?.loginRoute
+        ? parseEntryRouteSpec(manifestRole.loginRoute).path
+        : undefined;
+    const lpCandidates = [...new Set([rcLoginPath, ...baseLoginPaths].filter((p): p is string => Boolean(p)))];
+    const id = rc.identifier.trim();
+    const variants: Array<Record<string, string>> = [
+      { email: id, password: rc.password },
+      ...(id.includes('@') ? [] : [{ username: id, password: rc.password }, { identifier: id, password: rc.password }]),
+    ];
+    const session = await attemptLogin(lpCandidates, variants, rc.roleName.trim(), privLevel);
+    if (session) {
+      roleSessions[session.roleName ?? rc.roleName.trim()] = session;
+    } else {
+      emit?.({
+        plane: 'brain',
+        actor: 'Recon Agent',
+        kind: 'agent_thinking',
+        message: `Role login failed for "${rc.roleName.trim()}" (${id}): verify credentials or login endpoint.`,
       });
-      if (!res.ok) continue;
-      const cookieHeader = extractCookiesFromHeaders(res.headers);
-      const bodyText = await res.text();
-      let bearerToken: string | undefined;
-      try {
-        const parsed = JSON.parse(bodyText) as Record<string, unknown>;
-        const directToken =
-          parsed.jwtToken ??
-          parsed.accessToken ??
-          parsed.token ??
-          (parsed.session && typeof parsed.session === 'object'
-            ? (parsed.session as Record<string, unknown>).jwtToken ??
-            (parsed.session as Record<string, unknown>).token
-            : undefined);
-        if (typeof directToken === 'string' && directToken.trim()) {
-          bearerToken = directToken.trim();
-        }
-      } catch {
-        // Ignore non-JSON login bodies
-      }
-      if (!bearerToken) {
-        const jwtMatch = bodyText.match(/\b(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*)\b/);
-        if (jwtMatch) bearerToken = jwtMatch[1];
-      }
-      if (cookieHeader || bearerToken) {
-        const jwtPayload = bearerToken ? decodeJwtPayloadSafe(bearerToken) : undefined;
-        const email =
-          credBody.email ??
-          credBody.username ??
-          (typeof jwtPayload?.email === 'string' ? jwtPayload.email : undefined);
-        emit?.({
-          plane: 'brain',
-          actor: 'Recon Agent',
-          kind: 'agent_thinking',
-          message: `Acquired low-privilege session via POST ${lp} (${[cookieHeader ? 'cookie' : '', bearerToken ? 'bearer' : ''].filter(Boolean).join('+')
-            }) for business-logic & IDOR verification.`,
-        });
-        return {
-          authSession: {
-            ...(cookieHeader ? { cookieHeader } : {}),
-            ...(bearerToken ? { bearerToken } : {}),
-            ...(jwtPayload ? { jwtPayload } : {}),
-            ...(email ? { email } : {}),
-            loginPath: lp,
-          },
-          sampleValues,
-        };
-      }
-    } catch {
-      // Try next login candidate
     }
   }
 
-  return { sampleValues };
+  // 2. Fall back to prefilled HTML form / manifest sample / /register when no low-privilege role was authenticated
+  const hasLowPriv = Object.values(roleSessions).some(
+    (s) => (s.privilegeLevel ?? 0) <= (lowestRole?.privilegeLevel ?? 1) && !/admin|owner|super/i.test(s.roleName ?? '')
+  );
+  if (!hasLowPriv && baseLoginPaths.length > 0) {
+    const credBody: Record<string, string> = {};
+    if (passwordForm) {
+      for (const inp of passwordForm.inputs) {
+        if (inp.defaultValue) credBody[inp.name] = inp.defaultValue;
+      }
+    }
+    if (Object.keys(credBody).length === 0) {
+      for (const lp of baseLoginPaths) {
+        const mRoute = parsedManifest?.routes.find((r) => r.method === 'POST' && routesMatch(r.path, lp));
+        if (mRoute?.sampleBody) {
+          for (const [k, v] of Object.entries(mRoute.sampleBody)) {
+            if (typeof v === 'string' && v.trim()) credBody[k] = v.trim();
+          }
+          if (Object.keys(credBody).length > 0) break;
+        }
+      }
+    }
+    if (Object.keys(credBody).length === 0) {
+      const signupRoute = surface.routes.find(
+        (r) => r.method === 'POST' && /(?:register|signup|sign-up)$/i.test(r.path)
+      );
+      if (signupRoute) {
+        const email = `probe_${Date.now().toString(36)}@probe.local`;
+        const password = 'ProbeUser!2026';
+        try {
+          const regRes = await ctx.guardedFetch(new URL(signupRoute.path, ctx.targetBaseUrl).toString(), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password, name: 'Probe User' }),
+          });
+          if (regRes.ok) {
+            credBody.email = email;
+            credBody.password = password;
+          }
+        } catch {
+          // Ignore signup fallback errors
+        }
+      }
+    }
+    if (Object.keys(credBody).length > 0) {
+      const fallbackRole = lowestRole?.name ?? 'member';
+      const fallbackPriv = lowestRole?.privilegeLevel ?? 0;
+      const fallbackSession = await attemptLogin(baseLoginPaths, [credBody], fallbackRole, fallbackPriv);
+      if (fallbackSession) {
+        roleSessions[fallbackRole] = fallbackSession;
+      }
+    }
+  }
+
+  const ordered = Object.values(roleSessions).sort(
+    (a, b) => (a.privilegeLevel ?? 0) - (b.privilegeLevel ?? 0)
+  );
+  const authSession = ordered[0];
+  const topSession = ordered[ordered.length - 1];
+  const adminSession =
+    topSession &&
+    ((topSession.privilegeLevel ?? 0) > (authSession?.privilegeLevel ?? 0) ||
+      /admin|owner|super/i.test(topSession.roleName ?? ''))
+      ? topSession
+      : undefined;
+
+  return {
+    ...(authSession ? { authSession } : {}),
+    ...(adminSession ? { adminSession } : {}),
+    roleSessions,
+    sampleValues,
+  };
 }
 
 /**
@@ -1586,6 +1644,66 @@ Return strict JSON: {"testCases":[{
     }
   }
 
+  // Ensure role-declared privileged endpoints (e.g. admin dashboards & settings) carry role constraints
+  const minRoleLevel = (parsedManifest?.roles ?? []).reduce(
+    (min, r) => Math.min(min, r.privilegeLevel),
+    Number.POSITIVE_INFINITY
+  );
+  for (const role of parsedManifest?.roles ?? []) {
+    for (const rawEntry of role.privilegedRoutes) {
+      const spec = parseEntryRouteSpec(rawEntry);
+      if (!spec.path) continue;
+      const existing = cases.find(
+        (c) =>
+          c.type === 'api_security' &&
+          c.params?.path &&
+          routesMatch(c.params.path, spec.path) &&
+          (c.params.method ?? 'GET').toUpperCase() === spec.method
+      );
+      if (existing) {
+        const curRoles = existing.params?.rolesAllowed ?? [];
+        if (!curRoles.includes(role.name)) {
+          existing.params = {
+            ...existing.params,
+            rolesAllowed: [...curRoles, role.name],
+            requiresAuth: true,
+          };
+        }
+      } else {
+        const matchedRoute = manifestRouteByKey(spec.method, spec.path);
+        const bodyFields = matchedRoute?.bodyFields ?? [];
+        const sampleBody =
+          matchedRoute?.sampleBody ?? (bodyFields.length ? buildSampleBodyFromFields(bodyFields) : undefined);
+        cases.push({
+          id: nextId(),
+          runId,
+          type: 'api_security',
+          platform: 'api',
+          target: `${spec.method} ${spec.path}`,
+          hypothesis: `Role "${role.name}" route ${spec.method} ${spec.path} enforces role authorization and validates privileged inputs`,
+          expected_safe_behavior: `Lower-privilege roles receive HTTP 403 and privileged role (${role.name}) actions stay hardened`,
+          steps: [
+            `Probe ${spec.method} ${spec.path} unauthenticated and across lower-privilege role sessions`,
+            ...(role.privilegeLevel > minRoleLevel
+              ? [`Replay as authenticated "${role.name}" session to audit settings/dashboard inputs`]
+              : []),
+          ],
+          params: {
+            method: spec.method,
+            path: spec.path,
+            ...(bodyFields.length ? { bodyFields } : {}),
+            ...(sampleBody ? { sampleBody } : {}),
+            rolesAllowed: [role.name],
+            requiresAuth: true,
+          },
+          lineage: { source: 'manifest', refId: role.name },
+          status: 'queued',
+          createdAt: now,
+        });
+      }
+    }
+  }
+
   // Ensure at least one api_load test case unless explicitly skipped (FR-10)
   if (!options.skipLoad && !cases.some((c) => c.type === 'api_load')) {
     const loadTarget = surface.routes.find((r) => r.method === 'GET')?.path ?? '/';
@@ -2093,8 +2211,8 @@ Return strict JSON:
       const reqMethod = String(req.method ?? 'GET').toUpperCase();
       const reqPath = normalizeRoutePath(
         (typeof req.path === 'string' && req.path.trim()) ||
-          String(req.target ?? '/').split(/\s+/).pop() ||
-          '/'
+        String(req.target ?? '/').split(/\s+/).pop() ||
+        '/'
       );
       return !alreadyFailedRouteKeys.has(`${reqMethod} ${reqPath}`);
     })
@@ -2238,6 +2356,20 @@ const DETERMINISTIC_FINDING_RULES: Array<{
   category: Finding['category'];
   remediation: string;
 }> = [
+    {
+      pattern: /privilege escalation.*role|lower-privilege role.*accessed/i,
+      title: (t) => `Vertical privilege escalation (broken role authorization) on ${t}`,
+      severity: 'critical',
+      category: 'auth',
+      remediation: 'Verify the authenticated user role/permissions on the server for every privileged route rather than checking login presence alone.',
+    },
+    {
+      pattern: /ai prompt injection|llm api secret|gsk_[a-z0-9]{8,}/i,
+      title: (t) => `AI prompt injection / LLM secret or markup leakage on ${t}`,
+      severity: 'critical',
+      category: 'security',
+      remediation: 'Isolate system instructions from untrusted input, keep LLM API keys strictly server-side, sanitize/escape AI output before DOM rendering, and bound per-user token usage.',
+    },
     {
       pattern: /jwt alg:none|unsigned.*token.*accepted/i,
       title: (t) => `JWT alg:none signature bypass accepted on ${t}`,

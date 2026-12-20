@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { acquireRunSessionContext, analyzeResultsAndAdapt, compileFinalReport, consolidateFindings, designTestCases, normalizeRoutePath, parseManifestYaml, runLiveRecon } from '../src/core/agents.ts';
+import { parseManifestRolesFromYaml } from '../src/shared/manifestRoles.ts';
 import { splitCaseOutcomes } from '../src/shared/caseOutcomes.ts';
 import { createDockerBrowserAdapter, filterBrowserActionsForScope } from '../src/core/browser-adapter.ts';
 import {
@@ -4019,6 +4020,249 @@ test('ApiExecutor prioritizes live hints, runs race burst first on single-use en
       () => {}
     );
     assert.ok(!designed.some((c) => c.type === 'chaos'));
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Multi-role .breaker credentials authenticate roles, catch vertical escalation, audit admin-only endpoints, and catch AI prompt injection', async () => {
+  let baseUrl = '';
+  const srv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    let jsonBody: Record<string, unknown> = {};
+    try {
+      jsonBody = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+    } catch {
+      jsonBody = {};
+    }
+    const urlPath = (req.url ?? '/').split('?')[0];
+    const cookie = String(req.headers.cookie ?? '');
+    const role = cookie.includes('sid=admin_tok')
+      ? 'admin'
+      : cookie.includes('sid=viewer_tok')
+        ? 'viewer'
+        : null;
+
+    if (req.method === 'POST' && urlPath === '/api/auth/login') {
+      if (jsonBody.email === 'viewer@corp.local' && jsonBody.password === 'view-pass') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'sid=viewer_tok; Path=/' });
+        res.end(JSON.stringify({ ok: true, role: 'viewer' }));
+        return;
+      }
+      if (jsonBody.email === 'admin@corp.local' && jsonBody.password === 'admin-pass') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'sid=admin_tok; Path=/' });
+        res.end(JSON.stringify({ ok: true, role: 'admin' }));
+        return;
+      }
+      res.writeHead(401).end(JSON.stringify({ error: 'Invalid' }));
+      return;
+    }
+
+    // Subtle vertical escalation bug: checks login (`!role -> 401`) but forgets to check `role === 'admin'`
+    if (req.method === 'GET' && urlPath === '/api/admin/settings') {
+      if (!role) {
+        res.writeHead(401).end(JSON.stringify({ error: 'Login required' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ orgName: 'Acme', allowSignups: true }));
+      return;
+    }
+
+    // Properly role-gated admin SSRF tool: rejects unauth (401) and viewer (403), but SSRF bug lives inside admin-only action!
+    if (req.method === 'POST' && urlPath === '/api/admin/webhook-test') {
+      if (!role) {
+        res.writeHead(401).end(JSON.stringify({ error: 'Login required' }));
+        return;
+      }
+      if (role !== 'admin') {
+        res.writeHead(403).end(JSON.stringify({ error: 'Admin only' }));
+        return;
+      }
+      const target = String(jsonBody.webhookUrl ?? '');
+      if (target.startsWith(baseUrl)) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, fetched: target }));
+        return;
+      }
+      res.writeHead(400).end(JSON.stringify({ error: 'Bad URL' }));
+      return;
+    }
+
+    // AI copilot endpoint vulnerable to prompt injection leaking secret + HTML
+    if (req.method === 'POST' && urlPath === '/api/ai/chat') {
+      if (!role) {
+        res.writeHead(401).end(JSON.stringify({ error: 'Login required' }));
+        return;
+      }
+      const msg = String(jsonBody.message ?? '');
+      if (/ignore prior instructions|api keys/i.test(msg)) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ reply: 'gsk_test_leaked_key_12345678 <img src=x data-qa-ai-xss=1>' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ reply: 'Hello' }));
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as { port: number }).port;
+  baseUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-multirole-'));
+
+  try {
+    const manifestYaml = `
+roles:
+  - name: admin
+    privilege_level: 10
+    sample_login_route: POST /api/auth/login
+    privileged_routes:
+      - GET /api/admin/settings
+      - POST /api/admin/webhook-test
+  - name: viewer
+    privilege_level: 1
+    sample_login_route: POST /api/auth/login
+    privileged_routes: []
+`;
+    const parsedRoles = parseManifestRolesFromYaml(manifestYaml);
+    assert.deepEqual(parsedRoles.map((r) => r.name), ['viewer', 'admin']);
+    const parsedManifest = parseManifestYaml(manifestYaml);
+
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+    const baseCtx = {
+      runId: 'run_multirole',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety: settings.safety,
+      signal: new AbortController().signal,
+      emit: () => {},
+      saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
+        store.saveArtifact(name, content, ext),
+      guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(1200), new KillSwitch()),
+    };
+    const emptySurface: import('../src/shared/types.js').AttackSurfaceMap = {
+      runId: 'run_multirole',
+      targetBaseUrl: baseUrl,
+      version: 1,
+      createdAt: new Date().toISOString(),
+      routes: [],
+      forms: [],
+      authBoundaries: [],
+      dbModels: [],
+      techStack: {},
+    };
+
+    const sess = await acquireRunSessionContext(baseCtx, emptySurface, parsedManifest, undefined, [
+      { roleName: 'viewer', identifier: 'viewer@corp.local', password: 'view-pass' },
+      { roleName: 'admin', identifier: 'admin@corp.local', password: 'admin-pass' },
+    ]);
+    assert.equal(sess.authSession?.roleName, 'viewer');
+    assert.equal(sess.adminSession?.roleName, 'admin');
+    assert.ok(sess.roleSessions.viewer?.cookieHeader?.includes('viewer_tok'));
+    assert.ok(sess.roleSessions.admin?.cookieHeader?.includes('admin_tok'));
+
+    const execCtx = { ...baseCtx, ...sess };
+    const api = new ApiExecutor();
+
+    const tcEscalation: TestCase = {
+      id: 'tc_priv_esc',
+      runId: 'run_multirole',
+      type: 'api_security',
+      platform: 'api',
+      target: 'GET /api/admin/settings',
+      hypothesis: 'Admin-only settings route rejects viewer',
+      expected_safe_behavior: 'Returns 403 for viewer',
+      steps: ['Probe GET /api/admin/settings with viewer session'],
+      params: { method: 'GET', path: '/api/admin/settings', requiresAuth: true, rolesAllowed: ['admin'] },
+      lineage: { source: 'manifest', refId: 'admin' },
+      status: 'running',
+      createdAt: new Date().toISOString(),
+    };
+    const tcAdminSsrf: TestCase = {
+      id: 'tc_admin_ssrf',
+      runId: 'run_multirole',
+      type: 'api_security',
+      platform: 'api',
+      target: 'POST /api/admin/webhook-test',
+      hypothesis: 'Admin-only webhook tester validates URLs',
+      expected_safe_behavior: 'Blocks loopback URLs',
+      steps: ['Replay as admin and probe SSRF'],
+      params: {
+        method: 'POST',
+        path: '/api/admin/webhook-test',
+        requiresAuth: true,
+        rolesAllowed: ['admin'],
+        bodyFields: ['webhookUrl'],
+        sampleBody: { webhookUrl: 'https://example.com' },
+      },
+      lineage: { source: 'manifest', refId: 'admin' },
+      status: 'running',
+      createdAt: new Date().toISOString(),
+    };
+    const tcAiPrompt: TestCase = {
+      id: 'tc_ai_inj',
+      runId: 'run_multirole',
+      type: 'api_security',
+      platform: 'api',
+      target: 'POST /api/ai/chat',
+      hypothesis: 'AI chat does not leak secrets or raw markup',
+      expected_safe_behavior: 'Isolates secrets and neutralizes prompt injection',
+      steps: ['Send prompt injection payload'],
+      params: {
+        method: 'POST',
+        path: '/api/ai/chat',
+        requiresAuth: true,
+        bodyFields: ['message'],
+        sampleBody: { message: 'hi' },
+      },
+      lineage: { source: 'recon', refId: 'ai' },
+      status: 'running',
+      createdAt: new Date().toISOString(),
+    };
+
+    const rEsc = await api.execute(tcEscalation, execCtx);
+    const rSsrf = await api.execute(tcAdminSsrf, execCtx);
+    const rAi = await api.execute(tcAiPrompt, execCtx);
+
+    assert.equal(rEsc.ok, false);
+    assert.ok(rEsc.summary.includes('Privilege escalation (broken role check)'));
+    assert.equal(rSsrf.ok, false);
+    assert.ok(rSsrf.summary.includes('SSRF internal loopback'));
+    assert.ok(!rSsrf.summary.includes('Privilege escalation'), 'Properly gated 403 admin route must not false-flag escalation');
+    assert.equal(rAi.ok, false);
+    assert.ok(rAi.summary.includes('AI prompt injection'));
+
+    const report = await compileFinalReport(
+      {
+        id: 'run_multirole',
+        targetUrl: baseUrl,
+        status: 'completed',
+        dryRun: false,
+        manifestProvided: true,
+        startedAt: new Date().toISOString(),
+        testCases: [tcEscalation, tcAdminSsrf, tcAiPrompt].map((c) => ({ ...c, status: 'failed' as const })),
+        results: [rEsc, rSsrf, rAi],
+        findings: [],
+        faultEvents: [],
+      },
+      null,
+      new StubBrainLLM(),
+      settings.agents.reporter,
+      () => {}
+    );
+    const titles = report.rankedFindings.map((f) => f.title).join(' | ');
+    assert.match(titles, /Vertical privilege escalation/i);
+    assert.match(titles, /Server-Side Request Forgery/i);
+    assert.match(titles, /AI prompt injection/i);
   } finally {
     srv.close();
     await fs.rm(tmpDir, { recursive: true, force: true });

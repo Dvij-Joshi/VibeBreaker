@@ -221,6 +221,7 @@ export interface TestCase {
     bodyFields?: string[];
     sampleBody?: Record<string, unknown>;
     requiresAuth?: boolean;
+    sessionRole?: string;
     featureName?: string;
     businessInvariants?: string[];
     rolesAllowed?: string[];
@@ -638,11 +639,20 @@ export interface MonitorEvent {
   data?: Record<string, unknown>;
 }
 
+export interface RoleCredentialInput {
+  roleName: string;
+  privilegeLevel?: number;
+  identifier: string;
+  password: string;
+  loginRoute?: string;
+}
+
 export interface RunStartOptions {
   projectId?: string;
   label?: string;
   targetUrl: string;
   manifestYaml?: string;
+  roleCredentials?: RoleCredentialInput[];
   dryRun?: boolean;
   loadRps?: number;
   loadDurationSec?: number;
@@ -658,6 +668,8 @@ export interface RunStartOptions {
 }
 
 export interface AuthSessionContext {
+  roleName?: string;
+  privilegeLevel?: number;
   cookieHeader?: string;
   bearerToken?: string;
   jwtPayload?: Record<string, unknown>;
@@ -675,6 +687,8 @@ export interface ExecutorContext {
   saveArtifact: (nameHint: string, content: string | Buffer, ext?: string) => Promise<string>;
   guardedFetch: (url: string, init?: RequestInit) => Promise<Response>;
   authSession?: AuthSessionContext;
+  adminSession?: AuthSessionContext;
+  roleSessions?: Record<string, AuthSessionContext>;
   sampleValues?: Record<string, string>;
 }
 

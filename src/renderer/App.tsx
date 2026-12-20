@@ -2,10 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import type { AetherDesktopAPI } from '../electron/preload';
 import { isAgentReadyWithGateway, isGatewayEntryReady } from '../shared/gateway';
+import { parseManifestRolesFromYaml } from '../shared/manifestRoles';
 import {
   AppSettings,
+  AttackSurfaceRole,
   LighthousePreset,
   MonitorEvent,
+  RoleCredentialInput,
   RunRecord,
   SimulationPreset,
   SimulationSample,
@@ -241,6 +244,21 @@ export function App() {
   const [openSimAccordion, setOpenSimAccordion] = useState(false);
   const [openDeviceAccordion, setOpenDeviceAccordion] = useState(false);
   const [openManifestAccordion, setOpenManifestAccordion] = useState(false);
+  const [roleCredentialsByRole, setRoleCredentialsByRole] = useState<
+    Record<string, { identifier: string; password: string; loginRoute?: string }>
+  >({});
+  const [showCustomRoleLogin, setShowCustomRoleLogin] = useState(false);
+  const [rolePromptModal, setRolePromptModal] = useState<{
+    override?: {
+      projectId?: string;
+      label?: string;
+      targetUrl: string;
+      manifestYaml?: string;
+      loadRps?: number;
+      loadDurationSec?: number;
+    };
+    roles: AttackSurfaceRole[];
+  } | null>(null);
 
   const configureSectionRef = useRef<HTMLDivElement>(null);
   const checksSectionRef = useRef<HTMLDivElement>(null);
@@ -487,16 +505,60 @@ export function App() {
     }
   };
 
-  const launchAudit = async (override?: {
-    projectId?: string;
-    label?: string;
-    targetUrl: string;
-    manifestYaml?: string;
-    loadRps?: number;
-    loadDurationSec?: number;
-  }) => {
+  const launchAudit = async (
+    override?: {
+      projectId?: string;
+      label?: string;
+      targetUrl: string;
+      manifestYaml?: string;
+      loadRps?: number;
+      loadDurationSec?: number;
+    },
+    skipRolePrompt = false
+  ) => {
     if (running) return;
+    const effectiveManifest = (override ? override.manifestYaml : manifestYaml)?.trim() || '';
+    const effectiveRoles = parseManifestRolesFromYaml(effectiveManifest);
+    if (!skipRolePrompt && !dryRunOverride && effectiveRoles.length > 0) {
+      const missingAnyRoleCreds = effectiveRoles.some((r) => {
+        const cur = roleCredentialsByRole[r.name];
+        return !cur?.identifier?.trim() || !cur?.password;
+      });
+      if (missingAnyRoleCreds) {
+        setRolePromptModal({ override, roles: effectiveRoles });
+        return;
+      }
+    }
+
+    const activeRoleCreds: RoleCredentialInput[] = [];
+    for (const r of effectiveRoles) {
+      const cur = roleCredentialsByRole[r.name];
+      if (cur?.identifier?.trim() && cur?.password) {
+        activeRoleCreds.push({
+          roleName: r.name,
+          privilegeLevel: r.privilegeLevel,
+          identifier: cur.identifier.trim(),
+          password: cur.password,
+          ...(cur.loginRoute?.trim() || r.loginRoute ? { loginRoute: cur.loginRoute?.trim() || r.loginRoute } : {}),
+        });
+      }
+    }
+    if (effectiveRoles.length === 0) {
+      for (const [roleName, cur] of Object.entries(roleCredentialsByRole)) {
+        if (cur?.identifier?.trim() && cur?.password) {
+          activeRoleCreds.push({
+            roleName,
+            privilegeLevel: /admin|owner|super/i.test(roleName) ? 10 : 1,
+            identifier: cur.identifier.trim(),
+            password: cur.password,
+            ...(cur.loginRoute?.trim() ? { loginRoute: cur.loginRoute.trim() } : {}),
+          });
+        }
+      }
+    }
+
     const projectId = override?.projectId ?? activeProject?.id ?? null;
+    setRolePromptModal(null);
     setErrorMsg(null);
     setMonitorCleared(false);
     setBufferedEvents([]);
@@ -511,7 +573,8 @@ export function App() {
         projectId: projectId ?? undefined,
         label: (override ? override.label : auditLabel)?.trim() || undefined,
         targetUrl: (override?.targetUrl ?? targetUrl).trim(),
-        manifestYaml: (override ? override.manifestYaml : manifestYaml)?.trim() || undefined,
+        manifestYaml: effectiveManifest || undefined,
+        ...(activeRoleCreds.length > 0 ? { roleCredentials: activeRoleCreds } : {}),
         dryRun: dryRunOverride,
         browserTestingOptIn: browserTesting,
         browserInternalsOptIn: browserInternals,
@@ -767,6 +830,16 @@ export function App() {
     runLighthouse,
     runSimulation,
   ]);
+
+  const detectedManifestRoles = useMemo(
+    () => parseManifestRolesFromYaml(manifestYaml),
+    [manifestYaml]
+  );
+
+  const configuredRoleCount = useMemo(() => {
+    const names = detectedManifestRoles.length > 0 ? detectedManifestRoles.map((r) => r.name) : Object.keys(roleCredentialsByRole);
+    return names.filter((n) => roleCredentialsByRole[n]?.identifier?.trim() && roleCredentialsByRole[n]?.password).length;
+  }, [detectedManifestRoles, roleCredentialsByRole]);
 
   const manifestStats = useMemo(() => {
     const raw = manifestYaml.trim();
@@ -1700,6 +1773,101 @@ export function App() {
                                   onChange={(e) => setManifestYaml(e.target.value)}
                                   placeholder="Optional for live-only black-box URLs. For full route, feature, workflow & business-logic testing, paste or load security_audit.breaker YAML..."
                                 />
+
+                                <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
+                                  <div className="row between wrap gap-xs mb-sm">
+                                    <div>
+                                      <strong>Role Login Credentials (Authenticated &amp; Admin Dashboards)</strong>
+                                      <div className="muted tiny">
+                                        {detectedManifestRoles.length > 0
+                                          ? `Detected ${detectedManifestRoles.length} role(s) in .breaker — enter ID/email & password per role (kept in memory only, never saved to disk).`
+                                          : 'Optional: add login credentials so agents can test authenticated dashboards, settings & privilege boundaries.'}
+                                      </div>
+                                    </div>
+                                    {detectedManifestRoles.length === 0 && (
+                                      <button
+                                        type="button"
+                                        className="ghost-btn small"
+                                        onClick={() => setShowCustomRoleLogin((v) => !v)}
+                                      >
+                                        <span>{showCustomRoleLogin ? 'Hide Login Fields' : '+ Add Role Login'}</span>
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {(detectedManifestRoles.length > 0
+                                    ? detectedManifestRoles
+                                    : showCustomRoleLogin
+                                      ? [
+                                          { name: 'user', privilegeLevel: 1, privilegedRoutes: [], loginRoute: '' },
+                                          { name: 'admin', privilegeLevel: 10, privilegedRoutes: [], loginRoute: '' },
+                                        ]
+                                      : []
+                                  ).map((role) => {
+                                    const cred = roleCredentialsByRole[role.name] ?? { identifier: '', password: '', loginRoute: role.loginRoute ?? '' };
+                                    return (
+                                      <div
+                                        key={role.name}
+                                        className="row wrap gap-xs"
+                                        style={{
+                                          padding: '10px 12px',
+                                          marginBottom: 8,
+                                          border: '1px solid var(--border-subtle)',
+                                          borderRadius: 10,
+                                          background: 'var(--bg-elevated)',
+                                        }}
+                                      >
+                                        <div style={{ minWidth: 150, flex: '0 0 auto' }}>
+                                          <span className="pill pill-accent mono">{role.name}</span>
+                                          <div className="muted tiny" style={{ marginTop: 4 }}>
+                                            Level {role.privilegeLevel}{role.loginRoute ? ` · ${role.loginRoute}` : ''}
+                                          </div>
+                                        </div>
+                                        <input
+                                          type="text"
+                                          style={{ flex: '1 1 180px' }}
+                                          value={cred.identifier}
+                                          onChange={(e) =>
+                                            setRoleCredentialsByRole((prev) => ({
+                                              ...prev,
+                                              [role.name]: { ...cred, identifier: e.target.value },
+                                            }))
+                                          }
+                                          placeholder={`${role.name} Email or ID`}
+                                          aria-label={`${role.name} identifier`}
+                                        />
+                                        <input
+                                          type="password"
+                                          style={{ flex: '1 1 160px' }}
+                                          value={cred.password}
+                                          onChange={(e) =>
+                                            setRoleCredentialsByRole((prev) => ({
+                                              ...prev,
+                                              [role.name]: { ...cred, password: e.target.value },
+                                            }))
+                                          }
+                                          placeholder={`${role.name} Password`}
+                                          aria-label={`${role.name} password`}
+                                        />
+                                        {detectedManifestRoles.length === 0 && (
+                                          <input
+                                            type="text"
+                                            style={{ flex: '1 1 140px' }}
+                                            value={cred.loginRoute ?? ''}
+                                            onChange={(e) =>
+                                              setRoleCredentialsByRole((prev) => ({
+                                                ...prev,
+                                                [role.name]: { ...cred, loginRoute: e.target.value },
+                                              }))
+                                            }
+                                            placeholder="Login path (e.g. /api/login)"
+                                            aria-label={`${role.name} login route`}
+                                          />
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
                               </div>
                             </motion.div>
                           )}
@@ -1776,6 +1944,11 @@ export function App() {
                                   ))
                                 ) : (
                                   <span className="summary-module-chip">API Recon Baseline</span>
+                                )}
+                                {configuredRoleCount > 0 && (
+                                  <span className="summary-module-chip">
+                                    {configuredRoleCount} Role Login{configuredRoleCount === 1 ? '' : 's'}
+                                  </span>
                                 )}
                               </div>
                             </div>
@@ -2576,6 +2749,106 @@ export function App() {
       </main>
 
       <AnimatePresence>
+        {rolePromptModal && (
+          <motion.div
+            className="modal-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setRolePromptModal(null)}
+          >
+            <motion.div
+              className="modal modal-wide"
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={SPRING_SNAPPY}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="panel-head">
+                <div className="row gap-xs">
+                  <UsersIcon size={16} />
+                  <strong>Enter Login Credentials for .breaker Roles</strong>
+                </div>
+                <button type="button" className="ghost-btn small" onClick={() => setRolePromptModal(null)}>
+                  Cancel
+                </button>
+              </div>
+              <p className="muted tiny mb-md">
+                VibeBreaker found {rolePromptModal.roles.length} role(s) in your manifest. Supply ID/email and password for each role so agents can test authenticated dashboards, admin settings, and cross-role privilege escalation (passwords stay strictly in memory).
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '46vh', overflowY: 'auto', marginBottom: 16 }}>
+                {rolePromptModal.roles.map((role) => {
+                  const cred = roleCredentialsByRole[role.name] ?? { identifier: '', password: '' };
+                  return (
+                    <div
+                      key={role.name}
+                      style={{
+                        padding: '10px 12px',
+                        border: '1px solid var(--border-subtle)',
+                        borderRadius: 10,
+                        background: 'var(--bg-elevated)',
+                      }}
+                    >
+                      <div className="row between wrap gap-xs mb-xs">
+                        <div className="row gap-xs">
+                          <span className="pill pill-accent mono">{role.name}</span>
+                          <span className="tiny muted">Privilege Level {role.privilegeLevel}</span>
+                        </div>
+                        <span className="tiny muted mono">
+                          {role.loginRoute || 'Auto-detected login'} · {role.privilegedRoutes.length} privileged route(s)
+                        </span>
+                      </div>
+                      <div className="row wrap gap-xs">
+                        <input
+                          type="text"
+                          style={{ flex: '1 1 200px' }}
+                          value={cred.identifier}
+                          onChange={(e) =>
+                            setRoleCredentialsByRole((prev) => ({
+                              ...prev,
+                              [role.name]: { ...cred, identifier: e.target.value },
+                            }))
+                          }
+                          placeholder={`${role.name} Email or ID`}
+                        />
+                        <input
+                          type="password"
+                          style={{ flex: '1 1 180px' }}
+                          value={cred.password}
+                          onChange={(e) =>
+                            setRoleCredentialsByRole((prev) => ({
+                              ...prev,
+                              [role.name]: { ...cred, password: e.target.value },
+                            }))
+                          }
+                          placeholder={`${role.name} Password`}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="row between wrap gap-xs">
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => void launchAudit(rolePromptModal.override, true)}
+                >
+                  Skip Missing &amp; Run Unauthenticated
+                </button>
+                <button
+                  type="button"
+                  className="primary-btn"
+                  onClick={() => void launchAudit(rolePromptModal.override, true)}
+                >
+                  <PlayTriangleIcon size={13} />
+                  <span>Save Roles &amp; Launch Audit</span>
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
         {artifactModal && (
           <motion.div
             className="modal-backdrop"
