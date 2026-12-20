@@ -15,9 +15,11 @@ release-docker-setup/
 # Local Environment, Data & Secrets
 .env
 .env.*
+!.env.example
 .data/
 *.log
 security_audit.breaker
+!helppulse-qa/security_audit.breaker
 
 # Dummy Targets, QA Fixtures & Previous Experiments
 aethermart-qa/

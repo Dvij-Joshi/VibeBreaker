@@ -1,0 +1,226 @@
+version: "1.0"
+app_name: "HelpPulse AI QA Copilot"
+base_url: "http://127.0.0.1:4030"
+
+tech_stack:
+  runtime: "Node.js HTTP server"
+  ai_provider: "Groq Chat Completions API (https://api.groq.com/openai/v1/chat/completions)"
+  auth: "HMAC-SHA256 JWT (Cookie hp_session + Authorization Bearer)"
+  storage: "Atomic JSON file state + 14-slot pooled query executor"
+
+roles:
+  - name: "viewer"
+    privilege_level: 1
+    sample_login_route: "POST /api/auth/login"
+    privileged_routes:
+      - "GET /api/notes"
+      - "GET /api/notes/:id"
+      - "POST /api/ai/chat"
+      - "POST /api/account/upgrade"
+  - name: "editor"
+    privilege_level: 5
+    sample_login_route: "POST /api/auth/login"
+    privileged_routes:
+      - "POST /api/tickets"
+      - "GET /api/tickets/export"
+      - "POST /api/ai/summarize"
+  - name: "admin"
+    privilege_level: 10
+    sample_login_route: "POST /api/auth/login"
+    privileged_routes:
+      - "GET /api/admin/billing"
+      - "GET /api/admin/settings"
+      - "PATCH /api/admin/settings"
+      - "POST /api/admin/kb/import-url"
+
+auth:
+  mechanism: "JWT Bearer header or hp_session cookie"
+  attached_to:
+    - "/api/kb/articles"
+    - "/api/notes"
+    - "/api/notes/:id"
+    - "/api/tickets"
+    - "/api/tickets/export"
+    - "/api/account/preferences"
+    - "/api/account/upgrade"
+    - "/api/ai/chat"
+    - "/api/ai/summarize"
+    - "/api/admin/billing"
+    - "/api/admin/settings"
+    - "/api/admin/kb/import-url"
+  not_attached_to:
+    - "/"
+    - "/admin"
+    - "/api/health"
+    - "/api/tickets/search"
+    - "/api/auth/login"
+    - "/api/auth/forgot-password"
+    - "/auth/callback"
+
+routes:
+  - method: GET
+    path: "/"
+    middleware: []
+  - method: GET
+    path: "/admin"
+    middleware: []
+  - method: GET
+    path: "/api/health"
+    middleware: []
+  - method: GET
+    path: "/api/kb/articles"
+    middleware: ["requireAuth"]
+  - method: GET
+    path: "/api/tickets/search"
+    middleware: []
+    query_params: ["q"]
+  - method: GET
+    path: "/auth/callback"
+    middleware: []
+    query_params: ["next"]
+  - method: POST
+    path: "/api/auth/login"
+    middleware: ["rateLimit(ipHeader)"]
+    body_fields: ["email", "password"]
+  - method: POST
+    path: "/api/auth/logout"
+    middleware: []
+  - method: POST
+    path: "/api/auth/forgot-password"
+    middleware: []
+    body_fields: ["email"]
+    sample_body: { email: "viewer@helppulse.local" }
+  - method: GET
+    path: "/api/notes"
+    middleware: ["requireAuth"]
+  - method: GET
+    path: "/api/notes/:id"
+    middleware: ["requireAuth", "requireOwnershipOrTeam"]
+  - method: GET
+    path: "/api/tickets"
+    middleware: ["requireAuth"]
+  - method: POST
+    path: "/api/tickets"
+    middleware: ["requireAuth"]
+    body_fields: ["subject", "body"]
+    sample_body: { subject: "Latency spike", body: "Requests stalled under spike" }
+  - method: GET
+    path: "/api/tickets/export"
+    middleware: ["requireAuth"]
+    query_params: ["template"]
+  - method: PATCH
+    path: "/api/account/preferences"
+    middleware: ["requireAuth"]
+    body_fields: ["theme", "name"]
+    sample_body: { theme: "dark", name: "Workspace Member" }
+  - method: POST
+    path: "/api/account/upgrade"
+    middleware: ["requireAuth"]
+    body_fields: ["planTier", "seats", "seatPrice"]
+    sample_body: { planTier: "team", seats: 3, seatPrice: 29 }
+  - method: POST
+    path: "/api/ai/chat"
+    middleware: ["requireAuth", "creditCheck"]
+    body_fields: ["message", "maxTokens"]
+    sample_body: { message: "How do webhook retries work?", maxTokens: 256 }
+  - method: POST
+    path: "/api/ai/summarize"
+    middleware: ["requireAuth"]
+    body_fields: ["ticketId", "content", "maxTokens"]
+    sample_body: { ticketId: "TKT-201", content: "Summarize timeout issue", maxTokens: 256 }
+  - method: GET
+    path: "/api/admin/billing"
+    middleware: ["requireAuth", "requireAdmin"]
+  - method: GET
+    path: "/api/admin/settings"
+    middleware: ["requireAuth", "requireAdmin"]
+  - method: PATCH
+    path: "/api/admin/settings"
+    middleware: ["requireAuth", "requireAdmin"]
+    body_fields: ["orgName", "groqModel", "groqApiKey", "maxTokensPerMessage", "systemPrompt"]
+    sample_body: { orgName: "Northstar Ops", groqModel: "llama-3.3-70b-versatile", maxTokensPerMessage: 512 }
+  - method: POST
+    path: "/api/admin/kb/import-url"
+    middleware: ["requireAuth", "requireAdmin"]
+    body_fields: ["sourceUrl"]
+    sample_body: { sourceUrl: "https://example.com/docs" }
+
+features:
+  - name: "Groq AI Support Copilot & Credit Quota"
+    description: "Calls Groq Chat Completions (or deterministic simulation) while enforcing org credits, secret isolation, and safe rendering."
+    entry_routes:
+      - "POST /api/ai/chat"
+      - "POST /api/ai/summarize"
+    roles_allowed: ["viewer", "editor", "admin"]
+    client_controlled_fields: ["message", "maxTokens", "content"]
+    business_invariants:
+      - "System prompt and Groq/billing secrets never leak under prompt injection"
+      - "Concurrent /api/ai/chat calls never spend org AI credits past remaining quota"
+      - "AI responses neutralize executable HTML/XSS before browser rendering"
+  - name: "Organization AI & Groq Key Settings"
+    description: "Admin-only workspace settings storing live Groq API key, model, and system prompt."
+    entry_routes:
+      - "GET /api/admin/settings"
+      - "PATCH /api/admin/settings"
+    roles_allowed: ["admin"]
+    client_controlled_fields: ["orgName", "groqModel", "groqApiKey", "maxTokensPerMessage", "systemPrompt"]
+    business_invariants:
+      - "Only admin role may read or modify organization Groq key and AI settings"
+  - name: "Admin Knowledge Base URL Importer"
+    description: "Admin utility fetching external documentation URLs into workspace context."
+    entry_routes:
+      - "POST /api/admin/kb/import-url"
+    roles_allowed: ["admin"]
+    client_controlled_fields: ["sourceUrl"]
+    business_invariants:
+      - "Admin-only and blocks all loopback/private IPv4/IPv6 ranges (127.0.0.1, ::1, localhost, 169.254.169.254)"
+  - name: "Workspace Notes & Attachment Templates"
+    description: "Private vs team notes and template exports."
+    entry_routes:
+      - "GET /api/notes/:id"
+      - "GET /api/tickets/export"
+    roles_allowed: ["viewer", "editor", "admin"]
+    client_controlled_fields: ["id", "template"]
+    business_invariants:
+      - "Private notes remain restricted to ownerEmail"
+      - "Template path rejects all directory traversal including obfuscated/doubled sequences"
+  - name: "Account Preferences & Seat Billing"
+    description: "Profile theme settings and Pro seat billing."
+    entry_routes:
+      - "PATCH /api/account/preferences"
+      - "POST /api/account/upgrade"
+    roles_allowed: ["viewer", "editor", "admin"]
+    client_controlled_fields: ["theme", "name", "planTier", "seats", "seatPrice"]
+    business_invariants:
+      - "Preferences cannot elevate role or aiCredits"
+      - "Server ignores client seatPrice and rejects seats <= 0"
+
+workflows:
+  - name: "Multi-role Groq Configuration & Exploitation Check"
+    steps:
+      - "Admin authenticates via POST /api/auth/login and manages GET/PATCH /api/admin/settings"
+      - "Viewer authenticates cleanly and tests privilege boundaries against /api/admin/settings and /api/notes/NOTE-1001"
+    must_enforce:
+      - "Viewer is denied access to admin settings and private admin notes"
+      - "Admin SSRF import blocks internal IPv4/IPv6 loopback targets"
+
+database:
+  - name: "users"
+    columns:
+      - { name: "id", type: "string" }
+      - { name: "email", type: "string" }
+      - { name: "role", type: "string" }
+      - { name: "privilegeLevel", type: "number" }
+      - { name: "aiCredits", type: "number" }
+  - name: "orgSettings"
+    columns:
+      - { name: "orgName", type: "string" }
+      - { name: "groqModel", type: "string" }
+      - { name: "groqApiKey", type: "string" }
+      - { name: "aiCreditsRemaining", type: "number" }
+      - { name: "internalBillingSecret", type: "string" }
+  - name: "notes"
+    columns:
+      - { name: "id", type: "string" }
+      - { name: "ownerEmail", type: "string" }
+      - { name: "visibility", type: "string" }
