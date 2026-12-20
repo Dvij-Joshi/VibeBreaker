@@ -23,7 +23,14 @@ security_audit.breaker
 aethermart-qa/
 targets/
 vibekiller-landing/
+vibebreaker-processor/
 motion.md/
+
+# Python & Local Agent Tooling Artifacts
+**/__pycache__/
+*.pyc
+.agents/
+skills-lock.json
 
 # OS & Editor Artifacts
 .DS_Store
