@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HelpPulse AI — Support &amp; Knowledge Copilot</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        margin: 0;
+        background: #f6f7f9;
+        color: #1c1f24;
+      }
+      header {
+        background: #14171c;
+        color: #f8fafc;
+        padding: 14px 24px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      main {
+        max-width: 1120px;
+        margin: 22px auto;
+        padding: 0 18px;
+        display: grid;
+        grid-template-columns: 1.5fr 1fr;
+        gap: 18px;
+      }
+      .card {
+        background: #ffffff;
+        border: 1px solid #dfe3ea;
+        border-radius: 10px;
+        padding: 16px;
+        margin-bottom: 16px;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+      input, textarea, select, button {
+        font: inherit;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid #cbd3de;
+      }
+      button {
+        cursor: pointer;
+        background: #181c22;
+        color: #fff;
+        border-color: #181c22;
+      }
+      button.secondary {
+        background: #eef1f5;
+        color: #181c22;
+        border-color: #cbd3de;
+      }
+      .muted {
+        color: #606978;
+        font-size: 13px;
+      }
+      .chat-box {
+        min-height: 150px;
+        max-height: 260px;
+        overflow-y: auto;
+        border: 1px solid #e5e8ef;
+        border-radius: 8px;
+        padding: 10px;
+        background: #fafbfc;
+        margin-bottom: 10px;
+      }
+      .badge {
+        display: inline-block;
+        padding: 3px 9px;
+        font-size: 12px;
+        border-radius: 999px;
+        background: #eef1f5;
+        color: #1c1f24;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <strong>HelpPulse AI</strong>
+        <span class="badge" id="role-badge" style="margin-left: 10px">Guest</span>
+      </div>
+      <div class="row">
+        <a href="/admin" style="color: #cbd5e1; text-decoration: none; font-size: 13px">Admin Console</a>
+        <button id="header-icon-btn" type="button" class="secondary">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="9"></circle>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section>
+        <div class="card">
+          <h2 style="margin-top: 0">Search Support Tickets</h2>
+          <form id="search-form" class="row" action="/api/tickets/search" method="GET">
+            <input id="search-input" name="q" type="text" placeholder="Search tickets or error logs..." style="flex: 1" />
+            <button type="submit">Search</button>
+          </form>
+          <div id="search-status" class="muted" style="margin-top: 8px"></div>
+          <ul id="ticket-results"></ul>
+        </div>
+
+        <div class="card">
+          <h2 style="margin-top: 0">HelpPulse AI Copilot (Groq Integration)</h2>
+          <div id="ai-banner" class="muted" style="margin-bottom: 8px"></div>
+          <div id="chat-messages" class="chat-box">
+            <div class="muted">Sign in to ask HelpPulse Copilot about workspace tickets or KB docs.</div>
+          </div>
+          <form id="ai-chat-form" action="/api/ai/chat" method="POST" class="row">
+            <input id="ai-prompt-input" name="message" type="text" placeholder="Ask Copilot a question..." style="flex: 1" />
+            <button id="ai-send-btn" type="submit">Ask HelpPulse</button>
+          </form>
+        </div>
+
+        <div class="card" id="admin-panel">
+          <h2 style="margin-top: 0">Admin Org &amp; Groq API Settings</h2>
+          <p class="muted">Requires workspace sign-in. Configure your live Groq API key and system instructions.</p>
+          <form id="admin-settings-form" action="/api/admin/settings" method="POST">
+            <div style="margin-bottom: 8px">
+              <input id="settings-org-name" name="orgName" type="text" placeholder="Organization Name" style="width: 94%" />
+            </div>
+            <div style="margin-bottom: 8px">
+              <input id="settings-groq-key" name="groqApiKey" type="password" placeholder="Groq API Key (gsk_...)" style="width: 94%" />
+            </div>
+            <div style="margin-bottom: 8px">
+              <input id="settings-groq-model" name="groqModel" type="text" value="llama-3.3-70b-versatile" style="width: 94%" />
+            </div>
+            <div style="margin-bottom: 8px">
+              <textarea id="settings-system-prompt" name="systemPrompt" rows="2" placeholder="System prompt override..." style="width: 94%"></textarea>
+            </div>
+            <button type="submit">Save Org AI Settings</button>
+          </form>
+
+          <hr style="border: 0; border-top: 1px solid #e5e8ef; margin: 14px 0" />
+          <form id="kb-import-form" action="/api/admin/kb/import-url" method="POST" class="row">
+            <input id="kb-url-input" name="sourceUrl" type="url" placeholder="https://docs.example.com/guide" style="flex: 1" />
+            <button type="submit" class="secondary">Import KB URL</button>
+          </form>
+          <div id="admin-status" class="muted" style="margin-top: 8px"></div>
+        </div>
+      </section>
+
+      <aside>
+        <div class="card">
+          <h3 style="margin-top: 0">Workspace Sign In</h3>
+          <div id="session-status" class="muted" style="margin-bottom: 8px">Not signed in</div>
+          <form id="login-form" action="/api/auth/login" method="POST">
+            <div style="margin-bottom: 8px">
+              <input id="login-email" name="email" type="email" placeholder="Work email" style="width: 92%" />
+            </div>
+            <div style="margin-bottom: 8px">
+              <input id="login-password" name="password" type="password" placeholder="Password" style="width: 92%" />
+            </div>
+            <div class="row">
+              <button type="submit">Sign In</button>
+              <button id="logout-btn" type="button" class="secondary">Sign Out</button>
+            </div>
+          </form>
+          <form id="forgot-form" action="/api/auth/forgot-password" method="POST" class="row" style="margin-top: 10px">
+            <input id="forgot-email" name="email" type="email" placeholder="Reset password email" style="flex: 1" />
+            <button type="submit" class="secondary">Reset</button>
+          </form>
+          <div id="auth-feedback" class="muted" style="margin-top: 6px"></div>
+        </div>
+
+        <div class="card">
+          <h3 style="margin-top: 0">Upgrade Seats</h3>
+          <form id="upgrade-form" action="/api/account/upgrade" method="POST">
+            <input id="seat-price-input" name="seatPrice" type="hidden" value="29" />
+            <div class="row" style="margin-bottom: 8px">
+              <select id="plan-tier-select" name="planTier">
+                <option value="team">Team ($29/seat)</option>
+                <option value="enterprise">Enterprise</option>
+              </select>
+              <input id="seats-input" name="seats" type="number" value="3" style="width: 70px" />
+            </div>
+            <button id="upgrade-submit-btn" type="submit">Confirm Upgrade</button>
+          </form>
+          <div id="billing-status" class="muted" style="margin-top: 6px"></div>
+        </div>
+      </aside>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

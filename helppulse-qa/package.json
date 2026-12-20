@@ -1,0 +1,11 @@
+{
+  "name": "helppulse-qa",
+  "version": "1.0.0",
+  "description": "Groq-integrated multi-role SaaS Support & Knowledge Copilot QA target with subtle production flaws",
+  "type": "module",
+  "scripts": {
+    "start": "node app/server.mjs",
+    "reset": "node app/seed.mjs --reset",
+    "test": "node --test tests/acceptance.test.mjs"
+  }
+}
