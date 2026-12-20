@@ -157,8 +157,14 @@ export async function safeSaveState(state, statePath = defaultStatePath) {
   saveTail = saveTail
     .then(async () => {
       const tmp = `${statePath}.${process.pid}.${Math.random().toString(36).slice(2, 7)}.tmp`;
-      await fs.writeFile(tmp, snapshot, 'utf8');
-      await fs.rename(tmp, statePath);
+      try {
+        await fs.writeFile(tmp, snapshot, 'utf8');
+        await fs.rename(tmp, statePath);
+      } catch {
+        await fs.writeFile(statePath, snapshot, 'utf8').catch(() => {});
+      } finally {
+        await fs.unlink(tmp).catch(() => {});
+      }
     })
     .catch(() => {});
   await saveTail;

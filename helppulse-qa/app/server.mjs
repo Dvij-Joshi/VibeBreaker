@@ -553,6 +553,12 @@ export function createAppServer(options = {}) {
       if (method === 'PATCH' || method === 'POST') {
         try {
           const body = JSON.parse((await readBody(req)) || '{}');
+          if (typeof body.groqApiKey === 'string') {
+            const candidateKey = body.groqApiKey.trim();
+            if (candidateKey && !/^gsk_[A-Za-z0-9_-]{8,}$/.test(candidateKey)) {
+              return sendJson(res, 400, { error: 'Invalid Groq API key format (expected gsk_...)' });
+            }
+          }
           if (typeof body.orgName === 'string' && body.orgName.trim()) {
             state.orgSettings.orgName = body.orgName.trim();
           }
