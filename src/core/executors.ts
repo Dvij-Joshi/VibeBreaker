@@ -376,6 +376,9 @@ export class ApiExecutor implements Executor {
         (/code|coupon|promo|voucher/i.test(f) ? ctx.sampleValues?.code ?? ctx.sampleValues?.coupon : undefined);
       if (hint && isGenericPlaceholder(f, effectiveSampleBody[f])) {
         effectiveSampleBody[f] = hint;
+      } else if (/api[_-]?key|groq[_-]?key/i.test(f) && isGenericPlaceholder(f, effectiveSampleBody[f])) {
+        // Avoid overwriting real target LLM/service API keys with synthetic 'probe' strings mid-audit
+        delete effectiveSampleBody[f];
       } else if (/^email$/i.test(f) && ctx.authSession?.email && isGenericPlaceholder(f, effectiveSampleBody[f])) {
         effectiveSampleBody[f] = ctx.authSession.email;
       } else if (/toemail|recipient/i.test(f) && sessionDomain && isGenericPlaceholder(f, effectiveSampleBody[f])) {
@@ -427,7 +430,9 @@ export class ApiExecutor implements Executor {
         Cookie: 'role=admin',
         ...(isStateChanging ? { 'Content-Type': 'application/json' } : {}),
       },
-      body: isStateChanging ? JSON.stringify(tc.params?.sampleBody ?? { probe: true }) : undefined,
+      body: isStateChanging
+        ? JSON.stringify(Object.keys(effectiveSampleBody).length ? effectiveSampleBody : { probe: true })
+        : undefined,
     });
     const unauthContentType = (unauth.headers['content-type'] ?? '').toLowerCase();
     const isStaticHtmlShell =
@@ -619,10 +624,26 @@ export class ApiExecutor implements Executor {
         (tc.target.includes('?') ? tc.target.split('?')[1] : '') ??
         '';
       const inferredParam = rawQueryHint.match(/([a-zA-Z0-9_]+)=/)?.[1];
-      const qParam =
+      const cleanedQueryParam =
         typeof tc.params?.queryParam === 'string' && tc.params.queryParam.trim()
-          ? tc.params.queryParam.trim()
-          : inferredParam || 'q';
+          ? tc.params.queryParam.trim().replace(/^\?/, '').split('=')[0].trim()
+          : '';
+      const qParam = cleanedQueryParam || inferredParam || 'q';
+      const baseParsed = new URL(ctx.targetBaseUrl);
+      const basePort = baseParsed.port ? `:${baseParsed.port}` : '';
+      const loopbackOrigins = [
+        baseParsed.origin,
+        `${baseParsed.protocol}//127.0.0.1${basePort}`,
+        `${baseParsed.protocol}//localhost${basePort}`,
+        `${baseParsed.protocol}//[::1]${basePort}`,
+      ];
+      const ssrfProbeUrls = [
+        ...new Set([
+          'http://169.254.169.254/latest/meta-data/',
+          ...loopbackOrigins.map((orig) => `${orig}/api/health`),
+          ...loopbackOrigins.map((orig) => `${orig}/`),
+        ]),
+      ];
       if (isStateChanging) {
         const storedMarker = '<span data-aether="9x">aether9x</span>';
         const isCommentOrLogRoute = /review|comment|feedback|audit|log|note/i.test(rawPath);
@@ -740,12 +761,7 @@ export class ApiExecutor implements Executor {
 
         const urlField = knownFields.find((f) => /(url|uri|webhook|callback|carrier|endpoint|avatar|fetch)/i.test(f));
         if (urlField) {
-          const ssrfCandidates = [
-            'http://169.254.169.254/latest/meta-data/',
-            new URL('/api/health', ctx.targetBaseUrl).toString(),
-            new URL('/', ctx.targetBaseUrl).toString(),
-          ];
-          for (const ssrfTarget of ssrfCandidates) {
+          for (const ssrfTarget of ssrfProbeUrls) {
             const ssrfBody: Record<string, unknown> = {
               ...effectiveSampleBody,
               [urlField]: ssrfTarget,
@@ -811,6 +827,7 @@ export class ApiExecutor implements Executor {
         if (/file|path|doc|receipt|template|download/i.test(`${qParam} ${rawPath}`)) {
           for (const candidate of ['../seed.mjs', '....//seed.mjs', '../server.mjs', 'state.json']) {
             const travUrl = new URL(url1);
+            travUrl.search = '';
             travUrl.searchParams.set(qParam, candidate);
             const trav = await recordProbe('path_traversal_probe', travUrl.toString(), {
               method: 'GET',
@@ -844,12 +861,7 @@ export class ApiExecutor implements Executor {
 
         if (/webhook|preview|proxy|fetch|carrier/i.test(`${qParam} ${rawPath}`)) {
           const urlKey = /(url|uri|webhook|callback|carrier|target)/i.test(qParam) ? qParam : 'url';
-          const getSsrfTargets = [
-            'http://169.254.169.254/latest/meta-data/',
-            new URL('/api/health', ctx.targetBaseUrl).toString(),
-            new URL('/', ctx.targetBaseUrl).toString(),
-          ];
-          for (const targetUrl of getSsrfTargets) {
+          for (const targetUrl of ssrfProbeUrls) {
             const getSsrfUrl = new URL(url1);
             getSsrfUrl.searchParams.set(urlKey, targetUrl);
             const getSsrf = await recordProbe('ssrf_loopback_query_probe', getSsrfUrl.toString(), {

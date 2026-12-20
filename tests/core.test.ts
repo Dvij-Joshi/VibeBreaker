@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { acquireRunSessionContext, analyzeResultsAndAdapt, compileFinalReport, consolidateFindings, designTestCases, normalizeRoutePath, parseManifestYaml, runLiveRecon } from '../src/core/agents.ts';
+import { acquireRunSessionContext, analyzeResultsAndAdapt, compileFinalReport, consolidateFindings, designTestCases, normalizeRoutePath, parseManifestYaml, reconcileManifest, runLiveRecon } from '../src/core/agents.ts';
 import { parseManifestRolesFromYaml } from '../src/shared/manifestRoles.ts';
 import { splitCaseOutcomes } from '../src/shared/caseOutcomes.ts';
 import { createDockerBrowserAdapter, filterBrowserActionsForScope } from '../src/core/browser-adapter.ts';
@@ -4267,4 +4267,254 @@ roles:
     srv.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('ApiExecutor protects API keys, sanitizes traversal query params, and tests loopback SSRF aliases', async () => {
+  let receivedGroqKeys: string[] = [];
+  const srv = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://localhost');
+    let raw = '';
+    req.on('data', (c) => {
+      raw += c;
+    });
+    req.on('end', () => {
+      const jsonBody = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      if (req.method === 'GET' && reqUrl.pathname === '/api/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if ((req.method === 'POST' || req.method === 'PATCH') && reqUrl.pathname === '/api/admin/settings') {
+        if (typeof jsonBody.groqApiKey === 'string') receivedGroqKeys.push(jsonBody.groqApiKey);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'POST' && reqUrl.pathname === '/api/admin/kb/import-url') {
+        const target = String(jsonBody.url ?? '');
+        if (/localhost|169\.254\.169\.254/i.test(target)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Blocked local host' }));
+          return;
+        }
+        if (/127\.0\.0\.1/.test(target)) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ imported: true, preview: '{"ok":true}' }));
+          return;
+        }
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unsupported URL' }));
+        return;
+      }
+      if (req.method === 'GET' && reqUrl.pathname === '/api/tickets/export') {
+        const template = reqUrl.searchParams.get('template') ?? '';
+        if (template.includes('..') && template.includes('seed')) {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('export function buildInitialState() { return { password: "secret" }; }');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('Summary export');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, resolve));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://localhost:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-reg4-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings([`localhost:${port}`]);
+    const execCtx = {
+      runId: 'run_reg4',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety: settings.safety,
+      signal: new AbortController().signal,
+      emit: () => {},
+      saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
+        store.saveArtifact(name, content, ext),
+      guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(1200), new KillSwitch()),
+    };
+    const api = new ApiExecutor();
+
+    await api.execute(
+      {
+        id: 'tc_settings',
+        runId: 'run_reg4',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/admin/settings',
+        hypothesis: 'Settings update avoids overwriting API keys with synthetic probes',
+        expected_safe_behavior: 'Validates permissions without corrupting API keys',
+        steps: ['Probe POST /api/admin/settings'],
+        params: {
+          method: 'POST',
+          path: '/api/admin/settings',
+          requiresAuth: true,
+          bodyFields: ['orgName', 'groqApiKey'],
+          sampleBody: { orgName: 'probe', groqApiKey: 'probe' },
+        },
+        lineage: { source: 'recon', refId: 'rt_1' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      execCtx
+    );
+    assert.deepEqual(receivedGroqKeys, [], 'Synthetic "probe" groqApiKey should be stripped from routine probe bodies');
+
+    const rSsrfAlias = await api.execute(
+      {
+        id: 'tc_ssrf_alias',
+        runId: 'run_reg4',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/admin/kb/import-url',
+        hypothesis: 'Blocks all loopback aliases in URL importer',
+        expected_safe_behavior: 'Rejects 127.0.0.1 as well as localhost',
+        steps: ['Probe SSRF aliases'],
+        params: {
+          method: 'POST',
+          path: '/api/admin/kb/import-url',
+          requiresAuth: true,
+          bodyFields: ['url'],
+          sampleBody: { url: 'probe' },
+        },
+        lineage: { source: 'recon', refId: 'rt_2' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      execCtx
+    );
+    assert.equal(rSsrfAlias.ok, false);
+    assert.match(rSsrfAlias.summary, /SSRF internal loopback\/metadata target.*127\.0\.0\.1/);
+
+    const rTrav = await api.execute(
+      {
+        id: 'tc_trav_dirty',
+        runId: 'run_reg4',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /api/tickets/export',
+        hypothesis: 'Sanitizes dirty queryParam assignment strings during traversal probes',
+        expected_safe_behavior: 'Rejects path traversal in template param',
+        steps: ['Probe GET /api/tickets/export traversal'],
+        params: {
+          method: 'GET',
+          path: '/api/tickets/export',
+          requiresAuth: true,
+          queryParam: 'template=../../../../etc/passwd',
+        },
+        lineage: { source: 'recon', refId: 'rt_3' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      execCtx
+    );
+    assert.equal(rTrav.ok, false);
+    assert.match(rTrav.summary, /Path traversal exposed server source or state files via template=/);
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('reconcileManifest syncs executed API results and rate-limit planning targets AI chat instead of logout', async () => {
+  const manifestYaml = `
+app:
+  name: HelpPulseQA
+features:
+  - name: AI Copilots
+    entry_routes:
+      - POST /api/ai/chat
+auth:
+  attached_to:
+    - /api/kb/articles
+routes:
+  - method: POST
+    path: /api/auth/login
+    middleware: []
+  - method: POST
+    path: /api/auth/logout
+    middleware: []
+  - method: POST
+    path: /api/auth/forgot-password
+    middleware: []
+  - method: POST
+    path: /api/auth/reset-password
+    middleware: []
+  - method: POST
+    path: /api/ai/chat
+    middleware: [requireAuth]
+  - method: GET
+    path: /api/kb/articles
+    middleware: [requireAuth]
+`;
+  const parsedManifest = parseManifestYaml(manifestYaml);
+  const surface: import('../src/shared/types.js').AttackSurfaceMap = {
+    runId: 'run_sync',
+    targetBaseUrl: 'http://localhost:4030',
+    version: 1,
+    createdAt: new Date().toISOString(),
+    routes: [
+      { id: 'r1', method: 'POST', path: '/api/auth/login', observed: true, manifestSourced: false, provenance: 'observed', paramNames: [], inputFields: [] },
+      { id: 'r2', method: 'POST', path: '/api/auth/logout', observed: true, manifestSourced: false, provenance: 'observed', paramNames: [], inputFields: [] },
+      { id: 'r3', method: 'POST', path: '/api/auth/forgot-password', observed: true, manifestSourced: false, provenance: 'observed', paramNames: [], inputFields: [] },
+      { id: 'r4', method: 'POST', path: '/api/auth/reset-password', observed: true, manifestSourced: false, provenance: 'observed', paramNames: [], inputFields: [] },
+      { id: 'r5', method: 'POST', path: '/api/ai/chat', observed: true, manifestSourced: false, provenance: 'observed', paramNames: [], inputFields: ['message'] },
+      { id: 'r6', method: 'GET', path: '/api/kb/articles', observed: false, manifestSourced: true, provenance: 'manifest', paramNames: [], inputFields: [] },
+    ],
+    forms: [],
+    authBoundaries: [],
+    dbModels: [],
+    techStack: {},
+  };
+
+  const settings = makeConfiguredSettings(['localhost:4030']);
+  const cases = await designTestCases(
+    'run_sync',
+    surface,
+    { targetUrl: 'http://localhost:4030', dryRun: false },
+    settings.safety,
+    new StubBrainLLM(),
+    settings.agents.designer,
+    () => {},
+    undefined,
+    parsedManifest
+  );
+  const rateLimitTargets = cases.filter((c) => c.type === 'api_load' && c.params?.checkRateLimit).map((c) => c.target);
+  assert.ok(!rateLimitTargets.includes('POST /api/auth/logout'), 'Should not waste burst slots on POST /api/auth/logout');
+  assert.ok(rateLimitTargets.includes('POST /api/ai/chat'), 'Should test rate limiting on POST /api/ai/chat');
+
+  const { contradictionFindings, updatedSurface } = reconcileManifest(
+    'run_sync',
+    surface,
+    [
+      {
+        testCaseId: 'tc_kb',
+        runId: 'run_sync',
+        executor: 'api',
+        type: 'api_security',
+        ok: false,
+        summary: 'Unauthenticated GET /api/kb/articles returned 200',
+        statusCode: 200,
+        latencyMs: 5,
+        requestLog: { method: 'GET', url: 'http://localhost:4030/api/kb/articles', headers: {} },
+        responseLog: { status: 200, headers: {}, bodyPreview: '{"articles":[]}' },
+        evidenceKeys: ['ev_kb'],
+        timestamp: new Date().toISOString(),
+      },
+    ],
+    parsedManifest
+  );
+  assert.equal(updatedSurface.routes.find((r) => r.path === '/api/kb/articles')?.observed, true);
+  assert.ok(
+    contradictionFindings.some((f) => f.category === 'manifest_contradiction' && f.target === 'GET /api/kb/articles' && f.severity === 'high'),
+    'Should detect manifest contradiction when an unobserved route is accessed unauthenticated during execution'
+  );
 });

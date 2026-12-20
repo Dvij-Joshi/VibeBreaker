@@ -885,7 +885,7 @@ export async function acquireRunSessionContext(
               parsed.token ??
               (parsed.session && typeof parsed.session === 'object'
                 ? (parsed.session as Record<string, unknown>).jwtToken ??
-                  (parsed.session as Record<string, unknown>).token
+                (parsed.session as Record<string, unknown>).token
                 : undefined);
             if (typeof directToken === 'string' && directToken.trim()) {
               bearerToken = directToken.trim();
@@ -1022,8 +1022,8 @@ export async function acquireRunSessionContext(
   const topSession = ordered[ordered.length - 1];
   const adminSession =
     topSession &&
-    ((topSession.privilegeLevel ?? 0) > (authSession?.privilegeLevel ?? 0) ||
-      /admin|owner|super/i.test(topSession.roleName ?? ''))
+      ((topSession.privilegeLevel ?? 0) > (authSession?.privilegeLevel ?? 0) ||
+        /admin|owner|super/i.test(topSession.roleName ?? ''))
       ? topSession
       : undefined;
 
@@ -1052,28 +1052,49 @@ export function reconcileManifest(
     mw.some((m) => /auth|admin|jwt|session|guard|protect|role|verify/i.test(m));
 
   for (const mRoute of parsed.routes) {
-    const match = updated.routes.find(
+    const existingRoute = updated.routes.find(
       (r) => r.method === mRoute.method && routesMatch(r.path, mRoute.path)
     );
     const claimsAuth =
       isAuthMiddleware(mRoute.middleware) ||
       [...parsed.authProtectedPaths].some((p) => routesMatch(p, mRoute.path));
+    const liveProbe = results.find((r) => {
+      if (r.skippedReason || r.type !== 'api_security') return false;
+      if (!r.requestLog?.url || r.responseLog?.status === undefined) return false;
+      if ((r.requestLog.method ?? 'GET').toUpperCase() !== mRoute.method) return false;
+      try {
+        return routesMatch(new URL(r.requestLog.url).pathname, mRoute.path);
+      } catch {
+        return false;
+      }
+    });
 
-    if (!match) {
-      updated.routes.push({
-        id: `rt_${updated.routes.length + 1}`,
-        method: mRoute.method,
-        path: mRoute.path,
-        observed: false,
-        manifestSourced: true,
-        provenance: 'manifest',
-        manifestMiddleware: mRoute.middleware,
-        manifestRequiresAuth: claimsAuth,
-        contradictionNote: 'Declared in manifest but not observed during live probing.',
-        paramNames: extractParamsFromPath(mRoute.path),
-        inputFields: [],
-      });
-      continue;
+    const match =
+      existingRoute ??
+      (() => {
+        const created: AttackSurfaceMap['routes'][number] = {
+          id: `rt_${updated.routes.length + 1}`,
+          method: mRoute.method,
+          path: mRoute.path,
+          observed: false,
+          manifestSourced: true,
+          provenance: 'manifest',
+          manifestMiddleware: mRoute.middleware,
+          manifestRequiresAuth: claimsAuth,
+          contradictionNote: 'Declared in manifest but not observed during live probing.',
+          paramNames: extractParamsFromPath(mRoute.path),
+          inputFields: [],
+        };
+        updated.routes.push(created);
+        return created;
+      })();
+
+    if (!match.observed && liveProbe?.responseLog) {
+      const status = liveProbe.responseLog.status;
+      match.observed = true;
+      match.observedStatus = status;
+      match.observedRequiresAuth = status === 401 || status === 403;
+      match.contradictionNote = undefined;
     }
 
     match.manifestSourced = true;
@@ -1082,7 +1103,11 @@ export function reconcileManifest(
     match.provenance = match.observed ? 'both' : 'manifest';
     if (!match.observed) continue;
 
-    const observedUnprotected = match.observedStatus !== undefined && match.observedStatus >= 200 && match.observedStatus < 300 && match.observedRequiresAuth === false;
+    const observedUnprotected =
+      match.observedStatus !== undefined &&
+      match.observedStatus >= 200 &&
+      match.observedStatus < 300 &&
+      match.observedRequiresAuth === false;
 
     if (claimsAuth && observedUnprotected) {
       match.provenance = 'contradiction';
@@ -1099,7 +1124,7 @@ export function reconcileManifest(
         expectedBehavior: `Route enforces authentication/authorization per manifest (${mRoute.middleware.join(', ') || 'auth'}).`,
         observedBehavior: `Unauthenticated request returned HTTP ${match.observedStatus}.`,
         remediation: 'Attach and verify server-side auth/role middleware on this route handler.',
-        evidenceKeys: [],
+        evidenceKeys: liveProbe?.evidenceKeys?.length ? [liveProbe.evidenceKeys[0]] : [],
         timestamp: now,
       });
     } else if (!claimsAuth && [...parsed.authUnprotectedPaths].some(p => routesMatch(p, match.path)) && match.observedRequiresAuth === true) {
@@ -1117,7 +1142,7 @@ export function reconcileManifest(
         expectedBehavior: 'Manifest accurately documents attached auth middleware.',
         observedBehavior: `Live probe returned HTTP ${match.observedStatus}.`,
         remediation: 'Update manifest or inspect inherited router-level middleware.',
-        evidenceKeys: [],
+        evidenceKeys: liveProbe?.evidenceKeys?.length ? [liveProbe.evidenceKeys[0]] : [],
         timestamp: now,
       });
     }
@@ -1736,10 +1761,22 @@ Return strict JSON: {"testCases":[{
         (mr) => mr.method === 'POST' && !surface.routes.some((sr) => sr.method === 'POST' && routesMatch(sr.path, mr.path))
       ),
     ]
-      .filter((r) => /login|signin|session|auth|forgot|reset|redeem|coupon|transfer|otp|register/i.test(r.path))
+      .filter(
+        (r) =>
+          !/logout|signout/i.test(r.path) &&
+          /login|signin|session|auth|forgot|reset|redeem|coupon|transfer|otp|register|ai\/chat|ai\/complete|summariz/i.test(
+            r.path
+          )
+      )
       .sort((a, b) => {
         const score = (p: string) =>
-          /login|signin|session/i.test(p) ? 0 : /forgot|reset|otp/i.test(p) ? 1 : /redeem|coupon/i.test(p) ? 2 : 3;
+          /login|signin|session/i.test(p)
+            ? 0
+            : /forgot|reset|otp/i.test(p)
+              ? 1
+              : /redeem|coupon|ai\/chat|ai\/complete|summariz/i.test(p)
+                ? 2
+                : 3;
         return score(a.path) - score(b.path);
       });
 
