@@ -12,6 +12,7 @@ import '@fontsource/jetbrains-mono/500.css';
 import '@fontsource/jetbrains-mono/600.css';
 import { App } from './App';
 import './styles.css';
+import './workspace.css';
 
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

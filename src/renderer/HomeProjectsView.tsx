@@ -67,10 +67,8 @@ function RunResult({ run }: { run: RunRecord }) {
 function ProjectMark({ id }: { id: string }) {
   let hash = 0;
   for (const char of id) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
-  const colors = ['#986122', '#42796b', '#5c69a0', '#996075', '#4e708f', '#767341'];
   return (
-    <svg className="project-mark" viewBox="0 0 32 32" aria-hidden="true" fill="currentColor"
-      style={{ color: colors[Math.abs(hash) % colors.length] }}>
+    <svg className="project-mark" viewBox="0 0 32 32" aria-hidden="true" fill="currentColor">
       <rect width="32" height="32" rx="8" opacity=".1" />
       {Array.from({ length: 25 }, (_, i) => {
         const x = i % 5;
@@ -181,12 +179,12 @@ export function HomeProjectsView({
       {!projects.length ? (
         <section className="project-welcome">
           <svg width="148" height="106" viewBox="0 0 148 106" fill="none" aria-hidden="true">
-            <path d="M8 86h132M32 10v86m84-86v86" stroke="#dededb" strokeDasharray="3 4" />
-            <g stroke="#383937" strokeWidth="1.6" strokeLinejoin="round">
-              <path d="M32 80V30q0-5 5-5h22l8 8h44q5 0 5 5v42Z" fill="#FFD369" />
+            <path d="M8 86h132M32 10v86m84-86v86" stroke="var(--line)" strokeDasharray="3 4" />
+            <g stroke="var(--ink)" strokeWidth="1.6" strokeLinejoin="round">
+              <path d="M32 80V30q0-5 5-5h22l8 8h44q5 0 5 5v42Z" fill="var(--signal)" />
               <rect x="45" y="24" width="61" height="50" rx="4" fill="#fff" transform="rotate(-8 45 24)" />
-              <path d="M54 33l32-4m-31 11 20-2" stroke="#babbb6" />
-              <path d="M32 80V49q0-5 5-5h74q5 0 5 5v31q0 6-6 6H38q-6 0-6-6Z" fill="#ffdb80" />
+              <path d="M54 33l32-4m-31 11 20-2" stroke="var(--storm)" />
+              <path d="M32 80V49q0-5 5-5h74q5 0 5 5v31q0 6-6 6H38q-6 0-6-6Z" fill="var(--banner)" />
               <path d="M68 58h-3v14h3m12-14h3v14h-3m-4-14-4 14" strokeWidth="2" />
             </g>
           </svg>
@@ -230,7 +228,7 @@ export function HomeProjectsView({
             <section aria-label="Projects" className={`projects-${layout}`}>
               {layout === 'list' && (
                 <div className="project-columns" aria-hidden="true">
-                  <span>Project</span><span>Tag</span><span>Last audit</span><span>Result</span>
+                  <span>Project &amp; saved URL</span><span>Tag</span><span>Last audit</span><span>Result</span>
                 </div>
               )}
               {filtered.map((proj) => {
@@ -295,12 +293,17 @@ export function HomeProjectsView({
 
           <section className="recent-audits">
             <h2>Recent audits</h2>
+            {history.recent.length > 0 && (
+              <div className="audit-columns" aria-hidden="true">
+                <span>Project or run</span><span>Tested URL</span><span>Result</span><span>Started</span>
+              </div>
+            )}
             {history.recent.length ? history.recent.map(({ project, run }) => (
               <button type="button" key={run.id} className="audit-row"
                 onClick={() => onInspectRun(project, run.id)} title={`Open report for ${project.name}`}>
                 <ActivityIcon size={16} />
-                <span className="audit-name">{run.label || project.name}</span>
-                <span className="audit-target">{run.label ? project.name : run.targetUrl}</span>
+                <span className="audit-name">{run.label || project.name}{run.label && <small>{project.name}</small>}</span>
+                <span className="audit-target" title={run.targetUrl}>{run.targetUrl}</span>
                 <RunResult run={run} />
                 <RunTime run={run} />
                 <ChevronRightIcon size={14} />

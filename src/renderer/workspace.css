@@ -1,0 +1,163 @@
+/* Keep the shared workspace theme local until the other screens are reviewed. */
+.app-shell:has(> .main-area[data-page="home"]) {
+  --signal: oklch(88.68% .1333 86.3);
+  --ink: oklch(27.632% .01984 260.7);
+  --tide: oklch(36.09% .0168 259.6);
+  --storm: oklch(52% .01 260);
+  --sheet: oklch(94.912% 0 0);
+  --sea-2: oklch(97.5% 0 0);
+  --line: oklch(81% .004 260);
+  --banner: color-mix(in oklch, var(--signal) 48%, white);
+  --selection: color-mix(in oklch, var(--signal) 29%, white);
+  --hover: color-mix(in oklch, var(--signal) 15%, white);
+  --sun: var(--signal);
+  --sun-soft: var(--selection);
+  --sun-ink: var(--ink);
+  --muted: var(--tide);
+  --border: var(--line);
+  --border-subtle: color-mix(in oklch, var(--line) 65%, white);
+  --border-strong: var(--storm);
+  --paper-soft: var(--sea-2);
+  --font-sans: "Segoe UI", sans-serif;
+  --font-display: var(--font-sans);
+  --font-mono: Consolas, monospace;
+  --control-radius: 6px;
+  --gutter: clamp(16px, 2.2vw, 30px);
+  background: var(--signal);
+  color: var(--ink);
+  font: 14px/1.4 var(--font-sans);
+
+  /* Shared controls */
+  :is(button, input, select, textarea, .btn, .icon-btn, .seg-btn) {
+    transition: none;
+    box-shadow: none;
+    font-family: inherit;
+  }
+  button:not(:disabled):active { transform: none; }
+  :is(.btn, input:not([type=checkbox]), select, textarea, .segmented-pills) {
+    background: white;
+    color: var(--ink);
+    border: 1px solid var(--storm);
+    border-radius: var(--control-radius);
+    font-size: 14px;
+    min-height: 36px;
+  }
+  input::placeholder, textarea::placeholder { color: var(--storm); }
+  input[type=checkbox] { accent-color: var(--ink); border-color: var(--storm); }
+  .btn { font-weight: 600; padding-inline: 12px; }
+  .btn svg { color: inherit; }
+  .field label, .checkbox-row { color: var(--tide); font-size: 13px; }
+  .btn.small { min-height: 32px; font-size: 13px; }
+  .btn:is(.btn-dark, .btn-primary) {
+    background: var(--signal);
+    color: var(--ink);
+    border-color: var(--ink);
+  }
+  :is(.btn, .icon-btn, .seg-btn, .project-menu button):enabled:hover { background: var(--selection); color: var(--ink); }
+  :is(.btn-primary, .btn-dark, .seg-btn.is-selected):enabled:hover,
+  .seg-btn.is-selected { background: var(--ink); color: var(--signal); }
+  :is(button, input, select, textarea):disabled { opacity: .58; cursor: not-allowed; }
+  :is(button, input, select, textarea, a):focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+
+  /* Panels, dialogs and notifications */
+  :is(.panel, .card, .project-menu, .modal, .toast, .alert-error) {
+    border: 1px solid var(--line);
+    border-radius: var(--control-radius);
+    background: white;
+    color: var(--ink);
+    box-shadow: none;
+  }
+  .modal-backdrop { backdrop-filter: none; background: color-mix(in srgb, var(--ink) 42%, transparent); }
+  .modal, .project-menu { border-color: var(--ink); }
+  .project-menu .danger-text:enabled:hover { background: var(--danger-soft); color: var(--danger); }
+  .modal { border-radius: 12px; }
+  .modal .panel-head { background: var(--banner); margin: -22px -24px 18px; padding: 18px 24px; }
+  .toast, .alert-error { padding: 12px 14px; }
+  .alert-error, .toast[role=alert] { color: var(--danger); border-color: currentColor; background: var(--danger-soft); }
+  .alert-error { margin: 14px var(--gutter); }
+
+  /* Frame */
+  .sidebar { background: transparent; border: none; }
+  .sidebar:not(.collapsed) { width: 224px; padding-inline: 14px; }
+  .sidebar .nav-item { height: 43px; color: var(--ink); font-size: 14px; border-radius: var(--control-radius); }
+  .nav-item:hover, .sidebar .icon-btn:hover { background: var(--banner); }
+  .sidebar .nav-item.active { background: var(--ink); color: var(--signal); }
+  .nav-badge, .sidebar .icon-btn, .brand-name, .status-summary-row .pill:first-child { color: inherit; }
+  .brand-name { font: 700 19px var(--font-sans); letter-spacing: -.6px; }
+  .active-project-chip .label, .active-project-url, .status-summary-row .pill { font-size: 13px; }
+  .status-summary-row { border-color: var(--tide); }
+  .status-summary-row .dot { background: var(--ink) !important; }
+  .main-area {
+    margin: 10px 10px 10px 0;
+    height: calc(100dvh - 20px);
+    border-radius: 12px;
+    background: white;
+    padding: 0 0 40px;
+    scrollbar-gutter: auto;
+  }
+  .pages-viewport { max-width: none; }
+  .page-stage { gap: 0; padding-inline: var(--gutter); }
+  .page-header {
+    margin: 0 calc(-1 * var(--gutter)) 24px;
+    padding: 0 var(--gutter);
+    min-height: 78px;
+    background: var(--banner);
+  }
+  .page-title { font: 600 22px var(--font-sans); letter-spacing: -.5px; }
+
+  /* Data tables */
+  :is(th, .project-columns, .audit-columns) {
+    background: var(--sheet);
+    font: 600 13px var(--font-sans);
+    color: var(--tide);
+    min-height: 38px;
+  }
+  :is(td, .project-card, .audit-row) { font-size: 14px; color: var(--tide); transition: none; }
+  :is(tbody tr, .project-card, .audit-row):hover { background: var(--hover); }
+  :is(tr, .project-card)[data-selected=true] { background: var(--selection); box-shadow: none; }
+  .projects-grid .project-card[data-selected=true] { border-color: var(--ink); }
+  .project-mark { color: var(--ink); }
+  .project-mark rect:first-child { fill: var(--signal); opacity: 1; }
+  .project-copy strong { font-size: 15px; }
+  .project-url, .audit-target { font: 14px var(--font-mono); }
+  .project-columns, .projects-list .project-card {
+    grid-template-columns: minmax(0, 28fr) minmax(80px, 16fr) minmax(122px, 16fr) minmax(100px, 16fr) 152px;
+    padding-inline: 14px;
+  }
+  .projects-list .project-card { min-height: 76px; }
+  .recent-audits { margin-top: 32px; }
+  .recent-audits h2 { font: 600 17px var(--font-sans); margin: 0 0 14px; }
+  .audit-row, .audit-columns {
+    display: grid;
+    grid-template-columns: 18px minmax(0, 1fr) minmax(0, 1.4fr) minmax(104px, .65fr) 130px 14px;
+    align-items: center;
+    gap: 12px;
+    padding-inline: 14px;
+  }
+  .audit-columns span:first-child { grid-column: 1 / 3; }
+  .audit-row { min-height: 56px; }
+  .audit-row:last-child { border-bottom: 1px solid var(--border-subtle); }
+  .audit-row time { text-align: left; }
+  .audit-name small { display: block; font: 13px var(--font-sans); color: var(--tide); }
+  .audit-result { font-size: 14px; font-weight: 600; color: var(--ink); --result-dot: var(--storm); }
+  .audit-result::before { width: 8px; height: 8px; }
+  .audit-result[data-status=completed] { --result-dot: var(--safe); }
+  .audit-result[data-status=running] { --result-dot: var(--ink); }
+  .audit-result:is([data-status=urgent], [data-status=failed]) {
+    --result-dot: var(--danger);
+    &::before { border-radius: 1px; }
+  }
+  .audit-result:is([data-status=issues], [data-status=awaiting_approval]) {
+    --result-dot: var(--warn);
+    &::before { border-radius: 1px; transform: rotate(45deg); }
+  }
+  @media (max-width: 1150px) {
+    .project-columns, .projects-list .project-card { gap: 8px; padding-inline: 8px; }
+    .audit-row, .audit-columns { gap: 8px; padding-inline: 8px; }
+    .project-url, .audit-target { font-size: 13px; }
+  }
+}
