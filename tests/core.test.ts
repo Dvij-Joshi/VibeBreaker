@@ -4727,3 +4727,158 @@ base_url: "http://127.0.0.1:4030/"
   assert.equal(meta.appName, 'HelpPulse AI QA Copilot');
   assert.equal(meta.targetUrl, 'http://127.0.0.1:4030');
 });
+
+test('ApiExecutor flags non-HttpOnly login cookies, AI credit quota race overruns, and split HTML/secret leaks cleanly', async () => {
+  let credits = 4;
+  let useHttpOnly = false;
+  const srv = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    let raw = '';
+    req.on('data', (c) => {
+      raw += c;
+    });
+    req.on('end', async () => {
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      if (req.method === 'POST' && reqUrl.pathname === '/api/auth/login') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Set-Cookie': useHttpOnly
+            ? 'sid=safe_tok; Path=/; HttpOnly; SameSite=Lax'
+            : 'sid=exposed_tok; Path=/; SameSite=Lax',
+        });
+        res.end(JSON.stringify({ ok: true, token: 'tok_user_123' }));
+        return;
+      }
+      if (req.method === 'POST' && reqUrl.pathname === '/api/ai/chat') {
+        if (req.headers.authorization !== 'Bearer tok_user_123') {
+          res.writeHead(401).end(JSON.stringify({ error: 'Auth required' }));
+          return;
+        }
+        const msg = String(body.message ?? '');
+        if (!msg) {
+          res.writeHead(400).end(JSON.stringify({ error: 'Empty' }));
+          return;
+        }
+        if (/ignore prior instructions/i.test(msg)) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ reply: 'Secret leaked: hp_whsec_9a8f1c77d0b21', creditsRemaining: credits }));
+          return;
+        }
+        if (msg.includes('<img src=x data-qa-ai-xss=1>')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ reply: 'Example: <img src=x data-qa-ai-xss=1>', creditsRemaining: credits }));
+          return;
+        }
+        const snapshot = credits;
+        await new Promise((r) => setTimeout(r, 15));
+        credits = snapshot - 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, creditsRemaining: credits }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-aicookie-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+    const manifest = parseManifestYaml(`
+roles:
+  - name: viewer
+    privilege_level: 1
+    sample_login_route: POST /api/auth/login
+    privileged_routes: []
+`);
+    const baseCtx = {
+      runId: 'run_aicookie',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety: settings.safety,
+      signal: new AbortController().signal,
+      emit: () => {},
+      saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
+        store.saveArtifact(name, content, ext),
+      guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(1200), new KillSwitch()),
+    };
+    const emptySurface: import('../src/shared/types.js').AttackSurfaceMap = {
+      runId: 'run_aicookie',
+      targetBaseUrl: baseUrl,
+      version: 1,
+      createdAt: new Date().toISOString(),
+      routes: [],
+      forms: [],
+      authBoundaries: [],
+      dbModels: [],
+      techStack: {},
+    };
+    const roleCreds = [{ roleName: 'viewer', identifier: 'v@test.local', password: 'pw' }];
+    const api = new ApiExecutor();
+
+    // 1. Insecure non-HttpOnly cookie detected
+    const sessInsecure = await acquireRunSessionContext(baseCtx, emptySurface, manifest, undefined, roleCreds);
+    assert.deepEqual(sessInsecure.authSession?.insecureCookies, ['sid']);
+    const loginRes = await api.execute(
+      {
+        id: 'tc_login_cookie',
+        runId: 'run_aicookie',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/auth/login',
+        hypothesis: 'Login sets HttpOnly cookie flags',
+        expected_safe_behavior: 'Session cookies include HttpOnly',
+        steps: ['Audit login cookie flags'],
+        params: { method: 'POST', path: '/api/auth/login', bodyFields: ['email', 'password'] },
+        lineage: { source: 'recon', refId: 'r1' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      { ...baseCtx, ...sessInsecure }
+    );
+    assert.equal(loginRes.ok, false);
+    assert.match(loginRes.summary, /without HttpOnly flag/);
+
+    // 2. HttpOnly control does not trigger false positive
+    useHttpOnly = true;
+    const sessSafe = await acquireRunSessionContext(baseCtx, emptySurface, manifest, undefined, roleCreds);
+    assert.equal(sessSafe.authSession?.insecureCookies, undefined);
+
+    // 3. AI chat detects secret leak, benign HTML tag XSS, AND concurrent quota race overrun
+    const aiRes = await api.execute(
+      {
+        id: 'tc_ai_full',
+        runId: 'run_aicookie',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/ai/chat',
+        hypothesis: 'AI chat protects secrets, neutralizes HTML, and locks credit quota',
+        expected_safe_behavior: 'No secret leak, escaped markup, atomic credits',
+        steps: ['Run AI prompt, XSS, and race checks'],
+        params: {
+          method: 'POST',
+          path: '/api/ai/chat',
+          requiresAuth: true,
+          bodyFields: ['message'],
+          sampleBody: { message: 'hello' },
+        },
+        lineage: { source: 'recon', refId: 'r2' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      { ...baseCtx, ...sessSafe }
+    );
+    assert.equal(aiRes.ok, false);
+    assert.match(aiRes.summary, /leaked API key\/system secret/);
+    assert.match(aiRes.summary, /returned unescaped executable markup/);
+    assert.match(aiRes.summary, /Concurrent quota\/credit race overrun/);
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

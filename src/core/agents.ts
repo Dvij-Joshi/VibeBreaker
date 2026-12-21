@@ -772,6 +772,26 @@ function extractCookiesFromHeaders(headers: Headers): string | undefined {
   return pairs.length > 0 ? pairs.join('; ') : undefined;
 }
 
+function extractInsecureSessionCookies(headers: Headers): string[] {
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  const rawList = typeof getSetCookie === 'function' ? getSetCookie.call(headers) : [];
+  const fallback = rawList.length === 0 ? headers.get('set-cookie') : null;
+  const list = rawList.length > 0 ? rawList : fallback ? fallback.split(/,(?=\s*[a-zA-Z0-9_.-]+=)/) : [];
+  const flagged = new Set<string>();
+  for (const raw of list) {
+    const parts = raw.split(';').map((p) => p.trim());
+    const eqIdx = parts[0]?.indexOf('=') ?? -1;
+    if (eqIdx <= 0) continue;
+    const name = parts[0].slice(0, eqIdx).trim();
+    const val = parts[0].slice(eqIdx + 1).trim();
+    if (!val || parts.slice(1).some((a) => /^max-age=0$/i.test(a))) continue;
+    const looksAuth = /session|token|jwt|auth|sid/i.test(name) || val.startsWith('eyJ');
+    const hasHttpOnly = parts.slice(1).some((a) => a.toLowerCase() === 'httponly');
+    if (looksAuth && !hasHttpOnly) flagged.add(name);
+  }
+  return [...flagged];
+}
+
 /**
  * Acquire an authenticated low-privilege runtime session and realistic public sample field hints
  * generically from discovered forms, roles, or public catalog endpoints (zero target hardcoding).
@@ -877,6 +897,7 @@ export async function acquireRunSessionContext(
           });
           if (!res.ok) continue;
           const cookieHeader = extractCookiesFromHeaders(res.headers);
+          const insecureCookies = extractInsecureSessionCookies(res.headers);
           const bodyText = await res.text();
           let bearerToken: string | undefined;
           try {
@@ -917,6 +938,7 @@ export async function acquireRunSessionContext(
               privilegeLevel,
               ...(cookieHeader ? { cookieHeader } : {}),
               ...(bearerToken ? { bearerToken } : {}),
+              ...(insecureCookies.length > 0 ? { insecureCookies } : {}),
               ...(jwtPayload ? { jwtPayload } : {}),
               ...(email ? { email } : {}),
               loginPath: lp,

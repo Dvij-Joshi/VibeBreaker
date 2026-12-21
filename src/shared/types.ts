@@ -698,6 +698,7 @@ export interface AuthSessionContext {
   privilegeLevel?: number;
   cookieHeader?: string;
   bearerToken?: string;
+  insecureCookies?: string[];
   jwtPayload?: Record<string, unknown>;
   email?: string;
   loginPath?: string;
