@@ -123,8 +123,8 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
 
         <div className="grid-2">
           <div className="field">
-            <label>Target Host Allowlist (comma or newline separated, NFR-1)</label>
-            <textarea
+            <label htmlFor="allowed-hosts">Target Host Allowlist (comma or newline separated, NFR-1)</label>
+            <textarea id="allowed-hosts"
               rows={3}
               value={allowlistText}
               onChange={(e) => setAllowlistText(e.target.value)}
@@ -134,8 +134,8 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
 
           <div>
             <div className="field">
-              <label>Global Max Requests / Minute (NFR-3)</label>
-              <input
+              <label htmlFor="request-limit">Global Max Requests / Minute (NFR-3)</label>
+              <input id="request-limit"
                 type="number"
                 min={1}
                 value={draft.safety.maxRequestsPerMinute}
@@ -199,8 +199,8 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
 
         <div className="grid-2" style={{ marginTop: 8 }}>
           <div className="field">
-            <label>Toxiproxy Control URL</label>
-            <input
+            <label htmlFor="toxiproxy-url">Toxiproxy Control URL</label>
+            <input id="toxiproxy-url"
               type="text"
               value={draft.safety.toxiproxyUrl}
               onChange={(e) =>
@@ -212,8 +212,8 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
             />
           </div>
           <div className="field">
-            <label>OWASP ZAP Instance URL (for Browser Agent integration)</label>
-            <input
+            <label htmlFor="zap-url">OWASP ZAP Instance URL (for Browser Agent integration)</label>
+            <input id="zap-url"
               type="text"
               value={draft.safety.zapUrl}
               onChange={(e) =>
@@ -251,6 +251,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
                   <tr key={t.id}>
                     <td>
                       <select
+                        aria-label="Target type"
                         value={t.kind}
                         onChange={(e) =>
                           updateChaosTarget(idx, { kind: e.target.value as 'toxiproxy' | 'docker' })
@@ -263,6 +264,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
                     <td>
                       <input
                         type="text"
+                        aria-label="Target name"
                         value={t.name}
                         onChange={(e) => updateChaosTarget(idx, { name: e.target.value })}
                       />

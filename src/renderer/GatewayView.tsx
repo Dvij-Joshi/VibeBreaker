@@ -374,7 +374,7 @@ export function GatewayView({
         </div>
       </div>
 
-      {statusMsg && <div className="alert-ok">{statusMsg}</div>}
+      {statusMsg && <div className="workspace-status" role="status">{statusMsg}</div>}
 
       {subTab === 'analytics' ? (
         <GatewayAnalyticsPanel
@@ -553,8 +553,8 @@ export function GatewayView({
 
                   <div className="grid-2" style={{ marginBottom: 12 }}>
                     <div className="field" style={{ marginBottom: 0 }}>
-                      <label>Display Label</label>
-                      <input
+                      <label htmlFor="provider-name">Display name</label>
+                      <input id="provider-name"
                         type="text"
                         value={selectedEntry.label}
                         placeholder="e.g. Groq Key 1"
@@ -562,8 +562,8 @@ export function GatewayView({
                       />
                     </div>
                     <div className="field" style={{ marginBottom: 0 }}>
-                      <label>Provider Driver</label>
-                      <select
+                      <label htmlFor="provider-driver">Provider</label>
+                      <select id="provider-driver"
                         value={selectedEntry.provider}
                         onChange={(e) => {
                           const provider = e.target.value as ProviderType;
@@ -583,8 +583,8 @@ export function GatewayView({
 
                   <div className="settings-agent-row-top">
                     <div className="field">
-                      <label>Max Tokens</label>
-                      <input
+                      <label htmlFor="provider-limit">Max tokens</label>
+                      <input id="provider-limit"
                         type="number"
                         min={256}
                         step={256}
@@ -596,15 +596,15 @@ export function GatewayView({
                     </div>
 
                     <div className="field">
-                      <label>
-                        Model Identifier{' '}
+                      <label htmlFor="provider-model">
+                        Model ID{' '}
                         {modelOptions[selectedEntry.id]?.length ? `(${modelOptions[selectedEntry.id].length})` : ''}
                       </label>
                       <div className="row gap-xs">
                         {modelOptions[selectedEntry.id]?.length && !manualModelIds[selectedEntry.id] ? (
                           <select
                             style={{ flex: 1, minWidth: 0 }}
-                            value={selectedEntry.model}
+                            id="provider-model" value={selectedEntry.model}
                             onChange={(e) => {
                               if (e.target.value === '__manual__') {
                                 setManualModelIds((prev) => ({ ...prev, [selectedEntry.id]: true }));
@@ -624,7 +624,7 @@ export function GatewayView({
                           <input
                             style={{ flex: 1, minWidth: 0 }}
                             type="text"
-                            value={selectedEntry.model}
+                            id="provider-model" value={selectedEntry.model}
                             placeholder="Load models or enter ID"
                             onChange={(e) => updatePoolEntry(selectedEntry.id, { model: e.target.value })}
                           />
@@ -646,8 +646,8 @@ export function GatewayView({
                     </div>
 
                     <div className="field">
-                      <label>RPM Cap</label>
-                      <input
+                      <label htmlFor="provider-rpm">RPM Cap</label>
+                      <input id="provider-rpm"
                         type="number"
                         min={1}
                         placeholder="Auto"
@@ -661,8 +661,8 @@ export function GatewayView({
                     </div>
 
                     <div className="field">
-                      <label>TPM Cap</label>
-                      <input
+                      <label htmlFor="provider-tpm">TPM Cap</label>
+                      <input id="provider-tpm"
                         type="number"
                         min={500}
                         step={500}
@@ -679,11 +679,12 @@ export function GatewayView({
 
                   <div className="grid-2">
                     <div className="field" style={{ marginBottom: 0 }}>
-                      <label>Base URL</label>
+                      <label htmlFor="provider-base-url">Base URL</label>
                       <div className="row gap-xs">
                         <input
                           style={{ flex: 1, minWidth: 0 }}
                           type="text"
+                          id="provider-base-url"
                           value={selectedEntry.baseUrl}
                           placeholder={PROVIDER_URL_HINTS[selectedEntry.provider]}
                           onChange={(e) => updatePoolEntry(selectedEntry.id, { baseUrl: e.target.value })}
@@ -700,8 +701,8 @@ export function GatewayView({
                       </div>
                     </div>
                     <div className="field" style={{ marginBottom: 0 }}>
-                      <label>API Key {selectedEntry.provider === 'local' ? '(optional for local)' : ''}</label>
-                      <input
+                      <label htmlFor="provider-key">API key {selectedEntry.provider === 'local' ? '(optional for local)' : ''}</label>
+                      <input id="provider-key"
                         type="password"
                         value={selectedEntry.apiKey}
                         placeholder="Enter API key..."

@@ -89,11 +89,11 @@ function formatClock(iso: string): string {
 }
 
 function statePillText(state: NodeState): string {
-  if (state === 'working') return 'WORKING';
-  if (state === 'waiting') return 'REVIEW';
-  if (state === 'done') return 'DONE';
-  if (state === 'error') return 'ERROR';
-  return 'IDLE';
+  if (state === 'working') return 'Working';
+  if (state === 'waiting') return 'Review';
+  if (state === 'done') return 'Done';
+  if (state === 'error') return 'Error';
+  return 'Idle';
 }
 
 export function AgentFlow({
@@ -356,7 +356,7 @@ export function AgentFlow({
       <div className="panel-head">
         <div className="row gap-xs">
           <ActivityIcon size={15} />
-          <span>Agent Workflow Graph</span>
+          <span>Agent workflow</span>
           {(running || awaitingApproval) && (
             <span className="live-trace-badge">
               <motion.span
@@ -368,8 +368,8 @@ export function AgentFlow({
                 {awaitingApproval
                   ? 'PAUSED FOR REVIEW'
                   : activeWorkingCount > 1
-                    ? `PARALLEL (${activeWorkingCount} ACTIVE)`
-                    : 'ACTIVE POINTER'}
+                    ? `Parallel (${activeWorkingCount} active)`
+                    : 'Active agent'}
               </span>
             </span>
           )}
@@ -499,7 +499,7 @@ export function AgentFlow({
 
         {focusedNode.currentWork && (focusedNode.state === 'working' || focusedNode.state === 'waiting') && (
           <div className="wf-active-pointer-banner">
-            <span className="wf-active-tag">CURRENT ACTION</span>
+            <span className="wf-active-tag">Current action</span>
             <span>{focusedNode.currentWork}</span>
           </div>
         )}

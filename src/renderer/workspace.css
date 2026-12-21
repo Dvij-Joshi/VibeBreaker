@@ -40,7 +40,8 @@
     font-family: inherit;
   }
   button:not(:disabled):active { transform: none; }
-  :is(.btn, .ghost-btn, .primary-btn, input:not([type=checkbox],[type=radio],[type=range]), select, textarea, .segmented-pills) {
+  input:not([type=checkbox],[type=radio],[type=range]),
+  :is(.btn, .ghost-btn, .primary-btn, select, textarea, .segmented-pills) {
     background: white;
     color: var(--ink);
     border: 1px solid var(--storm);
@@ -54,7 +55,7 @@
   :is(.btn, .primary-btn) svg { color: inherit; }
   .field label, .checkbox-row { color: var(--tide); font-size: 13px; }
   :is(.btn, .ghost-btn).small { min-height: 32px; font-size: 13px; }
-  .primary-btn, .btn:is(.btn-dark, .btn-primary) {
+  button.primary-btn, .btn:is(.btn-dark, .btn-primary) {
     background: var(--signal);
     color: var(--ink);
     border-color: var(--ink);
@@ -63,6 +64,7 @@
   :is(.primary-btn, .btn-primary, .btn-dark, .seg-btn.is-selected):enabled:hover,
   .seg-btn.is-selected { background: var(--ink); color: var(--signal); }
   :is(button, input, select, textarea):disabled { opacity: .58; cursor: not-allowed; }
+  input:not([type=checkbox],[type=radio]):focus,
   :is(button, input, select, textarea, a, summary, [tabindex]):focus-visible {
     outline: 2px solid var(--ink);
     outline-offset: 2px;
@@ -82,7 +84,8 @@
   .project-menu .danger-text:enabled:hover { background: var(--danger-soft); color: var(--danger); }
   .modal { border-radius: 12px; }
   .modal .panel-head { background: var(--banner); margin: -22px -24px 18px; padding: 18px 24px; }
-  .toast, .alert-error { padding: 12px 14px; }
+  .toast, .alert-error, .workspace-status { padding: 12px 14px; }
+  .workspace-status { background: var(--selection); color: var(--ink); overflow-wrap: anywhere; }
   .alert-error, .toast[role=alert] { color: var(--danger); border-color: currentColor; background: var(--danger-soft); }
   .alert-error { margin: 14px var(--gutter); }
 
@@ -136,27 +139,72 @@
   .browser-log-row, .flow-json-pre, .http-trace-box, .modal pre, .ide-prompt-drawer pre,
   .wf-node-title, .wf-node-sub, .wf-state-chip, .wf-log-summary, .telemetry-stat-box small,
   .browser-viewport-empty, .main-area[data-page=settings] label.field { font-size: 13px; }
-  .sev, .detail-label, .compare-label, .lh-score-label, .wf-state-chip,
+  .sev, .detail-label, .detail-block label, .compare-label, .lh-score-label, .wf-state-chip,
   .telemetry-stat-box small, .clean-table th, table th, .bench-table th {
     text-transform: none;
     letter-spacing: normal;
   }
   .sev.sev-critical { background: var(--danger); border-color: var(--danger); color: white; }
-  :is(.danger-text, .hold-confirm-btn) { color: var(--danger); }
+  .detail-block label { font-size: 13px; }
+  .dot-err { background: var(--warn); }
+  .ring-err { stroke: var(--warn); }
+  .dot-skip { background: var(--storm); }
+  .ring-skip { stroke: var(--storm); }
+  .master-item { border-width: 0 0 1px; border-radius: 0; }
+  .master-item.is-active { background: var(--selection); border-color: var(--ink); color: var(--ink); }
+  .master-item.is-active .master-item-meta { color: var(--tide); }
+  .master-item.is-active .domain-badge { background: var(--ink); color: var(--signal); }
+  .stepper-input-shell:focus-within { outline: 2px solid var(--ink); outline-offset: 2px; box-shadow: none; }
+  button:is(.danger-text, .hold-confirm-btn) { color: var(--danger); }
   :is(.danger-text, .hold-confirm-btn):enabled:hover { color: var(--danger); background: var(--danger-soft); }
   .seg-count { opacity: 1; }
   .seg-btn.is-selected .seg-count { color: inherit; }
   :is(.mono, code, pre, .detail-target, .browser-log-row) { overflow-wrap: anywhere; }
   :is(pre, .browser-log-row, .flow-message-box) { user-select: text; }
   .wf-graph-board { border: 0; }
-  .wf-node-inner > .row { flex-wrap: wrap; }
+  .wf-node-inner > .row { flex-wrap: wrap; align-items: start; }
   .wf-node-title, .wf-node-sub { white-space: normal; overflow-wrap: anywhere; }
   .wf-node.is-focused { outline: 2px solid var(--ink); background: var(--selection); }
   .wf-state-chip { border-radius: 4px; padding: 0 5px; }
   .telemetry-benchmarks-grid, .reports-bento { align-items: start; }
-  .reports-page .page-head > .row { flex: 1 1 auto; justify-content: flex-end; }
-  .reports-page .run-picker { flex: 1 1 270px; min-width: 0; max-width: none; }
+  .page-head > .row:has(.run-picker) { flex: 1 1 720px; justify-content: flex-end; }
+  .page-head .run-picker { flex: 1 1 310px; min-width: 0; max-width: none; }
   .reports-page .page-head .ghost-btn:not(.hold-confirm-btn) { margin-left: 12px; }
+  .runner-ready-pill.is-warn {
+    border: 1px solid var(--ink);
+    border-radius: var(--control-radius);
+    min-height: 32px;
+    background: white;
+    cursor: pointer;
+  }
+  .runner-ready-pill.is-warn:hover { background: var(--selection); }
+  .runner-step-btn.is-active .runner-step-circle { border-color: var(--ink); }
+  .browser-viewport:has(.browser-waiting) { flex: none; }
+  .browser-waiting { min-height: 128px; border: 0; }
+  .lh-cwv-strip { grid-template-columns: repeat(auto-fit, minmax(88px, 1fr)); }
+  .lh-cwv-cell small { white-space: normal; }
+  .lh-cwv-cell.timing-description {
+    border: 0;
+    border-top: 1px solid var(--border);
+    grid-column: 1 / -1;
+    flex-direction: row;
+    gap: 10px;
+  }
+  .timing-description strong { min-width: 0; }
+  .lh-cwv-cell strong { font-size: 13px; }
+  .alert-error, .alert-warn, .alert-ok, .field, .panel-head, .card-title { overflow-wrap: anywhere; }
+  .stat-label, .seg-text { line-height: 1.4; }
+  .page-section > .page-head > .row { min-width: 0; }
+  .check-module-card.is-on .check-box-ui { border-color: var(--ink); }
+  .bench-table td[title] { white-space: normal; min-width: 130px; overflow-wrap: anywhere; }
+  @media (max-width: 1150px) {
+    .page-head > .row:has(.run-picker) { flex-basis: 100%; }
+    .page-head .run-picker { font-size: 13px; }
+    .reports-page .page-head .ghost-btn, .reports-page .page-head .primary-btn {
+      padding-inline: 8px;
+      font-size: 13px;
+    }
+  }
 
   /* Data tables */
   :is(table th, .clean-table th, .bench-table th, .project-columns, .audit-columns) {

@@ -322,7 +322,7 @@ export function ReportsView({
                   onConfirm={onClearAllRuns}
                   disabled={running || projectRuns.length === 0}
                   title="Hold to clear all project runs"
-                  label="Clear All"
+                  label="Clear all"
                   holdingLabel="Hold…"
                 />
               </Tooltip>
@@ -332,7 +332,7 @@ export function ReportsView({
                 onClick={() => onExportReport(reportRun.id, 'md')}
               >
                 <DownloadIcon size={14} />
-                <span>.md</span>
+                <span>Export .md</span>
               </button>
               <button
                 type="button"
@@ -555,7 +555,7 @@ export function ReportsView({
                     <div className="panel-head wrap">
                       <div className="row gap-xs">
                         <ZapIcon size={15} />
-                        <span>Load &amp; Latency Telemetry</span>
+                        <span>Load and latency</span>
                         <span className="pill">
                           {metrics.length.toLocaleString()} {metrics.length === 1 ? 'endpoint' : 'endpoints'}
                         </span>
@@ -586,7 +586,7 @@ export function ReportsView({
 
                     <div className="lh-cwv-strip" style={{ marginBottom: 12 }}>
                       <div className="lh-cwv-cell">
-                        <small>Total Reqs</small>
+                        <small>Requests</small>
                         <strong className="mono">{totalReqs.toLocaleString()}</strong>
                       </div>
                       <div className="lh-cwv-cell">
@@ -598,7 +598,7 @@ export function ReportsView({
                         <strong className="mono">{total429.toLocaleString()}</strong>
                       </div>
                       <div className="lh-cwv-cell">
-                        <small>Failed Probes</small>
+                        <small>Failed probes</small>
                         <strong className="mono">{totalErr.toLocaleString()}</strong>
                       </div>
                     </div>
@@ -608,7 +608,7 @@ export function ReportsView({
                         {loadBenchmarks.length > 0 && (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                             <div className="tiny muted" style={{ fontWeight: 600 }}>
-                              AUTOCANNON &amp; RATE-LIMIT BURSTS
+                              Load bursts · Each bar uses its own endpoint’s scale
                             </div>
                             {loadBenchmarks.slice(0, 4).map((m) => {
                               const pMax = Math.max(1, m.p99Ms ?? m.p95Ms ?? m.avgLatencyMs);
@@ -648,7 +648,7 @@ export function ReportsView({
                                     {m.p99Ms !== undefined && (
                                       <div style={{ position: 'absolute', inset: 0, width: '100%', background: 'var(--sun)', opacity: 0.55 }} />
                                     )}
-                                    <div style={{ position: 'absolute', top: 0, bottom: 0, left: 0, width: `${p95W}%`, background: 'var(--warn)', opacity: 0.7 }} />
+                                    <div style={{ position: 'absolute', top: 0, bottom: 0, left: 0, width: `${p95W}%`, background: 'var(--storm)', opacity: 0.7 }} />
                                     <div style={{ position: 'absolute', top: 0, bottom: 0, left: 0, width: `${avgW}%`, background: 'var(--shadow-grey)' }} />
                                   </div>
                                 </div>
@@ -660,7 +660,7 @@ export function ReportsView({
                         {slowestBars.length > 0 && (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
                             <div className="row between tiny muted">
-                              <span style={{ fontWeight: 600 }}>TOP {slowestBars.length} SLOWEST CHECKS (MS)</span>
+                              <span style={{ fontWeight: 600 }}>Slowest checks ({slowestBars.length})</span>
                               <span>Peak: {maxBarLatency} ms</span>
                             </div>
                             {slowestBars.map((m) => {
@@ -669,7 +669,7 @@ export function ReportsView({
                                 m.failures > 0
                                   ? 'var(--danger)'
                                   : m.avgLatencyMs >= 500
-                                    ? 'var(--sun)'
+                                    ? 'var(--warn)'
                                     : 'var(--shadow-grey)';
                               return (
                                 <div key={m.target}>
@@ -819,7 +819,7 @@ export function ReportsView({
                             {reportRun.lighthouseReport.metrics.tbtDisplay ?? 'n/a'}
                           </strong>
                         </div>
-                        <div className="lh-cwv-cell">
+                        <div className="lh-cwv-cell timing-description">
                           <small>TTFB</small>
                           <strong className="mono">
                             {reportRun.lighthouseReport.metrics.ttfbDisplay ?? 'n/a'}

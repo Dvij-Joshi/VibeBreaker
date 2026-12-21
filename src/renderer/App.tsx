@@ -1373,12 +1373,10 @@ export function App() {
                               <button
                                 type="button"
                                 className="runner-ready-pill is-warn"
-                                style={{ border: 'none', cursor: 'pointer' }}
                                 title="Add this host and port to the allowlist"
                                 onClick={() => void authorizeTargetHost(targetUrl)}
                               >
-                                <span className="runner-ready-dot" aria-hidden="true" />
-                                <span>Allow {runnerTargetHost?.host}</span>
+                                <span>Authorize {runnerTargetHost?.host}</span>
                               </button>
                             )}
                           </div>
@@ -1727,8 +1725,8 @@ export function App() {
 
                                 <div className="grid-2 runner-aligned-grid" style={{ marginBottom: 8 }}>
                                   <div className="field">
-                                    <label>Traffic &amp; Network Mix</label>
-                                    <select
+                                    <label htmlFor="traffic-mix">Traffic &amp; Network Mix</label>
+                                    <select id="traffic-mix"
                                       value={simulationPreset}
                                       onChange={(e) => {
                                         setSimulationPreset(e.target.value as SimulationPreset);
@@ -1743,8 +1741,8 @@ export function App() {
                                     </select>
                                   </div>
                                   <div className="field">
-                                    <label>Docker Container Telemetry (optional)</label>
-                                    <input
+                                    <label htmlFor="container-telemetry">Docker Container Telemetry (optional)</label>
+                                    <input id="container-telemetry"
                                       type="text"
                                       value={simulationContainer}
                                       onChange={(e) => setSimulationContainer(e.target.value)}
@@ -1870,8 +1868,8 @@ export function App() {
                                 )}
 
                                 <div className="field" style={{ marginBottom: 8 }}>
-                                  <label>Device &amp; Network Throttling</label>
-                                  <select
+                                  <label htmlFor="device-network">Device &amp; Network Throttling</label>
+                                  <select id="device-network"
                                     value={lighthousePreset}
                                     onChange={(e) => {
                                       setLighthousePreset(e.target.value as LighthousePreset);
@@ -2063,6 +2061,7 @@ export function App() {
                                 </div>
 
                                 <textarea
+                                  aria-label="Project manifest"
                                   rows={6}
                                   value={manifestYaml}
                                   onChange={(e) => setManifestYaml(e.target.value)}
@@ -2580,7 +2579,7 @@ export function App() {
                       {projectRuns.length > 0 && !running && (
                         <select
                           aria-label="Inspect previous run telemetry"
-                          style={{ width: 210 }}
+                          className="run-picker"
                           value={monitorCleared ? '__cleared__' : (activeRun?.id ?? '__cleared__')}
                           onChange={(e) => {
                             if (e.target.value === '__cleared__') {
@@ -2849,10 +2848,10 @@ export function App() {
                                 }`}
                               >
                                 {monitorStatus === 'running'
-                                  ? 'SCANNING'
+                                  ? 'Engine running'
                                   : monitorStatus === 'awaiting_approval'
-                                    ? 'PAUSED'
-                                    : 'STANDBY'}
+                                    ? 'Engine paused'
+                                    : 'Engine idle'}
                               </span>
                             </div>
                             <div className="telemetry-stats-row">

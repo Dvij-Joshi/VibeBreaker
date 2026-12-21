@@ -8,19 +8,19 @@ export const SIMULATION_PRESET_COPY: Record<
     shortLabel: 'Smoke Mix · 40 VUs (12s)',
     tag: '40 VUs · 12s',
     description:
-      'Gentle warmup across Fiber, 4G, Slow 3G & flaky drops — proves your app survives more than just you clicking Refresh.',
+      'Check how the app responds on fiber, 4G, slow 3G and unreliable connections.',
   },
   launch_spike: {
     shortLabel: 'Launch Spike · 150 VUs (20s)',
     tag: '150 VUs · 20s',
     description:
-      'Product Hunt launch energy: 150 noisy users hit checkout & catalog at once, exposing race conditions and sluggish handlers.',
+      'Simulate a sudden increase in catalog and checkout activity.',
   },
   breakpoint_ramp: {
     shortLabel: 'Breakpoint Ramp · 320 VUs (28s)',
     tag: '320 VUs · 28s',
     description:
-      'Turns traffic up to 320 concurrent bots until something throws HTTP 503, RAM spikes, or your JSON/SQLite lock begs for mercy.',
+      'Increase traffic gradually and watch for server errors and memory spikes.',
   },
 };
 
@@ -32,18 +32,18 @@ export const LIGHTHOUSE_PRESET_COPY: Record<
     shortLabel: 'Desktop · Broadband',
     tag: 'Desktop 10 Mbps',
     description:
-      'Realistic desktop Chrome (1350x940 broadband). Fair audit of Core Web Vitals, CSP/security headers, SEO, and ARIA hygiene.',
+      'Desktop Chrome at 1350 × 940 on a broadband connection.',
   },
   mobile: {
     shortLabel: 'Mobile · Slow 4G',
     tag: 'Phone Slow 4G',
     description:
-      'Humbling phone-on-train mode (4G throttling + 4x CPU slowdown). Exposes bloated JS bundles, layout shifts, and bad mobile UX.',
+      'Simulate a phone on slow 4G with a fourfold CPU slowdown.',
   },
   unthrottled: {
     shortLabel: 'Unthrottled · Local Baseline',
     tag: 'No Throttle',
     description:
-      'Zero network throttling — raw speed baseline so you still get caught for missing CSP headers, SEO tags, and unlabeled buttons without blaming Wi-Fi.',
+      'Measure a local baseline without network throttling.',
   },
 };

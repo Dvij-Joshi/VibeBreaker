@@ -119,7 +119,7 @@ export function BrowserDiagnostics({
         </div>
         <span className={`pill ${adapter === 'ok' ? 'sev-low' : adapter === 'checking' ? '' : 'sev-medium'}`}>
           <MonitorIcon size={13} />
-          {adapter === 'ok' ? 'Adapter Registered' : 'Adapter Check'}
+          {adapter === 'ok' ? 'Adapter registered' : 'Adapter check'}
         </span>
       </header>
 
@@ -127,7 +127,7 @@ export function BrowserDiagnostics({
         <StorefrontCheck api={api} />
         <section className="card">
           <div className="card-title">
-            <span>Default Verification Script</span>
+            <span>Verification steps</span>
             <span className="pill">No LLM calls</span>
           </div>
           <ol className="diag-steps">
@@ -143,7 +143,7 @@ export function BrowserDiagnostics({
             Orders remain unsubmitted. Interactive DevTools storage editing, breakpoints, and network request replay execute inside full audit runs.
           </p>
           <div className="detail-block" style={{ marginTop: 14 }}>
-            <label>Desktop Audit Adapter Status</label>
+            <label>Desktop adapter status</label>
             <p role="status" style={{ fontWeight: 600 }}>
               {adapterText}
             </p>
@@ -151,22 +151,22 @@ export function BrowserDiagnostics({
         </section>
       </div>
 
-      <section className="card lh-panel" style={{ marginTop: 16 }}>
+      <section className="card lh-panel">
         <div className="card-title">
           <div className="row gap-xs">
             <ZapIcon size={15} />
-            <span>Lighthouse Performance, Accessibility, Best Practices &amp; SEO</span>
+            <span>Lighthouse audit</span>
           </div>
           <span className="pill">Headless Chromium · Docker</span>
         </div>
         <p className="muted tiny" style={{ margin: '0 0 12px' }}>
-          Audits Core Web Vitals, missing SEO tags, unreadable contrast/unlabeled buttons, and missing CSP headers. Pick <strong>Mobile · Slow 4G</strong> if you want your ego humbled; pick <strong>Unthrottled</strong> to pretend users live inside your datacenter.
+          Check Core Web Vitals, SEO tags, contrast, button labels and Content Security Policy headers.
         </p>
 
         <div className="lh-controls-row">
           <div className="field lh-url-field">
-            <label>Target URL (Allowlist Enforced)</label>
-            <input
+            <label htmlFor="lighthouse-url">Target URL (allowed hosts only)</label>
+            <input id="lighthouse-url"
               type="text"
               value={lhUrl}
               onChange={(e) => setLhUrl(e.target.value)}
@@ -174,8 +174,8 @@ export function BrowserDiagnostics({
             />
           </div>
           <div className="field lh-preset-field">
-            <label>Network &amp; Device Preset</label>
-            <select
+            <label htmlFor="lighthouse-profile">Network and device preset</label>
+            <select id="lighthouse-profile"
               value={lhPreset}
               onChange={(e) => setLhPreset(e.target.value as LighthousePreset)}
             >
@@ -207,7 +207,7 @@ export function BrowserDiagnostics({
             <ZapIcon size={14} />
             <SwapButtonLabel
               active={lhRunning}
-              idleLabel="Run Lighthouse Audit"
+              idleLabel="Run Lighthouse audit"
               activeLabel="Running Lighthouse…"
             />
           </button>
@@ -323,11 +323,11 @@ export function BrowserDiagnostics({
         )}
       </section>
 
-      <section className="card lh-panel" style={{ marginTop: 16 }}>
+      <section className="card lh-panel">
         <div className="card-title">
           <div className="row gap-xs">
             <ActivityIcon size={15} />
-            <span>AI Population &amp; Network Chaos Simulation Lab</span>
+            <span>Traffic and network simulation</span>
           </div>
           <div className="row gap-xs wrap">
             <span className={`pill ${stackStatus?.browserReady ? 'pill-ok' : ''}`}>
@@ -343,13 +343,13 @@ export function BrowserDiagnostics({
         </div>
 
         <p className="muted tiny" style={{ margin: '0 0 12px' }}>
-          Throws synthetic shoppers on Fiber Wi-Fi (10ms), 4G (100ms), Slow 3G (400ms + packet slicer), and flaky connections at your app while Playwright double-clicks buttons to catch duplicate orders, database pool 503 crashes, and memory spikes.
+          Simulate shoppers on fast, slow and unreliable connections. The check looks for duplicate orders, server errors and memory spikes.
         </p>
 
         <div className="lh-controls-row">
           <div className="field lh-url-field">
-            <label>Target URL</label>
-            <input
+            <label htmlFor="simulation-url">Target URL</label>
+            <input id="simulation-url"
               type="text"
               value={simUrl}
               onChange={(e) => setSimUrl(e.target.value)}
@@ -357,8 +357,8 @@ export function BrowserDiagnostics({
             />
           </div>
           <div className="field lh-preset-field">
-            <label>Traffic Preset</label>
-            <select
+            <label htmlFor="traffic-profile">Traffic preset</label>
+            <select id="traffic-profile"
               value={simPreset}
               onChange={(e) => setSimPreset(e.target.value as SimulationPreset)}
             >
@@ -370,8 +370,8 @@ export function BrowserDiagnostics({
             </select>
           </div>
           <div className="field lh-preset-field">
-            <label>Container Telemetry (optional)</label>
-            <input
+            <label htmlFor="container-name">Container telemetry (optional)</label>
+            <input id="container-name"
               type="text"
               value={simContainer}
               onChange={(e) => setSimContainer(e.target.value)}
@@ -403,7 +403,7 @@ export function BrowserDiagnostics({
             <ActivityIcon size={14} />
             <SwapButtonLabel
               active={simRunning}
-              idleLabel="Run Population Simulation"
+              idleLabel="Run simulation"
               activeLabel="Simulating Traffic…"
             />
           </button>
