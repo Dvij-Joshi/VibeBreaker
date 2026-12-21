@@ -40,7 +40,7 @@ export function SimulationReportPanel({
         <div className="panel-head">
           <div className="row gap-xs">
             <ZapIcon size={15} />
-            <span>Population &amp; Network Chaos Simulation</span>
+            <span>Traffic and network simulation</span>
           </div>
           <span className="pill">{report.preset}</span>
         </div>
@@ -90,7 +90,7 @@ export function SimulationReportPanel({
       <div className="panel-head">
         <div className="row gap-xs wrap">
           <ActivityIcon size={15} />
-          <span>Population &amp; Network Chaos Simulation</span>
+          <span>Traffic and network simulation</span>
           <span className="pill">{report.preset}</span>
           <span className={`pill ${report.toxiproxyUsed ? 'pill-ok' : ''}`}>
             {report.toxiproxyUsed ? 'Toxiproxy 4-Tier Active' : 'Direct HTTP/TLS'}
@@ -158,7 +158,7 @@ export function SimulationReportPanel({
       {timeline.length >= 2 && (
         <div className="sim-chart-card">
           <div className="row between gap-sm wrap" style={{ marginBottom: 6 }}>
-            <span className="tiny muted">Live Stress Progression (0s – {report.durationSec}s)</span>
+            <span className="tiny muted">Traffic over time (0–{report.durationSec} s)</span>
             <div className="row gap-md tiny mono">
               <span className="sim-legend-item">
                 <i className="sim-swatch sim-swatch-rps" /> RPS (max {maxRps})
@@ -174,6 +174,7 @@ export function SimulationReportPanel({
             </div>
           </div>
           <svg
+            preserveAspectRatio="none"
             viewBox={`0 0 ${chartW} ${chartH}`}
             className="sim-chart-svg"
             role="img"

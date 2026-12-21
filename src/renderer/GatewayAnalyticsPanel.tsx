@@ -1,3 +1,4 @@
+import { motion } from 'motion/react';
 import { useMemo, useState } from 'react';
 import {
   aggregateGatewayAnalytics,
@@ -16,7 +17,7 @@ import {
   TrashIcon,
   ZapIcon,
 } from './Icons';
-import { HoldConfirmButton, Tooltip } from './MotionPrimitives';
+import { HoldConfirmButton, SPRING_SNAPPY, Tooltip } from './MotionPrimitives';
 
 type TimeWindow = '1h' | '24h' | 'all';
 
@@ -184,9 +185,12 @@ export function GatewayAnalyticsPanel({
                 <button
                   key={opt.id}
                   type="button"
-                  className={`seg-btn ${active ? 'is-selected' : ''}`}
+                  className={`seg-btn has-indicator ${active ? 'is-selected' : ''}`}
                   onClick={() => setWindowFilter(opt.id)}
                 >
+                  {active && (
+                    <motion.span layoutId="gatewayRangePill" className="seg-indicator" transition={SPRING_SNAPPY} />
+                  )}
                   <span className="seg-text">{opt.label}</span>
                 </button>
               );

@@ -1,3 +1,4 @@
+import { motion } from 'motion/react';
 import { useMemo, useState } from 'react';
 import {
   findProjectPortConflict,
@@ -21,7 +22,7 @@ import {
   SettingsIcon,
   TrashIcon,
 } from './Icons';
-import { HoldConfirmButton, ModalDialog } from './MotionPrimitives';
+import { HoldConfirmButton, ModalDialog, SPRING_SNAPPY } from './MotionPrimitives';
 
 interface Props {
   projects: TargetProject[];
@@ -123,10 +124,11 @@ export function HomeProjectsView({
     [projects]
   );
 
+  const currentTag = tags.includes(tagFilter) ? tagFilter : '';
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return projects.filter((p) => {
-      if (tags.includes(tagFilter) && p.tag !== tagFilter) return false;
+      if (currentTag && p.tag !== currentTag) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -135,7 +137,7 @@ export function HomeProjectsView({
         p.tag.toLowerCase().includes(q)
       );
     });
-  }, [projects, search, tagFilter, tags]);
+  }, [projects, search, currentTag]);
 
   const selected = projects.find((p) => p.id === activeProjectId);
   const history = useMemo(() => {
@@ -200,7 +202,7 @@ export function HomeProjectsView({
               <input type="search" value={search} onChange={(e) => setSearch(e.target.value)}
                 aria-label="Search projects by name, URL, description or tag" placeholder="Search projects…" />
             </div>
-            <select aria-label="Filter by tag" value={tagFilter} onChange={(e) => setTagFilter(e.target.value)}>
+            <select aria-label="Filter by tag" value={currentTag} onChange={(e) => setTagFilter(e.target.value)}>
               <option value="">All tags</option>
               {tags.map((tag) => <option value={tag} key={tag}>{tag}</option>)}
             </select>
@@ -208,12 +210,15 @@ export function HomeProjectsView({
               {(['list', 'grid'] as const).map((mode) => (
                 <button key={mode} type="button" aria-label={mode === 'grid' ? 'Grid view' : 'List view'}
                   title={mode === 'grid' ? 'Grid view' : 'List view'} aria-pressed={layout === mode}
-                  className={`seg-btn ${layout === mode ? 'is-selected' : ''}`}
+                  className={`seg-btn has-indicator ${layout === mode ? 'is-selected' : ''}`}
                   onClick={() => {
                     setLayout(mode);
                     localStorage.setItem('projectLayout', mode);
                   }}>
-                  {mode === 'grid' ? <GridIcon /> : <ListIcon />}
+                  {layout === mode && (
+                    <motion.span layoutId="homeLayoutPill" className="seg-indicator" transition={SPRING_SNAPPY} />
+                  )}
+                  <span className="seg-text">{mode === 'grid' ? <GridIcon /> : <ListIcon />}</span>
                 </button>
               ))}
             </div>
@@ -234,17 +239,23 @@ export function HomeProjectsView({
               {filtered.map((proj) => {
                 const latest = history.latest.get(proj.id);
                 const index = projects.indexOf(proj);
-                const menuId = `project-actions-${index}`;
+                const menuId = `project-actions-${proj.id}`;
                 return (
-                  <article key={proj.id} className="project-card" data-selected={proj === selected}>
+                  <motion.article
+                    key={proj.id}
+                    layout="position"
+                    transition={SPRING_SNAPPY}
+                    className="project-card"
+                    data-selected={proj === selected}
+                  >
                     <button className="project-identity" type="button" aria-pressed={proj === selected}
-                      aria-label={`Select ${proj.name}`} title={proj.description || proj.name}
+                      aria-label={`Select ${proj.name}${proj.pinned ? ', pinned' : ''}`} title={proj.description || proj.name}
                       onClick={() => { if (proj !== selected) onSelectProject(proj); }}>
                       <ProjectMark id={proj.id} />
                       <span className="project-copy">
                         <span className="row gap-xs">
                           <strong dir="auto">{proj.name}</strong>
-                          {proj.pinned && <PinIcon size={13} filled aria-label="Pinned" aria-hidden={false} />}
+                          {proj.pinned && <PinIcon size={13} filled />}
                         </span>
                         <span className="project-url mono" title={proj.targetUrl}>{proj.targetUrl}</span>
                       </span>
@@ -254,7 +265,7 @@ export function HomeProjectsView({
                     <span className="project-date">{latest ? <RunTime run={latest} /> : 'Never'}</span>
                     <span className="project-result">{latest ? <RunResult run={latest} /> : '—'}</span>
                     <div className="project-actions">
-                      <button className="btn small" type="button" onClick={() => onSelectProject(proj, true)}>
+                      <button className="btn small" type="button" aria-label={`Configure ${proj.name}`} onClick={() => onSelectProject(proj, true)}>
                         Configure <ArrowRightIcon size={14} />
                       </button>
                       <button type="button" className="icon-btn" aria-label={`Actions for ${proj.name}`} popoverTarget={menuId}>
@@ -285,7 +296,7 @@ export function HomeProjectsView({
                           holdingLabel="Removing…" onConfirm={() => void onDeleteProject(proj.id)} />
                       </div>
                     </div>
-                  </article>
+                  </motion.article>
                 );
               })}
             </section>
@@ -315,7 +326,6 @@ export function HomeProjectsView({
         </>
       )}
 
-
       <ModalDialog
         open={Boolean(editing)}
         onClose={() => setEditing(null)}
@@ -324,12 +334,9 @@ export function HomeProjectsView({
         {editing && (
           <>
             <div className="panel-head">
-              <span className="row" style={{ gap: 8 }}>
+              <h2>
                 {projects.some((p) => p.id === editing.id) ? 'Edit project' : 'New project'}
-              </span>
-              <button type="button" className="btn" onClick={() => setEditing(null)}>
-                Close
-              </button>
+              </h2>
             </div>
 
             <div className="grid-2">
@@ -338,7 +345,8 @@ export function HomeProjectsView({
                 <input
                   type="text"
                   id="project-name"
-                value={editing.name}
+                  autoFocus
+                  value={editing.name}
                   onChange={(e) => setEditing({ ...editing, name: e.target.value })}
                   placeholder="My Local Web App"
                 />
@@ -348,7 +356,7 @@ export function HomeProjectsView({
                 <input
                   type="text"
                   id="project-tag"
-                value={editing.tag}
+                  value={editing.tag}
                   onChange={(e) => setEditing({ ...editing, tag: e.target.value })}
                   placeholder="local-docker / staging / api"
                 />
@@ -410,7 +418,7 @@ export function HomeProjectsView({
                   type="number"
                   min={1}
                   id="project-defaultLoadRps"
-                value={editing.defaultLoadRps ?? 60}
+                  value={editing.defaultLoadRps ?? 60}
                   onChange={(e) =>
                     setEditing({ ...editing, defaultLoadRps: Math.max(1, Number(e.target.value) || 60) })
                   }
@@ -423,7 +431,7 @@ export function HomeProjectsView({
                   min={1}
                   max={15}
                   id="project-defaultLoadDurationSec"
-                value={editing.defaultLoadDurationSec ?? 3}
+                  value={editing.defaultLoadDurationSec ?? 3}
                   onChange={(e) =>
                     setEditing({
                       ...editing,

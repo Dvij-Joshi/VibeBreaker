@@ -1,0 +1,191 @@
+/* Sections share a single reading surface. Outlines are for controls. */
+.app-shell {
+  --section-space: 20px;
+  --column-gap: 24px;
+  --divider: 1px solid var(--border-subtle);
+  --split: minmax(0, 1.08fr) minmax(0, 1fr);
+
+  .subview-stage {
+    display: flex;
+    flex-direction: column;
+  }
+  .page-stage:not(.project-page), .page-section, .subview-stage {
+    gap: var(--section-space);
+    container-type: inline-size;
+  }
+  :is(.page-stage:not(.project-page), .page-section) > :is(.page-header, .page-head) {
+    margin-bottom: 0;
+  }
+
+  .page-stage > :is(.panel, .card):not(.toolbar-bar),
+  .subview-stage > :is(.panel, .card):not(.toolbar-bar),
+  .page-stage > .grid-2 > :is(.storefront-check, .card),
+  .monitor-workspace-grid .panel,
+  .runner-form-column > :is(.runner-stage-shell, .runner-section-card, .runner-accordion-card),
+  .report-overview > .panel, .telemetry-benchmarks-grid > .panel, .reports-page > .sim-panel {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .page-stage > :is(.panel, .card) + :is(.panel, .card),
+  .subview-stage > :is(.panel, .card) + :is(.panel, .card),
+  .page-stage > .grid-2 + .card,
+  .monitor-workspace-grid .panel + .panel,
+  .runner-form-column > :is(.runner-section-card, .runner-accordion-card),
+  .reports-page > .sim-panel, .telemetry-benchmarks-grid > .panel {
+    border-top: var(--divider);
+    padding-top: var(--section-space);
+  }
+  .runner-form-column, .monitor-left-col, .monitor-right-col { gap: var(--section-space); }
+  .runner-form-column > .runner-accordion-card { padding-top: 0; overflow: visible; }
+  .runner-accordion-trigger, .runner-accordion-body { padding-inline: 0; }
+  .runner-accordion-card + .runner-accordion-card { margin-top: calc(-1 * var(--section-space)); }
+  .monitor-workspace-grid, .runner-form-layout, .page-stage > .grid-2 { gap: var(--column-gap); }
+  .monitor-workspace-grid { align-items: start; }
+  .monitor-left-col, .monitor-right-col { height: auto; }
+  .monitor-status-bar { border: 0; background: var(--sea-2); }
+  .page-stage > .grid-2 > .card, .monitor-right-col {
+    padding-left: var(--column-gap);
+    border-left: var(--divider);
+  }
+  .panel-head, .card-title, .storefront-check h2, .telemetry-label {
+    font: 600 16px/1.35 var(--font-sans);
+    letter-spacing: -.2px;
+  }
+
+  /* Align totals, narrative and outcome without a separate frame around each. */
+  .stats-ribbon {
+    border: 0;
+    border-bottom: var(--divider);
+    border-radius: 0;
+    padding-bottom: var(--section-space);
+  }
+  .stat-cell { padding: 0 16px; gap: 6px; }
+  .stat-cell:first-child { padding-left: 0; }
+  .stat-top { min-height: 24px; }
+  .stat-num { font: 600 24px/1.15 var(--font-sans); font-variant-numeric: tabular-nums; }
+  .report-overview, .lighthouse-results, .latency-charts {
+    display: grid;
+    grid-template-columns: var(--split);
+    gap: var(--column-gap);
+  }
+  .report-overview > .reports-ring-panel, .timing-list, .latency-charts section + section {
+    border-left: var(--divider);
+    padding-left: var(--column-gap);
+  }
+  .report-overview .panel-head { margin: 0; min-height: 24px; }
+  .reports-ring-panel { display: flex; flex-direction: column; gap: 10px; }
+  .outcome-ring-wrap { flex: 1; gap: var(--column-gap); }
+  .outcome-ring-svg { width: 96px; height: 96px; }
+  .ring-legend { gap: 8px; }
+  .legend-row, .chaos-callout { font-size: 13px; }
+  .exec-prose { font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+  .chaos-callout, .severity-strip { border: 0; background: none; padding: 0; }
+  .chaos-callout { color: var(--tide); align-items: baseline; }
+  .chaos-callout svg { display: none; }
+  .severity-strip { margin-top: auto; }
+  .telemetry-benchmarks-grid {
+    margin: 0;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--section-space);
+  }
+
+  /* The four gauges have the same 0–100 domain. */
+  .score-list {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    align-items: center;
+    gap: 8px;
+  }
+  .score-measure { display: grid; justify-items: center; gap: 8px; font-weight: 600; font-size: 13px; text-align: center; }
+  .score-dial {
+    width: clamp(60px, 6cqi, 80px);
+    aspect-ratio: 1;
+    display: grid;
+    place-items: center;
+    position: relative;
+    font: 600 20px var(--font-sans);
+    font-variant-numeric: tabular-nums;
+  }
+  [data-tone=safe] { --measure: var(--safe); }
+  [data-tone=warn] { --measure: var(--warn); }
+  [data-tone=danger] { --measure: var(--danger); }
+  .score-dial svg { position: absolute; inset: 0; width: 100%; transform: rotate(-90deg); }
+  .score-dial circle { fill: none; stroke: var(--sheet); stroke-width: 5; }
+  .score-dial circle + circle { stroke: var(--measure); }
+  .timing-list { margin: 0; font-size: 13px; }
+  .timing-list > div, .timing-list dt { display: flex; align-items: baseline; gap: 8px; }
+  .timing-list > div { justify-content: space-between; padding-block: 4px; }
+  .timing-list > div + div { border-top: var(--divider); }
+  .timing-list dt { color: var(--tide); }
+  .timing-list abbr { min-width: 40px; text-decoration: none; color: var(--ink); font-weight: 600; }
+  .timing-list dd { margin: 0; text-align: right; overflow-wrap: anywhere; font: 600 14px var(--font-mono); }
+
+  /* Use the same latency scale for the burst sample and ranked endpoints. */
+  :is(.sim-panel, .telemetry-benchmarks-grid) .lh-cwv-strip {
+    margin: 0 0 16px;
+    background: var(--sea-2);
+    border: 0;
+    border-radius: 0;
+    padding-block: 10px;
+  }
+  :is(.sim-panel, .telemetry-benchmarks-grid) .lh-cwv-cell {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 0 14px;
+  }
+  .lh-cwv-cell strong { font-size: 14px; }
+  .latency-charts section { min-width: 0; }
+  .latency-charts section:only-child { grid-column: 1/-1; }
+  .latency-charts h3, .chart-line {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .latency-charts h3 { font: 600 14px var(--font-sans); margin: 0 0 8px; }
+  .latency-charts h3 span, .burst-values, .rank-row > span:last-child { color: var(--tide); font: 400 13px var(--font-sans); }
+  .latency-charts code { padding: 0; background: none; font: 14px var(--font-mono); }
+  .latency-charts strong { white-space: nowrap; font: 600 14px var(--font-mono); }
+  .burst-row { display: grid; gap: 6px; padding-block: 9px; min-height: 76px; }
+  .burst-values { display: flex; flex-wrap: wrap; gap: 2px 14px; font-variant-numeric: tabular-nums; }
+  .latency-track { display: block; height: 6px; background: var(--sheet); border-radius: 2px; overflow: hidden; }
+  .latency-track > span { display: block; height: 100%; background: var(--measure, var(--ink)); }
+  .rank-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.5fr) minmax(64px, 1fr) 80px 58px;
+    gap: 10px;
+    align-items: center;
+    min-height: 38px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .rank-row code { text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .rank-row + .rank-row, .burst-row + .burst-row { border-top: var(--divider); }
+  .sim-chart-card { padding: 0; border: 0; background: transparent; }
+  .sim-chart-svg :is(line, polyline) { vector-effect: non-scaling-stroke; }
+  .sim-meta-box { border: 0; border-radius: 0; }
+  @media (hover: hover) and (pointer: fine) {
+    :is(.rank-row, .burst-row, .timing-list > div):hover { background: var(--hover); }
+  }
+  @media (max-width: 1150px) {
+    .monitor-right-col { border-left: 0; padding-left: 0; }
+    .stat-cell { padding-block: 10px; }
+    .stat-cell:nth-child(3) { padding-left: 0; }
+  }
+  @container (max-width: 1100px) {
+    .report-overview, .lighthouse-results, .latency-charts { gap: 16px; }
+    .timing-list, .report-overview > .reports-ring-panel, .latency-charts section + section { padding-left: 16px; }
+    .rank-row { grid-template-columns: minmax(0, 1fr) 80px 56px; gap: 4px 8px; padding-block: 6px; }
+    .rank-row .latency-track { grid-row: 2; grid-column: 1/-1; height: 4px; }
+  }
+  @container (max-width: 940px) {
+    .lighthouse-results, .latency-charts { grid-template-columns: minmax(0, 1fr); }
+    .timing-list, .latency-charts section + section { border: 0; padding-left: 0; }
+    .rank-row { grid-template-columns: minmax(0, 1.5fr) 1fr 80px 58px; }
+    .rank-row .latency-track { grid-column: auto; grid-row: auto; height: 6px; }
+  }
+}

@@ -1,4 +1,11 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+
+export const SPRING_QUICK = {
+  type: 'spring' as const,
+  duration: 0.24,
+  bounce: 0,
+};
 
 export const SPRING_SNAPPY = {
   type: 'spring' as const,
@@ -11,6 +18,136 @@ export const SPRING_GENTLE = {
   duration: 0.42,
   bounce: 0,
 };
+
+const pageVariants = {
+  enter: (direction: number) => ({
+    opacity: 0.01,
+    y: direction >= 0 ? 18 : -18,
+    scale: 0.992,
+  }),
+  center: {
+    opacity: 1,
+    y: 0,
+    scale: 1,
+  },
+  exit: (direction: number) => ({
+    opacity: 0,
+    y: direction >= 0 ? -12 : 12,
+    scale: 0.995,
+  }),
+};
+
+const panelVariants = {
+  enter: (direction: number) => ({
+    opacity: 0.01,
+    x: direction >= 0 ? 14 : -14,
+    scale: 0.995,
+  }),
+  center: {
+    opacity: 1,
+    x: 0,
+    scale: 1,
+  },
+  exit: (direction: number) => ({
+    opacity: 0,
+    x: direction >= 0 ? -10 : 10,
+    scale: 0.995,
+  }),
+};
+
+/**
+ * Directional, interruptible spatial transition between top-level navigation views.
+ * Moves along the rail axis (downward = glides upward, upward = glides downward) using popLayout so rapid clicks never block.
+ */
+export function PageTransition({
+  routeKey,
+  direction = 1,
+  children,
+}: {
+  routeKey: string;
+  direction?: number;
+  children: ReactNode;
+}) {
+  return (
+    <AnimatePresence mode="popLayout" initial={false} custom={direction}>
+      <motion.div
+        key={routeKey}
+        custom={direction}
+        variants={pageVariants}
+        initial="enter"
+        animate="center"
+        exit="exit"
+        transition={SPRING_SNAPPY}
+        className="page-pane"
+        style={{ transformOrigin: direction >= 0 ? 'top center' : 'bottom center' }}
+      >
+        {children}
+      </motion.div>
+    </AnimatePresence>
+  );
+}
+
+/**
+ * Directional horizontal slide+settle for subtabs, inspector details, and segmented panels.
+ */
+export function PanelSwitch({
+  panelKey,
+  direction = 1,
+  className,
+  children,
+}: {
+  panelKey: string;
+  direction?: number;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <AnimatePresence mode="popLayout" initial={false} custom={direction}>
+      <motion.div
+        key={panelKey}
+        custom={direction}
+        variants={panelVariants}
+        initial="enter"
+        animate="center"
+        exit="exit"
+        transition={SPRING_QUICK}
+        className={className}
+      >
+        {children}
+      </motion.div>
+    </AnimatePresence>
+  );
+}
+
+/**
+ * Interruptible critically damped height+origin reveal for conditional banners, results, and drawers.
+ */
+export function CollapsibleSection({
+  open,
+  className,
+  children,
+}: {
+  open: boolean;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <AnimatePresence initial={false}>
+      {open && (
+        <motion.div
+          initial={{ opacity: 0, height: 0, y: -6 }}
+          animate={{ opacity: 1, height: 'auto', y: 0 }}
+          exit={{ opacity: 0, height: 0, y: -4 }}
+          transition={SPRING_SNAPPY}
+          className={className}
+          style={{ overflow: 'hidden' }}
+        >
+          {children}
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
 
 /** Renders functional numeric metrics without per-frame React state re-renders. */
 export function AnimatedNumber({ value }: { value: number }) {
@@ -136,7 +273,7 @@ export function HoldConfirmButton({
 }
 
 /**
- * Interruptible, focus-trapped modal dialog with Escape handling and pointer-events pass-through on exit.
+ * Interruptible, focus-trapped modal dialog with spring arrival/exit and translucent backdrop blur.
  */
 export function ModalDialog({
   open,
@@ -151,48 +288,23 @@ export function ModalDialog({
   ariaLabel: string;
   children: ReactNode;
 }) {
-  const [rendered, setRendered] = useState(open);
-  const [closing, setClosing] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
-  const closeTimerRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
     if (open) {
-      if (closeTimerRef.current !== null) {
-        window.clearTimeout(closeTimerRef.current);
-        closeTimerRef.current = null;
-      }
-      if (!rendered) {
-        previousFocusRef.current =
-          document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      }
-      setClosing(false);
-      setRendered(true);
-      return;
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    } else if (previousFocusRef.current) {
+      previousFocusRef.current.focus();
+      previousFocusRef.current = null;
     }
-
-    if (rendered && !closing) {
-      setClosing(true);
-      closeTimerRef.current = window.setTimeout(() => {
-        closeTimerRef.current = null;
-        setRendered(false);
-        setClosing(false);
-        previousFocusRef.current?.focus();
-      }, 160);
-    }
-  }, [open, rendered, closing]);
+  }, [open]);
 
   useEffect(() => {
-    return () => {
-      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!rendered || closing) return;
+    if (!open) return;
     const dialog = dialogRef.current;
     if (dialog) {
       const focusable = dialog.querySelectorAll<HTMLElement>(
@@ -235,30 +347,37 @@ export function ModalDialog({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [rendered, closing]);
-
-  if (!rendered) return null;
+  }, [open]);
 
   return (
-    <div
-      className="modal-backdrop"
-      data-closing={closing ? 'true' : undefined}
-      onClick={() => {
-        if (!closing) onClose();
-      }}
-    >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label={ariaLabel}
-        tabIndex={-1}
-        className={`modal ${wide ? 'modal-wide' : ''}`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        {children}
-      </div>
-    </div>
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          className="modal-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={SPRING_QUICK}
+          onClick={onClose}
+        >
+          <motion.div
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={ariaLabel}
+            tabIndex={-1}
+            className={`modal ${wide ? 'modal-wide' : ''}`}
+            initial={{ opacity: 0, scale: 0.955, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.965, y: 8 }}
+            transition={SPRING_SNAPPY}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {children}
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }
 

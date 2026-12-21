@@ -1,3 +1,4 @@
+import { motion } from 'motion/react';
 import { useCallback, useEffect, useState } from 'react';
 import {
   AGENT_ROLES,
@@ -31,7 +32,14 @@ import {
   TrashIcon,
   ZapIcon,
 } from './Icons';
-import { HoldConfirmButton, SwapButtonLabel, Tooltip } from './MotionPrimitives';
+import {
+  CollapsibleSection,
+  HoldConfirmButton,
+  PanelSwitch,
+  SPRING_SNAPPY,
+  SwapButtonLabel,
+  Tooltip,
+} from './MotionPrimitives';
 
 const ROLE_LABELS: Record<AgentRole, string> = {
   recon: 'Recon Agent',
@@ -210,7 +218,7 @@ export function GatewayView({
     };
     updateGateway((cur) => ({ ...cur, enabled: true, pool: [...cur.pool, nextEntry] }));
     setSelectedId(id);
-    setStatusMsg(`Added "${nextEntry.label}" — enter your key/model and click Save Gateway.`);
+    setStatusMsg(`Added "${nextEntry.label}" — enter your key/model and click Save changes.`);
   };
 
   const updatePoolEntry = (id: string, patch: Partial<GatewayPoolEntry>) => {
@@ -343,8 +351,8 @@ export function GatewayView({
           <div className="segmented-pills" role="tablist" aria-label="Gateway workspace section">
             {(
               [
-                { id: 'pool', label: 'Pool & Virtual Keys', icon: <ServerIcon size={13} /> },
-                { id: 'analytics', label: `Usage & Analytics (${usageEvents.length.toLocaleString()})`, icon: <ActivityIcon size={13} /> },
+                { id: 'pool', label: 'Providers', icon: <ServerIcon size={13} /> },
+                { id: 'analytics', label: `Usage (${usageEvents.length.toLocaleString()})`, icon: <ActivityIcon size={13} /> },
               ] as const
             ).map((tabOpt) => {
               const active = subTab === tabOpt.id;
@@ -354,9 +362,12 @@ export function GatewayView({
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  className={`seg-btn ${active ? 'is-selected' : ''}`}
+                  className={`seg-btn has-indicator ${active ? 'is-selected' : ''}`}
                   onClick={() => setSubTab(tabOpt.id)}
                 >
+                  {active && (
+                    <motion.span layoutId="gatewaySubTabPill" className="seg-indicator" transition={SPRING_SNAPPY} />
+                  )}
                   <span className="seg-text">
                     {tabOpt.icon}
                     {tabOpt.label}
@@ -368,35 +379,42 @@ export function GatewayView({
           {subTab === 'pool' && (
             <button type="button" className="primary-btn hero-cta" onClick={handleSave} disabled={saving}>
               <CheckIcon size={15} />
-              <SwapButtonLabel active={saving} idleLabel="Save Gateway" activeLabel="Saving..." />
+              <SwapButtonLabel active={saving} idleLabel="Save changes" activeLabel="Saving..." />
             </button>
           )}
         </div>
       </div>
 
-      {statusMsg && <div className="workspace-status" role="status">{statusMsg}</div>}
+      <CollapsibleSection open={Boolean(statusMsg)}>
+        <div className="workspace-status" role="status">{statusMsg}</div>
+      </CollapsibleSection>
 
-      {subTab === 'analytics' ? (
-        <GatewayAnalyticsPanel
-          usage={usageEvents}
-          pool={sortedPool}
-          healthMap={healthMap}
-          onRefresh={() => void refreshTelemetry()}
-          onClearUsage={async () => {
-            await onClearUsage();
-            setUsageEvents([]);
-            await refreshTelemetry();
-          }}
-        />
-      ) : (
-        <>
+      <PanelSwitch
+        panelKey={subTab}
+        direction={subTab === 'analytics' ? 1 : -1}
+        className="subview-stage"
+      >
+        {subTab === 'analytics' ? (
+          <GatewayAnalyticsPanel
+            usage={usageEvents}
+            pool={sortedPool}
+            healthMap={healthMap}
+            onRefresh={() => void refreshTelemetry()}
+            onClearUsage={async () => {
+              await onClearUsage();
+              setUsageEvents([]);
+              await refreshTelemetry();
+            }}
+          />
+        ) : (
+          <>
 
       <div className="panel">
         <div className="panel-head wrap">
           <span className="row gap-xs">
             <ServerIcon size={16} />
             <span>
-              Provider API Pool ({readyCount} ready / {sortedPool.length} total)
+              Providers{sortedPool.length > 0 && ` · ${readyCount} of ${sortedPool.length} ready`}
             </span>
           </span>
           <div className="row wrap gap-xs">
@@ -415,8 +433,8 @@ export function GatewayView({
         </div>
 
         {sortedPool.length === 0 ? (
-          <div className="alert-warn">
-            No API entries added yet. Pick a provider preset above (e.g. Groq, OpenRouter, Gemini, OpenAI, or Ollama) to power all 6 agents automatically.
+          <div className="muted">
+            Choose a provider above to connect your first model.
           </div>
         ) : (
           <>
@@ -434,9 +452,12 @@ export function GatewayView({
                     type="button"
                     role="tab"
                     aria-selected={active}
-                    className={`agent-role-tile ${active ? 'is-selected' : ''}`}
+                    className={`agent-role-tile has-indicator ${active ? 'is-selected' : ''}`}
                     onClick={() => setSelectedId(entry.id)}
                   >
+                    {active && (
+                      <motion.span layoutId="gatewayEntryFocus" className="tile-indicator" transition={SPRING_SNAPPY} />
+                    )}
                     <div className="agent-role-tile-inner">
                       <div className="row between gap-xs">
                         <strong className="agent-role-name">
@@ -718,26 +739,26 @@ export function GatewayView({
 
       <div className="panel">
         <div className="panel-head wrap">
-          <span>Virtual Agent Keys (Auto-Assigned &amp; Failover Policy)</span>
+          <span>Agent routing</span>
           <span className="muted tiny">
-            Agents never touch raw credentials directly — failures rotate transparently down the chain.
+            Choose how each agent uses the available providers.
           </span>
         </div>
 
-        <div className="grid-2">
+        <div className="routing-list">
           {AGENT_ROLES.map((role) => {
             const route = gw.virtualRoutes[role] ?? { virtualKey: VIRTUAL_AGENT_KEYS[role], mode: 'pool' as const };
             const resolved = resolveAgentPoolCandidates(role, draft);
             return (
-              <div key={role} className="agent-editor-panel" style={{ padding: '12px 14px' }}>
-                <div className="row between gap-xs mb-sm">
+              <div key={role} className="routing-row">
+                <div className="routing-agent">
                   <strong>{ROLE_LABELS[role]}</strong>
-                  <span className="pill mono">{route.virtualKey}</span>
+                  <span className="muted mono tiny">{route.virtualKey}</span>
                 </div>
 
-                <div className="field" style={{ marginBottom: 8 }}>
-                  <label>Routing Policy</label>
+                <div className="routing-policy">
                   <select
+                    aria-label={`Routing policy for ${ROLE_LABELS[role]}`}
                     value={route.mode}
                     onChange={(e) => {
                       const mode = e.target.value as GatewayRoutingMode;
@@ -750,16 +771,14 @@ export function GatewayView({
                       });
                     }}
                   >
-                    <option value="pool">Auto Failover Pool (priority order)</option>
-                    <option value="prefer_entry">Prefer Specific API + Pool Failover</option>
-                    <option value="pin_entry">Pin Specific API (strict)</option>
+                    <option value="pool">Use providers in priority order</option>
+                    <option value="prefer_entry">Prefer one provider with fallback</option>
+                    <option value="pin_entry">Use only one provider</option>
                   </select>
-                </div>
 
-                {route.mode !== 'pool' && (
-                  <div className="field" style={{ marginBottom: 8 }}>
-                    <label>Preferred API Entry</label>
+                  {route.mode !== 'pool' && (
                     <select
+                      aria-label={`Preferred provider for ${ROLE_LABELS[role]}`}
                       value={route.preferredEntryId ?? ''}
                       onChange={(e) => updateVirtualRoute(role, { preferredEntryId: e.target.value || undefined })}
                     >
@@ -770,33 +789,30 @@ export function GatewayView({
                         </option>
                       ))}
                     </select>
-                  </div>
-                )}
+                  )}
 
-                {route.mode === 'prefer_entry' && (
-                  <label className="checkbox-row tiny" style={{ marginBottom: 8 }}>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(route.sameProviderOnly)}
-                      onChange={(e) => updateVirtualRoute(role, { sameProviderOnly: e.target.checked })}
-                    />
-                    <span>Restrict failover to same provider only</span>
-                  </label>
-                )}
-
-                <div className="muted tiny mono">
-                  Route:{' '}
-                  {resolved.length > 0
-                    ? resolved.map((e) => e.label).join(' → ')
-                    : 'No active API entry matched'}
+                  {route.mode === 'prefer_entry' && (
+                    <label className="checkbox-row tiny">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(route.sameProviderOnly)}
+                        onChange={(e) => updateVirtualRoute(role, { sameProviderOnly: e.target.checked })}
+                      />
+                      <span>Limit fallback to this provider</span>
+                    </label>
+                  )}
                 </div>
+                <span className="muted routing-destination">
+                  {resolved.length ? resolved.map((e) => e.label).join(' → ') : 'No provider'}
+                </span>
               </div>
             );
           })}
         </div>
       </div>
-        </>
-      )}
+          </>
+        )}
+      </PanelSwitch>
     </div>
   );
 }

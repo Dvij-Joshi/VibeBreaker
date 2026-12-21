@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import type { MonitorEvent } from '../shared/types';
 import { ActivityIcon, CheckIcon, CpuIcon, PinIcon } from './Icons';
+import { CollapsibleSection, PanelSwitch } from './MotionPrimitives';
 
 type AgentNodeId =
   | 'recon'
@@ -471,73 +472,80 @@ export function AgentFlow({
 
       {/* Single Expanded Inspector for the Focused Agent Node */}
       <div className="wf-stage-inspector">
-        <div className="wf-stage-head">
-          <div className="row gap-xs wrap">
-            <CpuIcon size={15} />
-            <strong>{focusedNode.spec.title}</strong>
-            <span className="muted tiny">— {focusedNode.spec.shortRole}</span>
-            <span className={`wf-state-chip wf-chip-${focusedNode.state}`}>
-              {statePillText(focusedNode.state)}
-            </span>
-          </div>
-
-          <div className="row gap-xs">
-            {focusedNode.tokens > 0 && (
-              <span className="pill">{focusedNode.tokens.toLocaleString()} tok</span>
-            )}
-            {focusedNode.findingsCount > 0 && (
-              <span className="pill pill-warn">
-                {focusedNode.findingsCount.toLocaleString()} {focusedNode.findingsCount === 1 ? 'hit' : 'hits'}
+        <PanelSwitch panelKey={focusedNodeId}>
+          <div className="wf-stage-head">
+            <div className="row gap-xs wrap">
+              <CpuIcon size={15} />
+              <strong>{focusedNode.spec.title}</strong>
+              <span className="muted tiny">— {focusedNode.spec.shortRole}</span>
+              <span className={`wf-state-chip wf-chip-${focusedNode.state}`}>
+                {statePillText(focusedNode.state)}
               </span>
+            </div>
+
+            <div className="row gap-xs">
+              {focusedNode.tokens > 0 && (
+                <span className="pill">{focusedNode.tokens.toLocaleString()} tok</span>
+              )}
+              {focusedNode.findingsCount > 0 && (
+                <span className="pill pill-warn">
+                  {focusedNode.findingsCount.toLocaleString()} {focusedNode.findingsCount === 1 ? 'hit' : 'hits'}
+                </span>
+              )}
+              <span className="pill">
+                <PinIcon size={11} />
+                <span>{pinnedNode ? 'Pinned node' : 'Live pointer'}</span>
+              </span>
+            </div>
+          </div>
+
+          <CollapsibleSection open={Boolean(focusedNode.currentWork && (focusedNode.state === 'working' || focusedNode.state === 'waiting'))}>
+            {focusedNode.currentWork && (focusedNode.state === 'working' || focusedNode.state === 'waiting') && (
+              <div className="wf-active-pointer-banner">
+                <span className="wf-active-tag">Current action</span>
+                <span>{focusedNode.currentWork}</span>
+              </div>
             )}
-            <span className="pill">
-              <PinIcon size={11} />
-              <span>{pinnedNode ? 'Pinned node' : 'Live pointer'}</span>
-            </span>
-          </div>
-        </div>
+          </CollapsibleSection>
 
-        {focusedNode.currentWork && (focusedNode.state === 'working' || focusedNode.state === 'waiting') && (
-          <div className="wf-active-pointer-banner">
-            <span className="wf-active-tag">Current action</span>
-            <span>{focusedNode.currentWork}</span>
-          </div>
-        )}
-
-        {focusedNode.items.length === 0 ? (
-          <div className="empty-inline">
-            {flowEvents.length === 0
-              ? 'Launch an audit or select a completed run above to watch agents traverse this workflow graph.'
-              : `${focusedNode.spec.title} has not executed yet in this run.`}
-          </div>
-        ) : (
-          <div className="wf-consolidated-list">
-            {focusedNode.items.map((item) => {
-              const isOpen = expandedItemId === item.id;
-              return (
-                <div key={item.id} className={`wf-log-item tone-${item.tone}`}>
-                  <button
-                    type="button"
-                    className="wf-log-row-btn"
-                    onClick={() => setExpandedItemId(isOpen ? null : item.id)}
-                  >
-                    <span className="mono tiny muted">{formatClock(item.timestamp)}</span>
-                    <span className={`pill ${item.tone === 'crit' ? 'pill-crit' : item.tone === 'warn' ? 'pill-warn' : item.tone === 'ok' ? 'pill-ok' : item.tone === 'accent' ? 'pill-accent' : ''}`}>
-                      {item.statusTag}
-                    </span>
-                    <strong className="mono tiny">{item.title}</strong>
-                    <span className="wf-log-summary">{item.detail}</span>
-                  </button>
-                  {isOpen && item.data && Object.keys(item.data).length > 0 && (
-                    <pre className="flow-json-pre mono" style={{ marginTop: 6 }}>
-                      {JSON.stringify(item.data, null, 2).slice(0, 1200)}
-                    </pre>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
+          {focusedNode.items.length === 0 ? (
+            <div className="empty-inline">
+              {flowEvents.length === 0
+                ? 'Launch an audit or select a completed run above to watch agents traverse this workflow graph.'
+                : `${focusedNode.spec.title} has not executed yet in this run.`}
+            </div>
+          ) : (
+            <div className="wf-consolidated-list">
+              {focusedNode.items.map((item) => {
+                const isOpen = expandedItemId === item.id;
+                const hasData = Boolean(item.data && Object.keys(item.data).length > 0);
+                return (
+                  <div key={item.id} className={`wf-log-item tone-${item.tone}`}>
+                    <button
+                      type="button"
+                      className="wf-log-row-btn"
+                      onClick={() => setExpandedItemId(isOpen ? null : item.id)}
+                    >
+                      <span className="mono tiny muted">{formatClock(item.timestamp)}</span>
+                      <span className={`pill ${item.tone === 'crit' ? 'pill-crit' : item.tone === 'warn' ? 'pill-warn' : item.tone === 'ok' ? 'pill-ok' : item.tone === 'accent' ? 'pill-accent' : ''}`}>
+                        {item.statusTag}
+                      </span>
+                      <strong className="mono tiny">{item.title}</strong>
+                      <span className="wf-log-summary">{item.detail}</span>
+                    </button>
+                    <CollapsibleSection open={isOpen && hasData}>
+                      {item.data && (
+                        <pre className="flow-json-pre mono" style={{ marginTop: 6 }}>
+                          {JSON.stringify(item.data, null, 2).slice(0, 1200)}
+                        </pre>
+                      )}
+                    </CollapsibleSection>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </PanelSwitch>
       </div>
     </div>
   );

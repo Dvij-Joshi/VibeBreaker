@@ -1,3 +1,5 @@
+import { motion } from 'motion/react';
+import { LighthouseResults } from './ReportCharts';
 import { useEffect, useState } from 'react';
 import type { AetherDesktopAPI } from '../electron/preload';
 import type {
@@ -7,7 +9,7 @@ import type {
   SimulationReport,
 } from '../shared/types';
 import { ActivityIcon, MonitorIcon, ZapIcon } from './Icons';
-import { SwapButtonLabel } from './MotionPrimitives';
+import { CollapsibleSection, SPRING_SNAPPY, SwapButtonLabel } from './MotionPrimitives';
 import { LIGHTHOUSE_PRESET_COPY, SIMULATION_PRESET_COPY } from './presetCopy';
 import { SimulationReportPanel } from './SimulationReportPanel';
 import { StorefrontCheck } from './StorefrontCheck';
@@ -16,12 +18,6 @@ interface BrowserDiagnosticsProps {
   api: AetherDesktopAPI;
   defaultTargetUrl?: string;
   onInspectArtifact?: (key: string) => void;
-}
-
-function scoreTone(score: number): 'safe' | 'warn' | 'danger' {
-  if (score >= 90) return 'safe';
-  if (score >= 50) return 'warn';
-  return 'danger';
 }
 
 export function BrowserDiagnostics({
@@ -220,9 +216,12 @@ export function BrowserDiagnostics({
               <button
                 key={key}
                 type="button"
-                className={`preset-guide-row ${lhPreset === key ? 'is-active' : ''}`}
+                className={`preset-guide-row has-indicator ${lhPreset === key ? 'is-active' : ''}`}
                 onClick={() => setLhPreset(key)}
               >
+                {lhPreset === key && (
+                  <motion.span layoutId="lhPresetIndicator" className="master-indicator" transition={SPRING_SNAPPY} />
+                )}
                 <span className="preset-guide-tag mono">{info.tag}</span>
                 <span className="preset-guide-text">{info.description}</span>
               </button>
@@ -230,63 +229,17 @@ export function BrowserDiagnostics({
           })}
         </div>
 
-        {lhError && (
+        <CollapsibleSection open={Boolean(lhError)}>
           <div className="alert-error" style={{ marginTop: 12 }} role="alert">
             <strong>Lighthouse Error</strong>
             <div>{lhError}</div>
           </div>
-        )}
+        </CollapsibleSection>
 
-        {lhReport && !lhReport.error && (
-          <div className="lh-results-wrap">
-            <div className="lh-score-grid">
-              {[
-                { key: 'performance', label: 'Performance', val: lhReport.scores.performance },
-                { key: 'accessibility', label: 'Accessibility', val: lhReport.scores.accessibility },
-                { key: 'bestPractices', label: 'Best Practices', val: lhReport.scores.bestPractices },
-                { key: 'seo', label: 'SEO', val: lhReport.scores.seo },
-              ].map((item) => {
-                const tone = scoreTone(item.val);
-                return (
-                  <div key={item.key} className={`lh-score-card lh-tone-${tone}`}>
-                    <span className="lh-score-label">{item.label}</span>
-                    <div className="lh-score-value mono">
-                      {item.val}
-                      <small>/100</small>
-                    </div>
-                    <div className="lh-score-bar">
-                      <div
-                        className={`lh-score-fill lh-fill-${tone}`}
-                        style={{ transform: `scaleX(${Math.max(0, Math.min(100, item.val)) / 100})` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="lh-cwv-strip">
-              <div className="lh-cwv-cell">
-                <small>LCP (Largest Contentful Paint)</small>
-                <strong className="mono">{lhReport.metrics.lcpDisplay ?? 'n/a'}</strong>
-              </div>
-              <div className="lh-cwv-cell">
-                <small>CLS (Cumulative Layout Shift)</small>
-                <strong className="mono">{lhReport.metrics.clsDisplay ?? 'n/a'}</strong>
-              </div>
-              <div className="lh-cwv-cell">
-                <small>FCP (First Contentful Paint)</small>
-                <strong className="mono">{lhReport.metrics.fcpDisplay ?? 'n/a'}</strong>
-              </div>
-              <div className="lh-cwv-cell">
-                <small>TBT (Total Blocking Time)</small>
-                <strong className="mono">{lhReport.metrics.tbtDisplay ?? 'n/a'}</strong>
-              </div>
-              <div className="lh-cwv-cell">
-                <small>TTFB (Server Response)</small>
-                <strong className="mono">{lhReport.metrics.ttfbDisplay ?? 'n/a'}</strong>
-              </div>
-            </div>
+        <CollapsibleSection open={Boolean(lhReport && !lhReport.error)}>
+          {lhReport && !lhReport.error && (
+            <div className="lh-results-wrap">
+            <LighthouseResults report={lhReport} />
 
             <div className="row between gap-sm wrap" style={{ marginTop: 12 }}>
               <span className="muted tiny">
@@ -320,7 +273,8 @@ export function BrowserDiagnostics({
               </div>
             )}
           </div>
-        )}
+          )}
+        </CollapsibleSection>
       </section>
 
       <section className="card lh-panel">
@@ -416,9 +370,12 @@ export function BrowserDiagnostics({
               <button
                 key={key}
                 type="button"
-                className={`preset-guide-row ${simPreset === key ? 'is-active' : ''}`}
+                className={`preset-guide-row has-indicator ${simPreset === key ? 'is-active' : ''}`}
                 onClick={() => setSimPreset(key)}
               >
+                {simPreset === key && (
+                  <motion.span layoutId="simPresetIndicator" className="master-indicator" transition={SPRING_SNAPPY} />
+                )}
                 <span className="preset-guide-tag mono">{info.tag}</span>
                 <span className="preset-guide-text">{info.description}</span>
               </button>
@@ -426,18 +383,20 @@ export function BrowserDiagnostics({
           })}
         </div>
 
-        {simError && (
+        <CollapsibleSection open={Boolean(simError)}>
           <div className="alert-error" style={{ marginTop: 12 }} role="alert">
             <strong>Simulation Error</strong>
             <div>{simError}</div>
           </div>
-        )}
+        </CollapsibleSection>
 
-        {simReport && !simReport.error && (
-          <div style={{ marginTop: 14 }}>
-            <SimulationReportPanel report={simReport} onInspectArtifact={onInspectArtifact} />
-          </div>
-        )}
+        <CollapsibleSection open={Boolean(simReport && !simReport.error)}>
+          {simReport && !simReport.error && (
+            <div style={{ marginTop: 14 }}>
+              <SimulationReportPanel report={simReport} onInspectArtifact={onInspectArtifact} />
+            </div>
+          )}
+        </CollapsibleSection>
       </section>
     </div>
   );

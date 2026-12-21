@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, MotionConfig } from 'motion/react';
 import type { AetherDesktopAPI } from '../electron/preload';
 import { isAgentReadyWithGateway, isGatewayEntryReady } from '../shared/gateway';
@@ -36,13 +36,10 @@ import {
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  ClockIcon,
   CopyIcon,
   FileCodeIcon,
   HomeIcon,
-  InfoCircleIcon,
   LayersIcon,
-  LinkIcon,
   MinusIcon,
   MonitorIcon,
   PlayTriangleIcon,
@@ -52,7 +49,6 @@ import {
   SettingsIcon,
   SmartphoneIcon,
   StopOctagonIcon,
-  TagIcon,
   TargetIcon,
   TrashIcon,
   UsersIcon,
@@ -60,15 +56,20 @@ import {
 } from './Icons';
 import {
   AnimatedNumber,
+  CollapsibleSection,
   HoldConfirmButton,
   ModalDialog,
+  PageTransition,
+  PanelSwitch,
+  SPRING_SNAPPY,
   SwapButtonLabel,
   Tooltip,
 } from './MotionPrimitives';
 import { LIGHTHOUSE_PRESET_COPY, SIMULATION_PRESET_COPY } from './presetCopy';
 import { ReportsView } from './ReportsView';
 import { SettingsView } from './SettingsView';
-import { ThreeHeroScene } from './ThreeHeroScene';
+
+const ThreeHeroScene = lazy(async () => ({ default: (await import('./ThreeHeroScene')).ThreeHeroScene }));
 
 declare global {
   interface Window {
@@ -81,9 +82,19 @@ type RunnerExploreTab = 'surface' | 'queue';
 type RunnerStepId = 'configure' | 'checks' | 'simulation' | 'review';
 type ChecksPresetKey = 'recommended' | 'recon_dry' | 'full_chaos' | 'api_fast';
 
+const TAB_ORDER: Record<Tab, number> = {
+  home: 0,
+  run: 1,
+  monitor: 2,
+  diagnostics: 3,
+  reports: 4,
+  gateway: 5,
+  settings: 6,
+};
+
 const runStatusLabels = {
-  idle: 'Idle — Ready for launch',
-  running: 'Audit running — Live agents & DevTools active',
+  idle: 'No active audit',
+  running: 'Audit in progress',
   awaiting_approval: 'Paused — Review, ask Designer for edits, or approve test cases to start',
   completed: 'Audit completed',
   failed: 'Audit failed',
@@ -208,6 +219,11 @@ Requirements:
 export function App() {
   const api = window.aetherBreaker;
   const [tab, setTab] = useState<Tab>('home');
+  const prevTabRef = useRef<Tab>(tab);
+  const tabDirection = TAB_ORDER[tab] >= TAB_ORDER[prevTabRef.current] ? 1 : -1;
+  useEffect(() => {
+    prevTabRef.current = tab;
+  }, [tab]);
   const mainAreaRef = useRef<HTMLElement>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
@@ -463,7 +479,7 @@ export function App() {
     return (
       <div className="main-area">
         <div className="alert-error">
-          Electron desktop bridge not detected. Launch Aether-Breaker as a desktop app (`npm start` or `npm run dev`).
+          Electron desktop bridge not detected. Launch VibeBreaker as a desktop app (`npm start` or `npm run dev`).
         </div>
       </div>
     );
@@ -1160,6 +1176,13 @@ export function App() {
                   aria-label={item.label}
                   onClick={() => setTab(item.id)}
                 >
+                  {isActive && (
+                    <motion.span
+                      layoutId="sidebarActivePill"
+                      className="nav-active-pill"
+                      transition={SPRING_SNAPPY}
+                    />
+                  )}
                   <span className="nav-item-left">
                     <NavIcon tab={item.id} />
                     {!sidebarCollapsed && <span>{item.label}</span>}
@@ -1207,29 +1230,33 @@ export function App() {
             </div>
           )}
 
-          {running && <button
-            type="button"
-            className="kill-btn"
-            onClick={handleKillSwitch}
-            disabled={!running}
-            title="Global kill switch" aria-label="Stop all audits"
-          >
-            <StopOctagonIcon size={15} />
-            {!sidebarCollapsed && <span>Stop all audits</span>}
-          </button>}
+          <CollapsibleSection open={running}>
+            <button
+              type="button"
+              className="kill-btn"
+              style={{ width: '100%' }}
+              onClick={handleKillSwitch}
+              title="Global kill switch" aria-label="Stop all audits"
+            >
+              <StopOctagonIcon size={15} />
+              {!sidebarCollapsed && <span>Stop all audits</span>}
+            </button>
+          </CollapsibleSection>
         </div>
       </aside>
 
       <main ref={mainAreaRef} className="main-area" data-page={tab}>
-        {errorMsg && (
-          <div className="alert-error" role="alert">
-            {errorMsg}
-          </div>
-        )}
+        <CollapsibleSection open={Boolean(errorMsg)}>
+          {errorMsg && (
+            <div className="alert-error" role="alert">
+              {errorMsg}
+            </div>
+          )}
+        </CollapsibleSection>
 
         <div className="pages-viewport">
+          <PageTransition routeKey={tab} direction={tabDirection}>
             {tab === 'home' && (
-              <div className="page-pane">
                 <HomeProjectsView
                   projects={projects}
                   runs={runs}
@@ -1284,11 +1311,9 @@ export function App() {
                     setTab('reports');
                   }}
                 />
-              </div>
             )}
 
             {tab === 'run' && (
-              <div className="page-pane">
                 <section className="page-section">
                   <div className="page-head">
                     <div>
@@ -1338,8 +1363,16 @@ export function App() {
                                 <button
                                   type="button"
                                   className={`runner-step-btn ${isActive ? 'is-active' : ''} ${isDone ? 'is-done' : ''}`}
+                                  aria-current={isActive ? 'step' : undefined}
                                   onClick={() => jumpToRunnerStep(step.id)}
                                 >
+                                  {isActive && (
+                                    <motion.span
+                                      layoutId="runnerStepIndicator"
+                                      className="runner-step-pill"
+                                      transition={SPRING_SNAPPY}
+                                    />
+                                  )}
                                   <span className="runner-step-circle mono">{step.num}</span>
                                   <span className="runner-step-label">{step.label}</span>
                                 </button>
@@ -1361,7 +1394,7 @@ export function App() {
                                 <TargetIcon size={17} />
                               </span>
                               <div>
-                                <h2>01. Mission Configuration</h2>
+                                <h2>Run settings</h2>
                               </div>
                             </div>
                             {runnerReadyState ? (
@@ -1501,7 +1534,7 @@ export function App() {
                           </div>
 
                           <div className="preset-dropdown-chip">
-                            <span className="preset-chip-label">Presets:</span>
+                            <span className="preset-chip-label">Preset</span>
                             <select
                               aria-label="Audit checks preset"
                               value={detectedChecksPreset}
@@ -1535,7 +1568,7 @@ export function App() {
                               {dryRunOverride && <CheckIcon size={12} />}
                             </span>
                             <span className="check-module-body">
-                              <span className="check-module-title">Dry-Run Mode</span>
+                              <span className="check-module-title">Dry run</span>
                               <span className="check-module-desc">
                                 Crawl the target and draft a plan without running the test cases.
                               </span>
@@ -1556,7 +1589,7 @@ export function App() {
                               {skipLoad && <CheckIcon size={12} />}
                             </span>
                             <span className="check-module-body">
-                              <span className="check-module-title">Skip Load &amp; 429 Burst</span>
+                              <span className="check-module-title">Skip load tests</span>
                               <span className="check-module-desc">
                                 Skip load bursts and rate limit checks.
                               </span>
@@ -1577,7 +1610,7 @@ export function App() {
                               {browserTesting && <CheckIcon size={12} />}
                             </span>
                             <span className="check-module-body">
-                              <span className="check-module-title">Browser Security Probes</span>
+                              <span className="check-module-title">Browser security</span>
                               <span className="check-module-desc">
                                 Check for XSS and open redirects in Chromium.
                               </span>
@@ -1598,7 +1631,7 @@ export function App() {
                               {browserInternals && <CheckIcon size={12} />}
                             </span>
                             <span className="check-module-body">
-                              <span className="check-module-title">DevTools Storage &amp; DOM</span>
+                              <span className="check-module-title">Storage and DOM</span>
                               <span className="check-module-desc">
                                 Test how the app handles changes to cookies, local storage and hidden fields.
                               </span>
@@ -1619,7 +1652,7 @@ export function App() {
                               {requireApproval && <CheckIcon size={12} />}
                             </span>
                             <span className="check-module-body">
-                              <span className="check-module-title">Approve Plan First</span>
+                              <span className="check-module-title">Review plan first</span>
                               <span className="check-module-desc">
                                 Pause for review before executing the plan.
                               </span>
@@ -1640,7 +1673,7 @@ export function App() {
                               {runLighthouse && <CheckIcon size={12} />}
                             </span>
                             <span className="check-module-body">
-                              <span className="check-module-title">Lighthouse Web &amp; SEO</span>
+                              <span className="check-module-title">Lighthouse and SEO</span>
                               <span className="check-module-desc">
                                 Measure page speed, accessibility and SEO.
                               </span>
@@ -1691,7 +1724,7 @@ export function App() {
                               <UsersIcon size={17} />
                             </span>
                             <div>
-                              <h2>03. Population Simulation Config</h2>
+                              <h2>Traffic simulation</h2>
                               <p>Define traffic, network mix and chaos behavior.</p>
                             </div>
                           </div>
@@ -1965,7 +1998,7 @@ export function App() {
                               <FileCodeIcon size={17} />
                             </span>
                             <div>
-                              <h2>Target Blueprint &amp; Features (security_audit.breaker)</h2>
+                              <h2>Manifest</h2>
                               <p>
                                 Without this, Recon crawls live HTML/JS/OpenAPI (~16 pages) blind. Attach your repo manifest to expose hidden routes, features, workflows &amp; business rules.
                               </p>
@@ -2355,7 +2388,7 @@ export function App() {
 
                         {missingCoreAgents && (
                           <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 10 }}>
-                            <span>Add at least one enabled API in LLM Gateway to power agents.</span>
+                            <span>Enable a provider in the LLM gateway.</span>
                             <button type="button" className="ghost-btn small" onClick={() => setTab('gateway')}>
                               LLM Gateway
                             </button>
@@ -2365,7 +2398,7 @@ export function App() {
                         {!dryRunOverride && settings && runnerTargetHost && !runnerHostAllowlisted && (
                           <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 10 }}>
                             <span>
-                              <code>{runnerTargetHost.host}</code> needs Target Allowlist approval.
+                              <code>{runnerTargetHost.host}</code> is outside the allowlist.
                             </span>
                             <button
                               type="button"
@@ -2418,7 +2451,7 @@ export function App() {
                               setAuditLabel('');
                             }}
                           >
-                            New Audit
+                            New audit
                           </button>
                           <Tooltip label="Hold to delete selected run">
                             <HoldConfirmButton
@@ -2467,9 +2500,16 @@ export function App() {
                                     type="button"
                                     role="tab"
                                     aria-selected={selected}
-                                    className={`seg-btn ${selected ? 'is-selected' : ''}`}
+                                    className={`seg-btn has-indicator ${selected ? 'is-selected' : ''}`}
                                     onClick={() => setRunnerExploreTab(seg.id)}
                                   >
+                                    {selected && (
+                                      <motion.span
+                                        layoutId="runnerExploreIndicator"
+                                        className="seg-indicator"
+                                        transition={SPRING_SNAPPY}
+                                      />
+                                    )}
                                     <span className="seg-text">{seg.label}</span>
                                   </button>
                                 );
@@ -2493,6 +2533,10 @@ export function App() {
                             )}
                           </div>
 
+                          <PanelSwitch
+                            panelKey={runnerExploreTab}
+                            direction={runnerExploreTab === 'queue' ? 1 : -1}
+                          >
                             {runnerExploreTab === 'surface' && activeRun.attackSurface && (
                               <div className="clean-table-wrap">
                                 <table className="clean-table">
@@ -2560,16 +2604,15 @@ export function App() {
                                 </table>
                               </div>
                             )}
+                          </PanelSwitch>
                         </>
                       )}
                     </div>
                   )}
                 </section>
-              </div>
             )}
 
             {tab === 'monitor' && (
-              <div className="page-pane">
                 <section className="page-section">
                   <div className="page-head">
                     <div>
@@ -2608,7 +2651,7 @@ export function App() {
                         disabled={running || (monitorStatus === 'idle' && events.length === 0)}
                         onClick={handleClearMonitor}
                       >
-                        Clear Monitor
+                        Clear monitor
                       </button>
                       <button
                         type="button"
@@ -2620,7 +2663,7 @@ export function App() {
                           setTab('run');
                         }}
                       >
-                        <span>New Audit</span>
+                        <span>New audit</span>
                         <ArrowUpRightIcon size={14} />
                       </button>
                     </div>
@@ -2669,118 +2712,122 @@ export function App() {
                     )}
                   </div>
 
-                    {pendingApproval && monitorStatus === 'awaiting_approval' && (
-                      <section
-                        className="panel approval-workbench"
-                        aria-label="Test Plan Approval Gate"
-                      >
-                        <div className="panel-head wrap">
-                          <div className="row gap-xs">
-                            <span className="pill pill-accent">HUMAN REVIEW REQUIRED</span>
-                            <strong>Planned Test Cases ({pendingApproval.testCases.length})</strong>
+                    <CollapsibleSection open={Boolean(pendingApproval && monitorStatus === 'awaiting_approval')}>
+                      {pendingApproval && monitorStatus === 'awaiting_approval' && (
+                        <section
+                          className="panel approval-workbench"
+                          aria-label="Test Plan Approval Gate"
+                        >
+                          <div className="panel-head wrap">
+                            <div className="row gap-xs">
+                              <span className="pill pill-accent">HUMAN REVIEW REQUIRED</span>
+                              <strong>Planned Test Cases ({pendingApproval.testCases.length})</strong>
+                            </div>
+                            <div className="row gap-xs wrap">
+                              <button
+                                type="button"
+                                className="ghost-btn danger-text"
+                                onClick={handleKillSwitch}
+                              >
+                                <StopOctagonIcon size={13} />
+                                <span>Abort Run</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="primary-btn"
+                                disabled={pendingApproval.testCases.length === 0 || revisingPlan}
+                                onClick={() => void handleApprovePlan()}
+                              >
+                                <CheckIcon size={14} />
+                                <span>Approve &amp; Start Audit ({pendingApproval.testCases.length})</span>
+                              </button>
+                            </div>
                           </div>
-                          <div className="row gap-xs wrap">
-                            <button
-                              type="button"
-                              className="ghost-btn danger-text"
-                              onClick={handleKillSwitch}
-                            >
-                              <StopOctagonIcon size={13} />
-                              <span>Abort Run</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="primary-btn"
-                              disabled={pendingApproval.testCases.length === 0 || revisingPlan}
-                              onClick={() => void handleApprovePlan()}
-                            >
-                              <CheckIcon size={14} />
-                              <span>Approve &amp; Start Audit ({pendingApproval.testCases.length})</span>
-                            </button>
-                          </div>
-                        </div>
 
-                        <div className="approval-prompt-row">
-                          <input
-                            type="text"
-                            aria-label="Ask Test Case Designer to revise planned test cases"
-                            placeholder="Ask Test Case Designer for edits (e.g. 'Drop load checks, add IDOR test on /api/orders/2, test checkout promo storage')..."
-                            value={approvalFeedback}
-                            onChange={(e) => setApprovalFeedback(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && approvalFeedback.trim()) {
-                                void handleRevisePlan();
-                              }
-                            }}
-                          />
-                          <button
-                            type="button"
-                            className="ghost-btn"
-                            disabled={!approvalFeedback.trim() || revisingPlan}
-                            onClick={() => void handleRevisePlan()}
-                          >
-                            <ZapIcon size={13} />
-                            <SwapButtonLabel
-                              active={revisingPlan}
-                              idleLabel="Ask Designer to Revise"
-                              activeLabel="Designer Revising..."
+                          <div className="approval-prompt-row">
+                            <input
+                              type="text"
+                              aria-label="Ask Test Case Designer to revise planned test cases"
+                              placeholder="Ask Test Case Designer for edits (e.g. 'Drop load checks, add IDOR test on /api/orders/2, test checkout promo storage')..."
+                              value={approvalFeedback}
+                              onChange={(e) => setApprovalFeedback(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && approvalFeedback.trim()) {
+                                  void handleRevisePlan();
+                                }
+                              }}
                             />
-                          </button>
-                        </div>
+                            <button
+                              type="button"
+                              className="ghost-btn"
+                              disabled={!approvalFeedback.trim() || revisingPlan}
+                              onClick={() => void handleRevisePlan()}
+                            >
+                              <ZapIcon size={13} />
+                              <SwapButtonLabel
+                                active={revisingPlan}
+                                idleLabel="Ask Designer to Revise"
+                                activeLabel="Designer Revising..."
+                              />
+                            </button>
+                          </div>
 
-                        <div className="clean-table-wrap" style={{ maxHeight: 260 }}>
-                          <table className="clean-table">
-                            <thead>
-                              <tr>
-                                <th>ID</th>
-                                <th>Type</th>
-                                <th>Target</th>
-                                <th>Hypothesis</th>
-                                <th style={{ width: 64 }}>Action</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {pendingApproval.testCases.map((tc) => (
-                                <tr key={tc.id}>
-                                  <td className="mono tiny">{tc.id}</td>
-                                  <td>
-                                    <span className="pill mono">{tc.type}</span>
-                                  </td>
-                                  <td className="mono tiny">{tc.target}</td>
-                                  <td className="tiny muted">{tc.hypothesis}</td>
-                                  <td>
-                                    <button
-                                      type="button"
-                                      className="ghost-btn small danger-text"
-                                      title={`Remove ${tc.id}`}
-                                      onClick={() =>
-                                        setPendingApproval((prev) =>
-                                          prev
-                                            ? {
-                                                ...prev,
-                                                testCases: prev.testCases.filter((item) => item.id !== tc.id),
-                                              }
-                                            : null
-                                        )
-                                      }
-                                    >
-                                      <TrashIcon size={12} />
-                                    </button>
-                                  </td>
+                          <div className="clean-table-wrap" style={{ maxHeight: 260 }}>
+                            <table className="clean-table">
+                              <thead>
+                                <tr>
+                                  <th>ID</th>
+                                  <th>Type</th>
+                                  <th>Target</th>
+                                  <th>Hypothesis</th>
+                                  <th style={{ width: 64 }}>Action</th>
                                 </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </section>
-                    )}
+                              </thead>
+                              <tbody>
+                                {pendingApproval.testCases.map((tc) => (
+                                  <tr key={tc.id}>
+                                    <td className="mono tiny">{tc.id}</td>
+                                    <td>
+                                      <span className="pill mono">{tc.type}</span>
+                                    </td>
+                                    <td className="mono tiny">{tc.target}</td>
+                                    <td className="tiny muted">{tc.hypothesis}</td>
+                                    <td>
+                                      <button
+                                        type="button"
+                                        className="ghost-btn small danger-text"
+                                        title={`Remove ${tc.id}`}
+                                        onClick={() =>
+                                          setPendingApproval((prev) =>
+                                            prev
+                                              ? {
+                                                  ...prev,
+                                                  testCases: prev.testCases.filter((item) => item.id !== tc.id),
+                                                }
+                                              : null
+                                          )
+                                        }
+                                      >
+                                        <TrashIcon size={12} />
+                                      </button>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </section>
+                      )}
+                    </CollapsibleSection>
 
-                  {monitorError && (
-                    <div className="alert-error" role="alert">
-                      <strong>{jsonError ? 'Unable to read JSON' : 'Audit error'}</strong>
-                      <div>{monitorError}</div>
-                    </div>
-                  )}
+                  <CollapsibleSection open={Boolean(monitorError)}>
+                    {monitorError && (
+                      <div className="alert-error" role="alert">
+                        <strong>{jsonError ? 'Unable to read JSON' : 'Audit error'}</strong>
+                        <div>{monitorError}</div>
+                      </div>
+                    )}
+                  </CollapsibleSection>
 
                   <div className="monitor-workspace-grid">
                     <div className="monitor-left-col">
@@ -2793,7 +2840,7 @@ export function App() {
 
                       <section className="panel browser-logs-panel">
                         <div className="panel-head">
-                          <span>Browser Agent Logs</span>
+                          <span>Browser logs</span>
                           <span className="pill">
                             {browserLogs.length} {browserLogs.length === 1 ? 'entry' : 'entries'}
                           </span>
@@ -2839,7 +2886,7 @@ export function App() {
                         <div className="telemetry-split">
                           <div className="telemetry-info">
                             <div className="row between gap-xs">
-                              <span className="telemetry-label">Audit Telemetry</span>
+                              <span className="telemetry-label">Run activity</span>
                               <span
                                 className={`pill ${
                                   monitorStatus === 'running' || monitorStatus === 'awaiting_approval'
@@ -2883,14 +2930,13 @@ export function App() {
                             )}
                           </div>
 
-                          <div className="telemetry-orb-box">
-                            <ThreeHeroScene
-                              active={tab === 'monitor'}
-                              auditing={monitorStatus === 'running'}
-                              alertCount={liveFindingsCount}
-                              variant="telemetry"
-                            />
-                          </div>
+                          {monitorStatus === 'running' && (
+                            <div className="telemetry-orb-box">
+                              <Suspense fallback={null}>
+                                <ThreeHeroScene auditing alertCount={liveFindingsCount} variant="telemetry" />
+                              </Suspense>
+                            </div>
+                          )}
                         </div>
                       </section>
 
@@ -2898,11 +2944,11 @@ export function App() {
                         <div className="panel-head">
                           <div className="row gap-xs">
                             <MonitorIcon size={15} />
-                            <span>Browser Agent Live Viewport</span>
+                            <span>Browser preview</span>
                           </div>
-                          <span className={`pill ${latestBrowserFrame ? 'pill-accent' : ''}`}>
-                            {latestBrowserFrame ? 'LIVE DEVTOOLS FRAME' : 'STANDBY'}
-                          </span>
+                          {latestBrowserFrame && !frameLoadError && (
+                            <span className="pill">{monitorStatus === 'running' ? 'Live' : 'Last frame'}</span>
+                          )}
                         </div>
                         {latestBrowserFrame && !frameLoadError ? (
                           <img
@@ -2911,74 +2957,49 @@ export function App() {
                             onError={() => setFrameLoadError(true)}
                           />
                         ) : (
-                          <div className="browser-wireframe-standby">
-                            <div className="bw-topbar">
-                              <span className="mono tiny muted">○ ○ ○</span>
-                              <span className="mono tiny">
-                                {monitoredRun?.targetUrl || targetUrl.trim() || activeProject?.targetUrl || 'target'}
-                              </span>
-                              <span className="pill sun-pill">ISOLATED CHROMIUM</span>
-                            </div>
-                            <div className="bw-canvas">
-                              <div className="bw-nav" />
-                              <div className="bw-hero-line" />
-                              <div className="bw-sub-line" />
-                              <div className="bw-cols">
-                                <div />
-                                <div />
-                                <div />
-                              </div>
-                              <div className="bw-crosshair" aria-hidden="true">+</div>
-                              <div className="bw-note mono tiny">
-                                {browserSkippedOptIn || (showingMonitorRun && !browserTesting)
-                                  ? 'OPT-IN DISABLED // ENABLE BROWSER & DEVTOOLS IN AUDIT RUNNER'
-                                  : monitorStatus === 'running'
-                                    ? 'CDP LINKING // WAITING FOR FIRST JPEG FRAME'
-                                    : 'SESSION BOUNDARY // READY FOR STORAGE & DOM PROBES'}
-                              </div>
-                            </div>
-                            <div className="bw-foot mono tiny">
-                              <span>DOM · COOKIES · STORAGE · NETWORK</span>
-                              <span>↗ DEVTOOLS CDP</span>
-                            </div>
+                          <div className="browser-waiting">
+                            <MonitorIcon size={26} />
+                            <span className="mono tiny">{monitoredRun?.targetUrl || targetUrl.trim() || activeProject?.targetUrl}</span>
+                            <p>{frameLoadError
+                              ? 'The last browser frame could not be displayed.'
+                              : browserSkippedOptIn || (showingMonitorRun && !browserTesting)
+                                ? 'Browser checks are disabled for this run.'
+                                : monitorStatus === 'running'
+                                  ? 'Waiting for the first frame from Chromium…'
+                                  : 'A preview appears here during browser checks.'}</p>
                           </div>
                         )}
                       </section>
                     </div>
                   </div>
                 </section>
-              </div>
             )}
 
             {tab === 'diagnostics' && (
-              <div className="page-pane">
                 <BrowserDiagnostics
                   api={api}
                   defaultTargetUrl={targetUrl}
                   onInspectArtifact={(k) => void handleInspectArtifact(k)}
                 />
-              </div>
             )}
 
             {tab === 'reports' && (
-              <div className="page-pane">
                 <ReportsView
                   projectRuns={projectRuns}
                   reportRun={reportRun}
                   running={running}
                   formatRunName={formatRunName}
                   onSelectRun={(runId) => setSelectedRunId(runId)}
+                  onConfigure={() => setTab('run')}
                   onDeleteRun={(runId) => void handleDeleteRun(runId)}
                   onClearAllRuns={() => void handleClearProjectRuns()}
                   onExportReport={(runId, format) => api.exportReport(runId, format)}
                   onInspectArtifact={(k) => void handleInspectArtifact(k)}
                 />
-              </div>
             )}
 
             {tab === 'gateway' && (
-              <div className="page-pane">
-                {settings && (
+                settings && (
                   <GatewayView
                     settings={settings}
                     onSave={async (next) => {
@@ -2991,13 +3012,11 @@ export function App() {
                     onFetchUsage={() => api.getGatewayUsage()}
                     onClearUsage={() => api.clearGatewayUsage()}
                   />
-                )}
-              </div>
+                )
             )}
 
             {tab === 'settings' && (
-              <div className="page-pane">
-                {settings && (
+                settings && (
                   <SettingsView
                     settings={settings}
                     onSave={async (next) => {
@@ -3007,9 +3026,9 @@ export function App() {
                     }}
                     onOpenGateway={() => setTab('gateway')}
                   />
-                )}
-              </div>
+                )
             )}
+          </PageTransition>
         </div>
       </main>
 

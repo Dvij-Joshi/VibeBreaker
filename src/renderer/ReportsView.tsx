@@ -1,3 +1,5 @@
+import { motion } from 'motion/react';
+import { LatencyCharts, LighthouseResults } from './ReportCharts';
 import { useMemo, useState, type ReactNode } from 'react';
 import type {
   ExecutionResult,
@@ -20,7 +22,13 @@ import {
   TrashIcon,
   ZapIcon,
 } from './Icons';
-import { AnimatedNumber, HoldConfirmButton, Tooltip } from './MotionPrimitives';
+import {
+  AnimatedNumber,
+  HoldConfirmButton,
+  PanelSwitch,
+  SPRING_SNAPPY,
+  Tooltip,
+} from './MotionPrimitives';
 import { SimulationReportPanel } from './SimulationReportPanel';
 
 interface Props {
@@ -29,6 +37,7 @@ interface Props {
   running: boolean;
   formatRunName: (run: RunRecord) => string;
   onSelectRun: (runId: string) => void;
+  onConfigure: () => void;
   onDeleteRun: (runId: string) => void;
   onClearAllRuns: () => void;
   onExportReport: (runId: string, format: 'md' | 'json') => void;
@@ -37,6 +46,12 @@ interface Props {
 
 type LayerFilter = 'all' | FindingDomain;
 type ReportSubView = 'inspector' | 'exploits' | 'agent_health';
+
+const SUBVIEW_ORDER: Record<ReportSubView, number> = {
+  inspector: 0,
+  exploits: 1,
+  agent_health: 2,
+};
 
 const LAYER_ORDER: FindingDomain[] = ['backend', 'browser', 'frontend', 'resilience', 'manifest'];
 
@@ -147,13 +162,23 @@ export function ReportsView({
   running,
   formatRunName,
   onSelectRun,
+  onConfigure,
   onDeleteRun,
   onClearAllRuns,
   onExportReport,
   onInspectArtifact,
 }: Props) {
   const [selectedLayer, setSelectedLayer] = useState<LayerFilter>('all');
-  const [subView, setSubView] = useState<ReportSubView>('inspector');
+  const [subViewState, setSubViewState] = useState<{ view: ReportSubView; dir: 1 | -1 }>({
+    view: 'inspector',
+    dir: 1,
+  });
+  const subView = subViewState.view;
+  const setSubView = (next: ReportSubView) =>
+    setSubViewState((prev) => ({
+      view: next,
+      dir: SUBVIEW_ORDER[next] >= SUBVIEW_ORDER[prev.view] ? 1 : -1,
+    }));
   const [telemetryView, setTelemetryView] = useState<'charts' | 'table'>('charts');
   const [selectedFindingId, setSelectedFindingId] = useState<string>('');
   const [severityFilter, setSeverityFilter] = useState<'all' | 'high_crit'>('all');
@@ -293,6 +318,7 @@ export function ReportsView({
           <select
             className="run-picker"
             aria-label="Select audit run report"
+            title={reportRun ? formatRunName(reportRun) : undefined}
             value={reportRun?.id ?? ''}
             onChange={(e) => onSelectRun(e.target.value)}
             disabled={projectRuns.length === 0}
@@ -350,53 +376,48 @@ export function ReportsView({
       {!reportRun ? (
         <div className="panel empty-workbench">
           <ReportShieldIcon size={28} />
-          <h3>No completed report for this project</h3>
-          <p className="muted">
-            Start an audit in the audit runner to see findings and evidence here.
-          </p>
+          <h3>No reports yet</h3>
+          <p className="muted">Findings and evidence will appear here after your first audit.</p>
+          <button type="button" className="btn" onClick={onConfigure}>Configure audit</button>
         </div>
       ) : (
         <>
-          {/* Compact 4-cell Hairline KPI Ribbon */}
           <div className="stats-ribbon stats-ribbon-4">
-            <div className="stat-cell stat-accent">
+            <div className="stat-cell">
               <div className="stat-top">
-                <span className="stat-label">App Exploits</span>
-                <span className={`pill ${highCritCount > 0 ? 'pill-crit' : 'pill-ok'}`}>
-                  {highCritCount > 0 ? `${highCritCount} crit/high` : 'Clean'}
-                </span>
+                <span className="stat-label">Findings</span>
+                {highCritCount > 0 && <span className="pill pill-crit">{highCritCount} high or critical</span>}
               </div>
-              <div className={`stat-num ${allAppFindings.length > 0 ? 'stat-danger' : ''}`}>
+              <div className={`stat-num ${highCritCount > 0 ? 'stat-danger' : ''}`}>
                 <AnimatedNumber value={allAppFindings.length} />
               </div>
             </div>
 
             <div className="stat-cell">
               <div className="stat-top">
-                <span className="stat-label">Manifest Drift</span>
-                <span className="pill">{domainCounts.manifest > 0 ? 'Contradictions' : 'Aligned'}</span>
+                <span className="stat-label">Manifest differences</span>
               </div>
               <div className="stat-num">
-                <AnimatedNumber value={domainCounts.manifest} />
+                {reportRun.manifestProvided || domainCounts.manifest > 0
+                  ? <AnimatedNumber value={domainCounts.manifest} />
+                  : <span className="stat-unavailable">No manifest</span>}
               </div>
             </div>
 
             <div className="stat-cell">
               <div className="stat-top">
-                <span className="stat-label">Checks Executed</span>
-                <span className="pill">of {totalCases.toLocaleString()} planned</span>
+                <span className="stat-label">Checks executed</span>
               </div>
               <div className="stat-num">
                 <AnimatedNumber value={executedCases} />
+                <span className="stat-detail"> of {totalCases.toLocaleString()}</span>
               </div>
             </div>
 
             <div className="stat-cell">
               <div className="stat-top">
-                <span className="stat-label">Runner / Agent Health</span>
-                <span className={`pill ${agentErrors.length > 0 ? 'pill-warn' : 'pill-ok'}`}>
-                  {skippedCases.length.toLocaleString()} skipped
-                </span>
+                <span className="stat-label">Runner errors</span>
+                {skippedCases.length > 0 && <span className="pill">{skippedCases.length.toLocaleString()} skipped</span>}
               </div>
               <div className="stat-num">
                 <AnimatedNumber value={agentErrors.length} />
@@ -405,34 +426,35 @@ export function ReportsView({
           </div>
 
           {/* Executive Summary + Outcome Ring */}
-          <div className="reports-bento">
+          <div className="report-overview">
             <div className="panel reports-exec-panel">
               <div className="panel-head">
                 <div className="row gap-xs">
                   <ActivityIcon size={15} />
-                  <span>Executive Verdict &amp; Coverage</span>
+                  <span>Audit summary</span>
                 </div>
                 <span className={`pill ${reportRun.status === 'completed' ? 'pill-ok' : 'pill-warn'}`}>
-                  {reportRun.status}
+                  {reportRun.dryRun ? 'Dry run · ' : ''}{reportRun.status.replace('_', ' ')}
                 </span>
               </div>
               <p className="exec-prose">
                 {report?.executiveSummary ??
                   (reportRun.error
                     ? `Audit ended with error: ${reportRun.error}`
-                    : 'Summary pending completion.')}
+                    : reportRun.status === 'running' || reportRun.status === 'awaiting_approval'
+                      ? 'The summary will appear when the audit finishes.'
+                      : 'No summary was recorded for this run.')}
               </p>
               {report?.chaosRecoverySummary && (
                 <div className="chaos-callout">
                   <ZapIcon size={14} />
                   <div>
-                    <strong>Chaos Recovery Window: </strong>
+                    <strong>Recovery · </strong>
                     <span>{report.chaosRecoverySummary}</span>
                   </div>
                 </div>
               )}
 
-              {/* Compact Severity Distribution Strip */}
               <div className="severity-strip">
                 {(['critical', 'high', 'medium', 'low'] as FindingSeverity[]).map((sev) => (
                   <div key={sev} className="sev-chip-row">
@@ -445,7 +467,7 @@ export function ReportsView({
 
             <div className="panel reports-ring-panel">
               <div className="panel-head">
-                <span>Test Execution Mix</span>
+                <span>Test results</span>
                 <span className="mono tiny muted">{totalCases} total</span>
               </div>
               <div className="outcome-ring-wrap">
@@ -523,13 +545,39 @@ export function ReportsView({
           </div>
 
           {((report?.endpointMetrics?.length ?? 0) > 0 || Boolean(reportRun.lighthouseReport)) && (
-            <div
-              className={`telemetry-benchmarks-grid ${
-                (report?.endpointMetrics?.length ?? 0) > 0 && reportRun.lighthouseReport
-                  ? 'has-both'
-                  : ''
-              }`}
-            >
+            <div className="telemetry-benchmarks-grid">
+              {reportRun.lighthouseReport && (
+                <div className="panel">
+                  <div className="panel-head">
+                    <div className="row gap-xs">
+                      <ActivityIcon size={15} />
+                      <span>Lighthouse scores</span>
+                    </div>
+                    <div className="row gap-xs">
+                      <span className="pill">{reportRun.lighthouseReport.preset}</span>
+                      {reportRun.lighthouseReport.htmlArtifactKey && (
+                        <button
+                          type="button"
+                          className="ghost-btn small"
+                          onClick={() =>
+                            onInspectArtifact(reportRun.lighthouseReport!.htmlArtifactKey!)
+                          }
+                        >
+                          Open HTML report
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {reportRun.lighthouseReport.error ? (
+                    <div className="alert-warn">
+                      <span>{reportRun.lighthouseReport.error}</span>
+                    </div>
+                  ) : (
+                    <LighthouseResults report={reportRun.lighthouseReport} />
+                  )}
+                </div>
+              )}
+
               {(report?.endpointMetrics?.length ?? 0) > 0 && (() => {
                 const metrics = report!.endpointMetrics;
                 const totalReqs = metrics.reduce((sum, m) => sum + m.requests, 0);
@@ -574,9 +622,12 @@ export function ReportsView({
                               type="button"
                               role="tab"
                               aria-selected={active}
-                              className={`seg-btn ${active ? 'is-selected' : ''}`}
+                              className={`seg-btn has-indicator ${active ? 'is-selected' : ''}`}
                               onClick={() => setTelemetryView(opt.id)}
                             >
+                              {active && (
+                                <motion.span layoutId="reportTelemetryPill" className="seg-indicator" transition={SPRING_SNAPPY} />
+                              )}
                               <span className="seg-text">{opt.label}</span>
                             </button>
                           );
@@ -584,7 +635,7 @@ export function ReportsView({
                       </div>
                     </div>
 
-                    <div className="lh-cwv-strip" style={{ marginBottom: 12 }}>
+                    <div className="lh-cwv-strip">
                       <div className="lh-cwv-cell">
                         <small>Requests</small>
                         <strong className="mono">{totalReqs.toLocaleString()}</strong>
@@ -603,246 +654,59 @@ export function ReportsView({
                       </div>
                     </div>
 
-                    {telemetryView === 'charts' ? (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                        {loadBenchmarks.length > 0 && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                            <div className="tiny muted" style={{ fontWeight: 600 }}>
-                              Load bursts · Each bar uses its own endpoint’s scale
-                            </div>
-                            {loadBenchmarks.slice(0, 4).map((m) => {
-                              const pMax = Math.max(1, m.p99Ms ?? m.p95Ms ?? m.avgLatencyMs);
-                              const avgW = Math.min(100, (m.avgLatencyMs / pMax) * 100);
-                              const p95W = m.p95Ms ? Math.min(100, (m.p95Ms / pMax) * 100) : avgW;
-                              return (
-                                <div key={m.target} className="agent-editor-panel" style={{ padding: '10px 12px' }}>
-                                  <div className="row between wrap gap-xs" style={{ marginBottom: 6 }}>
-                                    <span className="mono tiny" style={{ fontWeight: 600 }}>{m.target}</span>
-                                    <div className="row wrap gap-xs">
-                                      <span className="pill mono">
-                                        {m.requests.toLocaleString()} {m.requests === 1 ? 'req' : 'reqs'}
-                                      </span>
-                                      {m.rps !== undefined && <span className="pill pill-ok mono">{m.rps} RPS</span>}
-                                      {m.throughputKBps !== undefined && (
-                                        <span className="pill mono">{m.throughputKBps} KB/s</span>
-                                      )}
-                                      <span className={`pill ${(m.statusCounts?.s429 ?? 0) > 0 ? 'pill-ok' : ''}`}>
-                                        429: {m.statusCounts?.s429 ?? 0}
-                                      </span>
-                                    </div>
-                                  </div>
-                                  <div className="row between tiny muted mono" style={{ marginBottom: 4 }}>
-                                    <span>Avg {m.avgLatencyMs}ms</span>
-                                    {m.p95Ms !== undefined && <span>p95 {m.p95Ms}ms</span>}
-                                    {m.p99Ms !== undefined && <span>p99 {m.p99Ms}ms</span>}
-                                  </div>
-                                  <div
-                                    style={{
-                                      position: 'relative',
-                                      height: 7,
-                                      background: 'var(--border)',
-                                      borderRadius: 4,
-                                      overflow: 'hidden',
-                                    }}
-                                  >
-                                    {m.p99Ms !== undefined && (
-                                      <div style={{ position: 'absolute', inset: 0, width: '100%', background: 'var(--sun)', opacity: 0.55 }} />
-                                    )}
-                                    <div style={{ position: 'absolute', top: 0, bottom: 0, left: 0, width: `${p95W}%`, background: 'var(--storm)', opacity: 0.7 }} />
-                                    <div style={{ position: 'absolute', top: 0, bottom: 0, left: 0, width: `${avgW}%`, background: 'var(--shadow-grey)' }} />
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-
-                        {slowestBars.length > 0 && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                            <div className="row between tiny muted">
-                              <span style={{ fontWeight: 600 }}>Slowest checks ({slowestBars.length})</span>
-                              <span>Peak: {maxBarLatency} ms</span>
-                            </div>
-                            {slowestBars.map((m) => {
-                              const pct = Math.max(2, (m.avgLatencyMs / maxBarLatency) * 100);
-                              const color =
-                                m.failures > 0
-                                  ? 'var(--danger)'
-                                  : m.avgLatencyMs >= 500
-                                    ? 'var(--warn)'
-                                    : 'var(--shadow-grey)';
-                              return (
-                                <div key={m.target}>
-                                  <div className="row between tiny" style={{ marginBottom: 2, gap: 8 }}>
-                                    <span
-                                      className="mono"
-                                      title={m.target}
-                                      style={{
-                                        overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        whiteSpace: 'nowrap',
-                                        minWidth: 0,
-                                      }}
-                                    >
-                                      {m.target}
-                                    </span>
-                                    <span className="mono muted" style={{ flexShrink: 0 }}>
-                                      {m.avgLatencyMs} ms · {m.requests}r
-                                    </span>
-                                  </div>
-                                  <div
-                                    style={{
-                                      height: 6,
-                                      background: 'var(--paper-soft)',
-                                      border: '1px solid var(--border)',
-                                      borderRadius: 4,
-                                      overflow: 'hidden',
-                                    }}
-                                  >
-                                    <div style={{ width: `${pct}%`, height: '100%', background: color }} />
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="bench-table-wrap">
-                        <table className="bench-table">
-                          <thead>
-                            <tr>
-                              <th>Target</th>
-                              <th>Reqs</th>
-                              <th>RPS</th>
-                              <th>Avg / p95</th>
-                              <th>429</th>
-                              <th>Err</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {sortedTableRows.map((m) => (
-                              <tr key={m.target}>
-                                <td className="mono tiny" title={m.target} style={{ maxWidth: 210, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                  {m.target}
-                                </td>
-                                <td className="mono">{m.requests}</td>
-                                <td className="mono">{m.rps ?? '—'}</td>
-                                <td className="mono">
-                                  {m.avgLatencyMs} / {m.p95Ms ?? '—'} ms
-                                </td>
-                                <td>
-                                  <span className={`pill ${(m.statusCounts?.s429 ?? 0) > 0 ? 'pill-ok' : ''}`}>
-                                    {m.statusCounts?.s429 ?? 0}
-                                  </span>
-                                </td>
-                                <td className="mono">{m.failures}</td>
+                    <PanelSwitch panelKey={telemetryView} direction={telemetryView === 'table' ? 1 : -1}>
+                      {telemetryView === 'charts' ? (
+                        <LatencyCharts bursts={loadBenchmarks.slice(0, 4)} slowest={slowestBars} maximum={maxBarLatency} />
+                      ) : (
+                        <div className="bench-table-wrap">
+                          <table className="bench-table">
+                            <thead>
+                              <tr>
+                                <th>Target</th>
+                                <th>Reqs</th>
+                                <th>RPS</th>
+                                <th>Avg / p95</th>
+                                <th>429</th>
+                                <th>Err</th>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                            </thead>
+                            <tbody>
+                              {sortedTableRows.map((m) => (
+                                <tr key={m.target}>
+                                  <td className="mono tiny" title={m.target} style={{ maxWidth: 210, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                    {m.target}
+                                  </td>
+                                  <td className="mono">{m.requests}</td>
+                                  <td className="mono">{m.rps ?? '—'}</td>
+                                  <td className="mono">
+                                    {m.avgLatencyMs} / {m.p95Ms ?? '—'} ms
+                                  </td>
+                                  <td>
+                                    <span className={`pill ${(m.statusCounts?.s429 ?? 0) > 0 ? 'pill-ok' : ''}`}>
+                                      {m.statusCounts?.s429 ?? 0}
+                                    </span>
+                                  </td>
+                                  <td className="mono">{m.failures}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </PanelSwitch>
                   </div>
                 );
               })()}
-
-              {reportRun.lighthouseReport && (
-                <div className="panel">
-                  <div className="panel-head">
-                    <div className="row gap-xs">
-                      <ActivityIcon size={15} />
-                      <span>Lighthouse Web &amp; Security Scorecard</span>
-                    </div>
-                    <div className="row gap-xs">
-                      <span className="pill">{reportRun.lighthouseReport.preset}</span>
-                      {reportRun.lighthouseReport.htmlArtifactKey && (
-                        <button
-                          type="button"
-                          className="ghost-btn small"
-                          onClick={() =>
-                            onInspectArtifact(reportRun.lighthouseReport!.htmlArtifactKey!)
-                          }
-                        >
-                          Open HTML Report
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {reportRun.lighthouseReport.error ? (
-                    <div className="alert-warn">
-                      <span>{reportRun.lighthouseReport.error}</span>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="lh-score-grid lh-score-grid-compact">
-                        {[
-                          { label: 'Perf', val: reportRun.lighthouseReport.scores.performance },
-                          { label: 'A11y', val: reportRun.lighthouseReport.scores.accessibility },
-                          { label: 'Best Prac', val: reportRun.lighthouseReport.scores.bestPractices },
-                          { label: 'SEO', val: reportRun.lighthouseReport.scores.seo },
-                        ].map((s) => {
-                          const tone = s.val >= 90 ? 'safe' : s.val >= 50 ? 'warn' : 'danger';
-                          return (
-                            <div key={s.label} className={`lh-score-card lh-tone-${tone}`}>
-                              <span className="lh-score-label">{s.label}</span>
-                              <div className="lh-score-value mono">
-                                {s.val}
-                                <small>/100</small>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                      <div className="lh-cwv-strip" style={{ marginTop: 10 }}>
-                        <div className="lh-cwv-cell">
-                          <small>LCP</small>
-                          <strong className="mono">
-                            {reportRun.lighthouseReport.metrics.lcpDisplay ?? 'n/a'}
-                          </strong>
-                        </div>
-                        <div className="lh-cwv-cell">
-                          <small>CLS</small>
-                          <strong className="mono">
-                            {reportRun.lighthouseReport.metrics.clsDisplay ?? 'n/a'}
-                          </strong>
-                        </div>
-                        <div className="lh-cwv-cell">
-                          <small>FCP</small>
-                          <strong className="mono">
-                            {reportRun.lighthouseReport.metrics.fcpDisplay ?? 'n/a'}
-                          </strong>
-                        </div>
-                        <div className="lh-cwv-cell">
-                          <small>TBT</small>
-                          <strong className="mono">
-                            {reportRun.lighthouseReport.metrics.tbtDisplay ?? 'n/a'}
-                          </strong>
-                        </div>
-                        <div className="lh-cwv-cell timing-description">
-                          <small>TTFB</small>
-                          <strong className="mono">
-                            {reportRun.lighthouseReport.metrics.ttfbDisplay ?? 'n/a'}
-                          </strong>
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
             </div>
           )}
 
           {reportRun.simulationReport && (
-            <div style={{ marginBottom: 14 }}>
-              <SimulationReportPanel
-                report={reportRun.simulationReport}
-                onInspectArtifact={onInspectArtifact}
-              />
-            </div>
+            <SimulationReportPanel
+              report={reportRun.simulationReport}
+              onInspectArtifact={onInspectArtifact}
+            />
           )}
 
-          {/* Layer & Sub-View Switcher Toolbar (Zero bloated boxes) */}
           <div className="panel toolbar-bar">
             <div className="segmented-pills" role="tablist" aria-label="Filter findings by architecture layer">
               {(['all', ...LAYER_ORDER] as LayerFilter[]).map((layer) => {
@@ -854,9 +718,12 @@ export function ReportsView({
                     type="button"
                     role="tab"
                     aria-selected={selected}
-                    className={`seg-btn ${selected ? 'is-selected' : ''}`}
+                    className={`seg-btn has-indicator ${selected ? 'is-selected' : ''}`}
                     onClick={() => setSelectedLayer(layer)}
                   >
+                    {selected && (
+                      <motion.span layoutId="reportLayerPill" className="seg-indicator" transition={SPRING_SNAPPY} />
+                    )}
                     <span className="seg-text">
                       {layer !== 'all' && LAYER_META[layer].icon}
                       <span>{layer === 'all' ? 'All Layers' : LAYER_META[layer].shortLabel}</span>
@@ -884,9 +751,12 @@ export function ReportsView({
                     type="button"
                     role="tab"
                     aria-selected={selected}
-                    className={`seg-btn ${selected ? 'is-selected' : ''}`}
+                    className={`seg-btn has-indicator ${selected ? 'is-selected' : ''}`}
                     onClick={() => setSubView(tab.id)}
                   >
+                    {selected && (
+                      <motion.span layoutId="reportSubViewPill" className="seg-indicator" transition={SPRING_SNAPPY} />
+                    )}
                     <span className="seg-text">
                       <span>{tab.label}</span>
                       <span className="seg-count">{tab.count.toLocaleString()}</span>
@@ -898,8 +768,9 @@ export function ReportsView({
           </div>
 
           {/* Sub-View Content */}
-          {subView === 'inspector' && (
-            <div>
+          <PanelSwitch panelKey={subView} direction={subViewState.dir}>
+            {subView === 'inspector' ? (
+              <div>
                 {filteredFindings.length === 0 ? (
                   <div className="panel empty-workbench">
                     <ReportShieldIcon size={24} />
@@ -935,6 +806,9 @@ export function ReportsView({
                               className={`master-item ${isSelected ? 'is-active' : ''}`}
                               onClick={() => setSelectedFindingId(finding.id)}
                             >
+                              {isSelected && (
+                                <motion.span layoutId="reportMasterActive" className="master-indicator" transition={SPRING_SNAPPY} />
+                              )}
                               <div className="master-item-top">
                                 <span className={`sev sev-${finding.severity}`}>{finding.severity}</span>
                                 <span className="domain-badge">{LAYER_META[domain].shortLabel}</span>
@@ -950,7 +824,7 @@ export function ReportsView({
                     {/* Right Detail Pane */}
                     <div className="panel detail-inspector-panel">
                       {activeEntry && (
-                        <div className="detail-body">
+                        <PanelSwitch panelKey={activeEntry.finding.id} className="detail-body">
                             {(() => {
                               const { finding, domain } = activeEntry;
                               const execResult = resultByTcId.get(finding.testCaseId);
@@ -1027,15 +901,13 @@ export function ReportsView({
                                 </>
                               );
                             })()}
-                        </div>
+                        </PanelSwitch>
                       )}
                     </div>
                   </div>
                 )}
               </div>
-            )}
-
-            {subView === 'exploits' && (
+            ) : subView === 'exploits' ? (
               <div className="exploits-stack">
                 {(() => {
                   const visibleDomains = LAYER_ORDER.filter(
@@ -1122,9 +994,7 @@ export function ReportsView({
                   });
                 })()}
               </div>
-            )}
-
-            {subView === 'agent_health' && (
+            ) : (
               <div className="health-grid">
                 <div className="panel">
                   <div className="panel-head">
@@ -1189,6 +1059,7 @@ export function ReportsView({
                 </div>
               </div>
             )}
+          </PanelSwitch>
         </>
       )}
     </section>

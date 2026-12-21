@@ -6,7 +6,12 @@ import {
   ChaosTargetSpec,
 } from '../shared/types';
 import { ArrowUpRightIcon, CheckIcon, PlusIcon, ServerIcon, TrashIcon } from './Icons';
-import { HoldConfirmButton, SwapButtonLabel, Tooltip } from './MotionPrimitives';
+import {
+  CollapsibleSection,
+  HoldConfirmButton,
+  SwapButtonLabel,
+  Tooltip,
+} from './MotionPrimitives';
 
 const ALL_FAULTS: ChaosTargetSpec['allowedFaults'] = [
   'latency',
@@ -93,14 +98,16 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
         </div>
         <button type="button" className="btn btn-primary hero-cta" onClick={handleSave} disabled={saving}>
           <CheckIcon size={15} />
-          <SwapButtonLabel active={saving} idleLabel="Save All Settings" activeLabel="Saving..." />
+          <SwapButtonLabel active={saving} idleLabel="Save settings" activeLabel="Saving..." />
         </button>
       </div>
 
-      {statusMsg && <div className="alert-ok">{statusMsg}</div>}
+      <CollapsibleSection open={Boolean(statusMsg)}>
+        <div className="alert-ok" role="status">{statusMsg}</div>
+      </CollapsibleSection>
       <section className="card">
         <div className="card-title">Groq usage limits</div>
-        <p>Each model shares one rolling minute of capacity across all agents in this app. Calls stop when either limit is reached.</p>
+        <p>All agents share each model’s limits. Calls pause when either limit is reached.</p>
         <div className="grid-2">
           {(['requestsPerMinute', 'tokensPerMinute'] as const).map(key => (
             <label key={key} className="field">
@@ -118,12 +125,12 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
 
       <div className="card">
         <div className="card-title">
-          <span>Safety Guardrails & Execution Limits (Mandatory)</span>
+          <span>Permissions and limits</span>
         </div>
 
         <div className="grid-2">
           <div className="field">
-            <label htmlFor="allowed-hosts">Target Host Allowlist (comma or newline separated, NFR-1)</label>
+            <label htmlFor="allowed-hosts">Allowed hosts (one per line or comma-separated)</label>
             <textarea id="allowed-hosts"
               rows={3}
               value={allowlistText}
@@ -134,7 +141,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
 
           <div>
             <div className="field">
-              <label htmlFor="request-limit">Global Max Requests / Minute (NFR-3)</label>
+              <label htmlFor="request-limit">Maximum requests per minute</label>
               <input id="request-limit"
                 type="number"
                 min={1}
@@ -151,7 +158,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
               />
             </div>
 
-            <div className="row" style={{ marginTop: 10 }}>
+            <div className="settings-options">
               <label className="checkbox-row">
                 <input
                   type="checkbox"
@@ -163,7 +170,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
                     }))
                   }
                 />
-                Default Dry-Run Mode (NFR-6)
+                Dry run by default
               </label>
 
               <label className="checkbox-row">
@@ -177,7 +184,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
                     }))
                   }
                 />
-                Browser Testing Opt-In (NFR-5)
+                Allow browser testing
               </label>
 
               <label className="checkbox-row">
@@ -191,7 +198,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
                     }))
                   }
                 />
-                Browser-Internals Opt-In (NFR-5)
+                Allow storage and DOM changes
               </label>
             </div>
           </div>
@@ -199,7 +206,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
 
         <div className="grid-2" style={{ marginTop: 8 }}>
           <div className="field">
-            <label htmlFor="toxiproxy-url">Toxiproxy Control URL</label>
+            <label htmlFor="toxiproxy-url">Toxiproxy control URL</label>
             <input id="toxiproxy-url"
               type="text"
               value={draft.safety.toxiproxyUrl}
@@ -212,7 +219,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
             />
           </div>
           <div className="field">
-            <label htmlFor="zap-url">OWASP ZAP Instance URL (for Browser Agent integration)</label>
+            <label htmlFor="zap-url">OWASP ZAP URL</label>
             <input id="zap-url"
               type="text"
               value={draft.safety.zapUrl}
@@ -228,10 +235,10 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
 
         <div style={{ marginTop: 10 }}>
           <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-            <strong>Permitted Chaos Targets (FR-23)</strong>
+            <strong>Allowed chaos targets</strong>
             <button className="btn" onClick={addChaosTarget}>
               <PlusIcon size={13} />
-              Add Chaos Target
+              Add target
             </button>
           </div>
           {draft.safety.permittedChaosTargets.length === 0 ? (
@@ -270,7 +277,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
                       />
                     </td>
                     <td>
-                      <div className="row">
+                      <div className="row wrap">
                         {ALL_FAULTS.map((fault) => {
                           const active = t.allowedFaults.includes(fault);
                           return (
@@ -314,11 +321,11 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
         <div className="panel-head wrap">
           <span className="row gap-xs">
             <ServerIcon size={16} />
-            <span>LLM Gateway &amp; Virtual Agent Routing</span>
+            <span>LLM gateway</span>
           </span>
           {onOpenGateway && (
             <button type="button" className="ghost-btn small" onClick={onOpenGateway}>
-              <span>Manage API Pool</span>
+              <span>Manage providers</span>
               <ArrowUpRightIcon size={13} />
             </button>
           )}
@@ -327,7 +334,7 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
           <span className="muted">
             {activePool.length > 0
               ? `${activePool.length} ready API endpoint(s) active across virtual agent keys (${activePool.map((e) => e.label).join(', ')}).`
-              : 'No gateway API keys configured yet — add one or more endpoints in LLM Gateway.'}
+              : 'Add a provider to configure agent routing.'}
           </span>
           <span className={`pill ${activePool.length > 0 ? 'pill-ok' : 'pill-warn'}`}>
             {activePool.length > 0 ? `${activePool.length} Ready` : 'Needs Setup'}
