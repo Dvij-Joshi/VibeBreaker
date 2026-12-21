@@ -664,6 +664,23 @@ async function runAuditJob(jobId, payload) {
     pushLog('info', `Loaded ${targetUrl}`, `HTTP ${mainRes?.status() ?? '302/unknown'}`);
     await capture(`Loaded ${targetUrl}`);
 
+    const findLoginForm = async ({ requirePrefilled = false, allowFallback = true } = {}) => {
+      const pwSel = requirePrefilled ? 'input[type="password"][value]' : 'input[type="password"]';
+      const candidates = [
+        `form:has(${pwSel}):is([id*="login" i], [id*="signin" i], [action*="login" i], [action*="signin" i], [action*="session" i], [action*="auth" i])`,
+        `form:has(${pwSel}):has(input[type="email"], input[name*="email" i], input[name*="user" i], input[name*="login" i])`,
+        `form:has(${pwSel}):not([id*="setting" i], [id*="config" i], [id*="api" i], :has(input[name*="key" i]), :has(input[name*="token" i]), :has(input[name*="secret" i]))`,
+        ...(allowFallback ? [`form:has(${pwSel})`] : []),
+      ];
+      for (const sel of candidates) {
+        const visible = page.locator(`${sel}:visible`).first();
+        if ((await visible.count()) > 0) return visible;
+        const anyMatch = page.locator(sel).first();
+        if ((await anyMatch.count()) > 0) return anyMatch;
+      }
+      return null;
+    };
+
     const signInBrowserSession = async () => {
       if (authSession?.cookieHeader) {
         const parsedBase = new URL(targetBaseUrl);
@@ -701,8 +718,8 @@ async function runAuditJob(jobId, payload) {
       }
 
       if (loginCreds?.identifier && loginCreds?.password) {
-        const anyLoginForm = page.locator('form:has(input[type="password"])').first();
-        if ((await anyLoginForm.count()) > 0) {
+        const anyLoginForm = await findLoginForm();
+        if (anyLoginForm) {
           const idInput = anyLoginForm
             .locator('input[type="email"], input[name*="email" i], input[name*="user" i], input[type="text"], input:not([type])')
             .first();
@@ -729,7 +746,7 @@ async function runAuditJob(jobId, payload) {
       const isDomPromoCase = /dom|hash|promo|discount|redirect/i.test(targetStr);
 
       if (
-        (await page.locator('form:has(input[type="password"])').count()) === 0 &&
+        !(await findLoginForm({ allowFallback: false })) &&
         targetUrl !== new URL('/', targetBaseUrl).toString()
       ) {
         await page.goto(new URL('/', targetBaseUrl).toString(), { waitUntil: 'domcontentloaded' });
@@ -1028,18 +1045,9 @@ async function runAuditJob(jobId, payload) {
     }
 
     if (interactive) {
-      // Run prefilled demo login cleanly if present before taking initial DevTools snapshot
-      const rootLoginForm = page.locator('form:has(input[type="password"][value])').first();
-      if ((await rootLoginForm.count()) > 0) {
-        const submit = rootLoginForm.locator('button[type="submit"]').first();
-        if ((await submit.count()) > 0) {
-          await Promise.all([
-            page.waitForResponse((r) => /\/session|\/login/i.test(r.url()), { timeout: 3000 }).catch(() => {}),
-            submit.click(),
-          ]);
-          await page.waitForTimeout(200);
-          pushLog('info', 'Signed in via demo form', 'Captured authenticated CDP cookies and storage');
-        }
+      // Authenticate via prefilled demo form or supplied loginCreds before taking initial DevTools snapshot
+      if (await signInBrowserSession()) {
+        pushLog('info', 'Signed in via browser session', 'Captured authenticated CDP cookies and storage');
       }
 
       job.snapshot = await collectDevToolsSnapshot(mainHeaders);
@@ -1503,7 +1511,10 @@ async function runSlowUxJob(jobId, payload) {
 
     // If a prefilled demo login form exists, sign in first so authenticated cart/checkout buttons fire real POSTs
     await page.evaluate(async () => {
-      const loginForm = document.querySelector('form:has(input[type="password"])');
+      const loginForm =
+        document.querySelector('form:has(input[type="password"]):is([id*="login" i], [id*="signin" i], [action*="login" i], [action*="signin" i], [action*="session" i], [action*="auth" i])') ||
+        document.querySelector('form:has(input[type="password"]):has(input[type="email"], input[name*="email" i], input[name*="user" i], input[name*="login" i])') ||
+        document.querySelector('form:has(input[type="password"]):not([id*="setting" i], [id*="config" i], [id*="api" i])');
       if (!loginForm) return;
       const emailEl = loginForm.querySelector('input[type="email"], input[name*="email" i], input[name*="user" i]');
       const passEl = loginForm.querySelector('input[type="password"]');
