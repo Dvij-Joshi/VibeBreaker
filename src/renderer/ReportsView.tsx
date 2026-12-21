@@ -48,6 +48,31 @@ interface Props {
 
 type LayerFilter = 'all' | FindingDomain;
 type ReportSubView = 'inspector' | 'exploits' | 'agent_health';
+type OutcomeKey = 'passed' | 'failed' | 'errors' | 'skipped';
+
+const TEST_MIX_SPEC: Record<TestCase['type'], { label: string; layer: FindingDomain }> = {
+  api_security: { label: 'API', layer: 'backend' },
+  ui_security: { label: 'UI', layer: 'frontend' },
+  browser_internals: { label: 'DOM', layer: 'browser' },
+  api_load: { label: 'Load', layer: 'resilience' },
+  chaos: { label: 'Chaos', layer: 'resilience' },
+};
+
+function formatRunDuration(
+  startedAt?: string,
+  endedAt?: string,
+  status?: RunRecord['status']
+): string | null {
+  if (status === 'running') return 'Live';
+  if (!startedAt || !endedAt) return null;
+  const ms = Date.parse(endedAt) - Date.parse(startedAt);
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0)}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = Math.round(sec % 60);
+  return `${mins}m ${remSec}s`;
+}
 
 const SUBVIEW_ORDER: Record<ReportSubView, number> = {
   inspector: 0,
@@ -185,6 +210,7 @@ export function ReportsView({
   const [selectedFindingId, setSelectedFindingId] = useState<string>('');
   const [severityFilter, setSeverityFilter] = useState<'all' | 'high_crit' | FindingSeverity>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [hoveredOutcome, setHoveredOutcome] = useState<OutcomeKey | null>(null);
 
   const report = reportRun?.report;
 
@@ -300,6 +326,31 @@ export function ReportsView({
     );
   }, [filteredFindings, selectedFindingId]);
 
+  const testMixBuckets = useMemo(() => {
+    const map = new Map<string, { label: string; layer: FindingDomain; total: number; safe: number }>();
+    for (const tc of reportRun?.testCases ?? []) {
+      const spec = TEST_MIX_SPEC[tc.type] ?? { label: tc.type, layer: 'backend' as FindingDomain };
+      const res = resultByTcId.get(tc.id);
+      const skipped = tc.status === 'skipped' || Boolean(res?.skippedReason);
+      if (skipped) continue;
+      const errored = isAgentOrRunnerFailure(tc, res);
+      const safe = !errored && (Boolean(res?.ok) || tc.status === 'passed');
+      const existing = map.get(spec.label);
+      if (existing) {
+        existing.total += 1;
+        if (safe) existing.safe += 1;
+      } else {
+        map.set(spec.label, {
+          label: spec.label,
+          layer: spec.layer,
+          total: 1,
+          safe: safe ? 1 : 0,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.total - a.total);
+  }, [reportRun, resultByTcId]);
+
   const totalCases = report?.stats.totalTestCases ?? reportRun?.testCases.length ?? 0;
   const executedCases =
     report?.stats.executed ??
@@ -309,11 +360,98 @@ export function ReportsView({
   // Outcome ring geometry (SVG stroke-dasharray on r=30 -> circumference ~ 188.5)
   const radius = 30;
   const circumference = 2 * Math.PI * radius;
-  const ringTotal = Math.max(1, passedCount + exploitCasesCount + agentErrors.length + skippedCases.length);
+  const rawOutcomeTotal =
+    passedCount + exploitCasesCount + agentErrors.length + skippedCases.length;
+  const ringTotal = Math.max(1, rawOutcomeTotal);
   const segPassed = (passedCount / ringTotal) * circumference;
   const segExploited = (exploitCasesCount / ringTotal) * circumference;
   const segAgentErr = (agentErrors.length / ringTotal) * circumference;
   const segSkipped = Math.max(0, circumference - segPassed - segExploited - segAgentErr);
+  const passRatePct = rawOutcomeTotal > 0 ? Math.round((passedCount / rawOutcomeTotal) * 100) : null;
+  const runDurationLabel = formatRunDuration(reportRun?.startedAt, reportRun?.endedAt, reportRun?.status);
+
+  const outcomeEntries = [
+    {
+      key: 'passed' as const,
+      label: 'Passed safe checks',
+      hoverSub: 'safe',
+      count: passedCount,
+      pct: rawOutcomeTotal > 0 ? Math.round((passedCount / rawOutcomeTotal) * 100) : 0,
+      segLen: segPassed,
+      segOffset: 0,
+      ringClass: 'ring-pass',
+      dotClass: 'dot-pass',
+      fillClass: 'is-pass',
+      title: 'Inspect all findings in report view',
+      onClick: () => {
+        setSeverityFilter('all');
+        setSearchQuery('');
+        setSubView('inspector');
+      },
+    },
+    {
+      key: 'failed' as const,
+      label: 'Failed / exploited',
+      hoverSub: 'exploited',
+      count: exploitCasesCount,
+      pct: rawOutcomeTotal > 0 ? Math.round((exploitCasesCount / rawOutcomeTotal) * 100) : 0,
+      segLen: segExploited,
+      segOffset: -segPassed,
+      ringClass: 'ring-fail',
+      dotClass: 'dot-fail',
+      fillClass: 'is-fail',
+      title: 'Inspect failed checks and exploited findings',
+      onClick: () => {
+        setSelectedLayer('all');
+        setSeverityFilter('all');
+        setSubView('inspector');
+      },
+    },
+    ...(agentErrors.length > 0
+      ? [
+          {
+            key: 'errors' as const,
+            label: 'Agent / runner error',
+            hoverSub: 'errors',
+            count: agentErrors.length,
+            pct: rawOutcomeTotal > 0 ? Math.round((agentErrors.length / rawOutcomeTotal) * 100) : 0,
+            segLen: segAgentErr,
+            segOffset: -(segPassed + segExploited),
+            ringClass: 'ring-err',
+            dotClass: 'dot-err',
+            fillClass: 'is-err',
+            title: 'Inspect runner errors',
+            onClick: () => setSubView('agent_health'),
+          },
+        ]
+      : []),
+    ...(skippedCases.length > 0
+      ? [
+          {
+            key: 'skipped' as const,
+            label: 'Safety-gate skipped',
+            hoverSub: 'skipped',
+            count: skippedCases.length,
+            pct: rawOutcomeTotal > 0 ? Math.round((skippedCases.length / rawOutcomeTotal) * 100) : 0,
+            segLen: segSkipped,
+            segOffset: -(segPassed + segExploited + segAgentErr),
+            ringClass: 'ring-skip',
+            dotClass: 'dot-skip',
+            fillClass: 'is-skip',
+            title: 'Inspect skipped checks',
+            onClick: () => setSubView('agent_health'),
+          },
+        ]
+      : []),
+  ];
+
+  const activeOutcome = hoveredOutcome
+    ? outcomeEntries.find((entry) => entry.key === hoveredOutcome) ?? null
+    : null;
+  const ringCenterValue =
+    rawOutcomeTotal === 0 ? '—' : `${activeOutcome ? activeOutcome.pct : passRatePct ?? 0}%`;
+  const ringCenterSub =
+    rawOutcomeTotal === 0 ? 'empty' : activeOutcome ? activeOutcome.hoverSub : 'pass rate';
 
   const highCritCount = severityCounts.critical + severityCounts.high;
 
@@ -499,113 +637,114 @@ export function ReportsView({
             <div className="panel reports-ring-panel">
               <div className="panel-head">
                 <span>Test results</span>
-                <span className="mono tiny muted">{totalCases} total</span>
+                {runDurationLabel && (
+                  <span className="mono tiny muted" title="Elapsed audit runtime">
+                    {runDurationLabel === 'Live' ? 'Running live' : `Duration ${runDurationLabel}`}
+                  </span>
+                )}
               </div>
               <div className="outcome-ring-wrap">
-                <svg width="84" height="84" viewBox="0 0 84 84" className="outcome-ring-svg">
+                <svg
+                  width="84"
+                  height="84"
+                  viewBox="0 0 84 84"
+                  className="outcome-ring-svg"
+                  role="img"
+                  aria-label={`Test pass rate ${ringCenterValue}`}
+                >
                   <circle cx="42" cy="42" r={radius} className="ring-track" />
-                  {passedCount > 0 && (
-                    <motion.circle
-                      cx="42"
-                      cy="42"
-                      r={radius}
-                      className="ring-seg ring-pass"
-                      initial={false}
-                      animate={{ strokeDasharray: `${segPassed} ${circumference}`, strokeDashoffset: 0 }}
-                      transition={SPRING_GENTLE}
-                    />
+                  {outcomeEntries.map(
+                    (entry) =>
+                      entry.count > 0 && (
+                        <motion.circle
+                          key={entry.key}
+                          cx="42"
+                          cy="42"
+                          r={radius}
+                          className={`ring-seg ${entry.ringClass}`}
+                          initial={false}
+                          animate={{
+                            strokeDasharray: `${entry.segLen} ${circumference}`,
+                            strokeDashoffset: entry.segOffset,
+                            strokeWidth: hoveredOutcome === entry.key ? 10.5 : 9,
+                            opacity: hoveredOutcome && hoveredOutcome !== entry.key ? 0.28 : 1,
+                          }}
+                          transition={SPRING_GENTLE}
+                          onMouseEnter={() => setHoveredOutcome(entry.key)}
+                          onMouseLeave={() => setHoveredOutcome(null)}
+                          onClick={entry.onClick}
+                        />
+                      )
                   )}
-                  {exploitCasesCount > 0 && (
-                    <motion.circle
-                      cx="42"
-                      cy="42"
-                      r={radius}
-                      className="ring-seg ring-fail"
-                      initial={false}
-                      animate={{ strokeDasharray: `${segExploited} ${circumference}`, strokeDashoffset: -segPassed }}
-                      transition={SPRING_GENTLE}
-                    />
-                  )}
-                  {agentErrors.length > 0 && (
-                    <motion.circle
-                      cx="42"
-                      cy="42"
-                      r={radius}
-                      className="ring-seg ring-err"
-                      initial={false}
-                      animate={{
-                        strokeDasharray: `${segAgentErr} ${circumference}`,
-                        strokeDashoffset: -(segPassed + segExploited),
-                      }}
-                      transition={SPRING_GENTLE}
-                    />
-                  )}
-                  {skippedCases.length > 0 && (
-                    <motion.circle
-                      cx="42"
-                      cy="42"
-                      r={radius}
-                      className="ring-seg ring-skip"
-                      initial={false}
-                      animate={{
-                        strokeDasharray: `${segSkipped} ${circumference}`,
-                        strokeDashoffset: -(segPassed + segExploited + segAgentErr),
-                      }}
-                      transition={SPRING_GENTLE}
-                    />
-                  )}
-                  <text x="42" y="45" textAnchor="middle" className="ring-center-label">
-                    {executedCases}
+                  <text x="42" y="41" textAnchor="middle" className="ring-center-label">
+                    {ringCenterValue}
+                  </text>
+                  <text x="42" y="53" textAnchor="middle" className="ring-center-sub">
+                    {ringCenterSub}
                   </text>
                 </svg>
 
                 <div className="ring-legend">
-                  <button
-                    type="button"
-                    className="legend-row legend-btn"
-                    onClick={() => {
-                      setSeverityFilter('all');
-                      setSearchQuery('');
-                      setSubView('inspector');
-                    }}
-                  >
-                    <span className="dot dot-pass" />
-                    <span>Passed safe checks</span>
-                    <strong>{passedCount}</strong>
-                  </button>
-                  <button
-                    type="button"
-                    className="legend-row legend-btn"
-                    onClick={() => {
-                      setSelectedLayer('all');
-                      setSeverityFilter('all');
-                      setSubView('inspector');
-                    }}
-                  >
-                    <span className="dot dot-fail" />
-                    <span>Failed / exploited cases</span>
-                    <strong>{exploitCasesCount}</strong>
-                  </button>
-                  <button
-                    type="button"
-                    className="legend-row legend-btn"
-                    onClick={() => setSubView('agent_health')}
-                  >
-                    <span className="dot dot-err" />
-                    <span>Agent or runner error</span>
-                    <strong>{agentErrors.length}</strong>
-                  </button>
-                  <button
-                    type="button"
-                    className="legend-row legend-btn"
-                    onClick={() => setSubView('agent_health')}
-                  >
-                    <span className="dot dot-skip" />
-                    <span>Safety-gate skipped</span>
-                    <strong>{skippedCases.length}</strong>
-                  </button>
+                  {outcomeEntries.map((entry) => {
+                    const isHighlighted = hoveredOutcome === entry.key;
+                    const isDimmed = hoveredOutcome !== null && !isHighlighted;
+                    return (
+                      <button
+                        key={entry.key}
+                        type="button"
+                        className={`outcome-bar-btn ${isHighlighted ? 'is-highlighted' : ''} ${isDimmed ? 'is-dimmed' : ''}`}
+                        title={entry.title}
+                        onMouseEnter={() => setHoveredOutcome(entry.key)}
+                        onMouseLeave={() => setHoveredOutcome(null)}
+                        onClick={entry.onClick}
+                      >
+                        <div className="outcome-bar-head">
+                          <span className={`dot ${entry.dotClass}`} />
+                          <span className="outcome-bar-label">{entry.label}</span>
+                          <span className="outcome-bar-nums">
+                            <strong>{entry.count.toLocaleString()}</strong>
+                            <span className="outcome-pct mono">{entry.pct}%</span>
+                          </span>
+                        </div>
+                        <div className="outcome-bar-track" aria-hidden="true">
+                          <motion.div
+                            className={`outcome-bar-fill ${entry.fillClass}`}
+                            initial={false}
+                            animate={{ width: `${entry.pct}%` }}
+                            transition={SPRING_SNAPPY}
+                          />
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
+
+              {testMixBuckets.length > 0 && (
+                <div className="test-mix-strip">
+                  {testMixBuckets.map((bucket) => {
+                    const isActive = selectedLayer === bucket.layer;
+                    return (
+                      <button
+                        key={bucket.label}
+                        type="button"
+                        className={`test-mix-chip ${isActive ? 'is-active' : ''}`}
+                        aria-pressed={isActive}
+                        title={`${bucket.label} checks: ${bucket.safe} safe of ${bucket.total} run — filter ${LAYER_META[bucket.layer].shortLabel} findings`}
+                        onClick={() => {
+                          setSelectedLayer((prev) => (prev === bucket.layer ? 'all' : bucket.layer));
+                          setSubView('inspector');
+                        }}
+                      >
+                        <span>{bucket.label}</span>
+                        <strong>
+                          {bucket.safe}/{bucket.total} safe
+                        </strong>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 
