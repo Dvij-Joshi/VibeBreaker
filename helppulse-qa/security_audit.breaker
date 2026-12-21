@@ -8,6 +8,15 @@ tech_stack:
   auth: "HMAC-SHA256 JWT (Cookie hp_session + Authorization Bearer)"
   storage: "Atomic JSON file state + 14-slot pooled query executor"
 
+external_integrations:
+  - name: "Groq AI Copilot"
+    provider: "groq"
+    settings_route: "PATCH /api/admin/settings"
+    key_field: "groqApiKey"
+    status_route: "GET /api/admin/settings"
+    status_field: "groqConfigured"
+    role: "admin"
+
 roles:
   - name: "viewer"
     privilege_level: 1
