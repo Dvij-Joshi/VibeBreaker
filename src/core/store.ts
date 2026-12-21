@@ -14,7 +14,7 @@ import {
 } from '../shared/types.js';
 import { classifyFindingDomain } from './agents.js';
 import { splitCaseOutcomes } from '../shared/caseOutcomes.js';
-import { AGENT_ROLES, createDefaultGatewayConfig, ensureGatewayConfig } from '../shared/gateway.js';
+import { AGENT_ROLES, aggregateGatewayAnalytics, createDefaultGatewayConfig, ensureGatewayConfig } from '../shared/gateway.js';
 import { redactString, redactValue } from './safety.js';
 
 function emptyAgentConfig(): AgentLLMConfig {
@@ -420,6 +420,20 @@ export class DataStore {
           lines.push(``);
         }
       }
+    }
+
+    if ((run.gatewayUsage?.length ?? 0) > 0) {
+      const usageSummary = aggregateGatewayAnalytics(redactValue(run.gatewayUsage!));
+      lines.push(
+        `## LLM Token Usage`,
+        `- **Total Tokens**: ${usageSummary.totalTokens.toLocaleString()} (Prompt: ${usageSummary.promptTokens.toLocaleString()}, Output: ${usageSummary.completionTokens.toLocaleString()}${usageSummary.reasoningTokens > 0 ? `, Reasoning: ${usageSummary.reasoningTokens.toLocaleString()}` : ''})`,
+        `- **Calls & Routing**: ${usageSummary.totalCalls} calls (${usageSummary.okCalls} OK · ${usageSummary.failoverRescues} fallback rescues · ${usageSummary.rateLimitHits} rate limits · Avg ${usageSummary.avgLatencyMs}ms / P95 ${usageSummary.p95LatencyMs}ms)`,
+        ...usageSummary.byRole.map(
+          (r) =>
+            `  - \`${r.virtualKey}\` (${r.role}): ${r.totalTokens.toLocaleString()} tok (${r.tokenSharePct}%) across ${r.calls} call(s)`
+        ),
+        ``
+      );
     }
 
     if (safeReport.priorRunComparison) {

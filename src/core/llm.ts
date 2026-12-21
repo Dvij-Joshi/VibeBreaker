@@ -72,6 +72,7 @@ class HttpProviderError extends Error {
 export interface LLMClient {
   observeRequests?(signal: AbortSignal, listener: RequestObserver): void;
   bindRunSettings?(signal: AbortSignal, settings: AppSettings, runId?: string): void;
+  getUsageHistory?(): GatewayUsageEvent[];
   getPromptTokenBudget?(config: AgentLLMConfig, role?: AgentRole, signal?: AbortSignal): Promise<number | undefined>;
   complete(
     role: AgentRole,

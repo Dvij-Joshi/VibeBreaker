@@ -12,6 +12,7 @@ import {
   AgentLLMConfig,
   AppSettings,
   AttackSurfaceRole,
+  GatewayUsageEvent,
   LighthousePreset,
   MonitorEvent,
   RoleCredentialInput,
@@ -313,6 +314,7 @@ export function App() {
     localStorage.getItem('activeProjectId')
   );
   const [runs, setRuns] = useState<RunRecord[]>([]);
+  const [gatewayUsageEvents, setGatewayUsageEvents] = useState<GatewayUsageEvent[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [monitorCleared, setMonitorCleared] = useState(false);
   const [monitorRun, setMonitorRun] = useState<{
@@ -408,12 +410,18 @@ export function App() {
     setLoadDurationSec(proj.defaultLoadDurationSec ?? 3);
   };
 
+  const refreshGatewayUsage = () => {
+    if (!api) return;
+    void api.getGatewayUsage().then(setGatewayUsageEvents).catch(() => {});
+  };
+
   const refreshData = async (focusRunId?: string) => {
     if (!api) return;
-    const [loadedSettings, loadedRuns, loadedProjects] = await Promise.all([
+    const [loadedSettings, loadedRuns, loadedProjects, loadedUsage] = await Promise.all([
       api.getSettings(),
       api.listRuns(),
       api.listProjects(),
+      api.getGatewayUsage().catch(() => [] as GatewayUsageEvent[]),
     ]);
     setSettings(loadedSettings);
     setDryRunOverride(loadedSettings.safety.dryRun);
@@ -421,6 +429,7 @@ export function App() {
     setBrowserInternals(loadedSettings.safety.browserInternalsOptIn);
     setRuns(loadedRuns);
     setProjects(loadedProjects);
+    setGatewayUsageEvents(loadedUsage);
     if (loadedProjects.length > 0 && projects.length === 0) {
       applyProjectToRunner(loadedProjects.find((p) => p.id === activeProjectId) ?? loadedProjects[0]);
     }
@@ -3406,6 +3415,9 @@ export function App() {
                   projectRuns={projectRuns}
                   reportRun={reportRun}
                   running={running}
+                  gatewayPool={settings?.gateway?.pool ?? []}
+                  gatewayUsage={gatewayUsageEvents}
+                  onRefreshUsage={refreshGatewayUsage}
                   formatRunName={formatRunName}
                   onSelectRun={(runId) => setSelectedRunId(runId)}
                   onConfigure={() => setTab('run')}

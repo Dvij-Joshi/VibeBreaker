@@ -622,6 +622,7 @@ export interface RunRecord {
   faultEvents: ChaosFaultEvent[];
   lighthouseReport?: LighthouseAuditReport;
   simulationReport?: SimulationReport;
+  gatewayUsage?: GatewayUsageEvent[];
   report?: FinalReport;
 }
 
@@ -716,6 +717,12 @@ export interface ExecutorContext {
   authSession?: AuthSessionContext;
   adminSession?: AuthSessionContext;
   roleSessions?: Record<string, AuthSessionContext>;
+  browserLogin?: {
+    roleName?: string;
+    identifier: string;
+    password: string;
+    loginRoute?: string;
+  };
   sampleValues?: Record<string, string>;
 }
 

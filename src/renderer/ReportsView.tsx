@@ -1,11 +1,13 @@
 import { motion } from 'motion/react';
 import { LatencyCharts, LighthouseResults } from './ReportCharts';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
   ExecutionResult,
   Finding,
   FindingDomain,
   FindingSeverity,
+  GatewayPoolEntry,
+  GatewayUsageEvent,
   RunRecord,
   TestCase,
 } from '../shared/types';
@@ -30,6 +32,7 @@ import {
   SPRING_SNAPPY,
   Tooltip,
 } from './MotionPrimitives';
+import { GatewayAnalyticsPanel } from './GatewayAnalyticsPanel';
 import { SimulationReportPanel } from './SimulationReportPanel';
 import { SeverityTrendChart } from './VisxCharts';
 
@@ -37,6 +40,9 @@ interface Props {
   projectRuns: RunRecord[];
   reportRun: RunRecord | null;
   running: boolean;
+  gatewayPool?: GatewayPoolEntry[];
+  gatewayUsage?: GatewayUsageEvent[];
+  onRefreshUsage?: () => void;
   formatRunName: (run: RunRecord) => string;
   onSelectRun: (runId: string) => void;
   onConfigure: () => void;
@@ -47,7 +53,7 @@ interface Props {
 }
 
 type LayerFilter = 'all' | FindingDomain;
-type ReportSubView = 'inspector' | 'exploits' | 'agent_health';
+type ReportSubView = 'inspector' | 'exploits' | 'agent_health' | 'token_usage';
 type OutcomeKey = 'passed' | 'failed' | 'errors' | 'skipped';
 
 const TEST_MIX_SPEC: Record<TestCase['type'], { label: string; layer: FindingDomain }> = {
@@ -78,6 +84,7 @@ const SUBVIEW_ORDER: Record<ReportSubView, number> = {
   inspector: 0,
   exploits: 1,
   agent_health: 2,
+  token_usage: 3,
 };
 
 const LAYER_ORDER: FindingDomain[] = ['backend', 'browser', 'frontend', 'resilience', 'manifest'];
@@ -187,6 +194,9 @@ export function ReportsView({
   projectRuns,
   reportRun,
   running,
+  gatewayPool,
+  gatewayUsage,
+  onRefreshUsage,
   formatRunName,
   onSelectRun,
   onConfigure,
@@ -211,8 +221,30 @@ export function ReportsView({
   const [severityFilter, setSeverityFilter] = useState<'all' | 'high_crit' | FindingSeverity>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [hoveredOutcome, setHoveredOutcome] = useState<OutcomeKey | null>(null);
+  const subViewBarRef = useRef<HTMLDivElement>(null);
 
   const report = reportRun?.report;
+
+  const runUsageEvents = useMemo(() => {
+    if (!reportRun) return [] as GatewayUsageEvent[];
+    const byId = new Map<string, GatewayUsageEvent>();
+    for (const ev of gatewayUsage ?? []) {
+      if (ev.runId === reportRun.id) byId.set(ev.id, ev);
+    }
+    for (const ev of reportRun.gatewayUsage ?? []) {
+      byId.set(ev.id, ev);
+    }
+    return [...byId.values()].sort(
+      (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
+    );
+  }, [reportRun, gatewayUsage]);
+
+  const runTotalTokens = useMemo(
+    () => runUsageEvents.reduce((sum, ev) => sum + ev.totalTokens, 0),
+    [runUsageEvents]
+  );
+  const compactRunTokens =
+    runTotalTokens >= 1000 ? `${(runTotalTokens / 1000).toFixed(1)}k` : runTotalTokens.toLocaleString();
 
   const tcById = useMemo(() => {
     const map = new Map<string, TestCase>();
@@ -485,6 +517,25 @@ export function ReportsView({
 
           {reportRun && (
             <>
+              <button
+                type="button"
+                className={subView === 'token_usage' ? 'primary-btn small' : 'ghost-btn small'}
+                aria-pressed={subView === 'token_usage'}
+                title="Monitor per-report LLM token usage and routing analytics"
+                onClick={() => {
+                  const next = subView === 'token_usage' ? 'inspector' : 'token_usage';
+                  setSubView(next);
+                  if (next === 'token_usage') {
+                    onRefreshUsage?.();
+                    requestAnimationFrame(() =>
+                      subViewBarRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                    );
+                  }
+                }}
+              >
+                <ZapIcon size={13} />
+                <span>{runTotalTokens > 0 ? `Tokens (${compactRunTokens})` : 'Token Usage'}</span>
+              </button>
               <Tooltip label="Hold to delete selected run">
                 <HoldConfirmButton
                   onConfirm={() => onDeleteRun(reportRun.id)}
@@ -954,7 +1005,7 @@ export function ReportsView({
             />
           )}
 
-          <div className="panel toolbar-bar">
+          <div ref={subViewBarRef} className="panel toolbar-bar">
             <div className="segmented-pills" role="tablist" aria-label="Filter findings by architecture layer">
               {(['all', ...LAYER_ORDER] as LayerFilter[]).map((layer) => {
                 const selected = selectedLayer === layer;
@@ -983,12 +1034,17 @@ export function ReportsView({
 
             <div className="segmented-pills" role="tablist" aria-label="Select report view">
               {[
-                { id: 'inspector' as const, label: 'Inspector', count: filteredFindings.length },
-                { id: 'exploits' as const, label: 'All Exploits', count: allAppFindings.length },
+                { id: 'inspector' as const, label: 'Inspector', countLabel: filteredFindings.length.toLocaleString() },
+                { id: 'exploits' as const, label: 'All Exploits', countLabel: allAppFindings.length.toLocaleString() },
                 {
                   id: 'agent_health' as const,
                   label: 'Runner Health',
-                  count: agentErrors.length + skippedCases.length,
+                  countLabel: (agentErrors.length + skippedCases.length).toLocaleString(),
+                },
+                {
+                  id: 'token_usage' as const,
+                  label: 'Token Usage',
+                  countLabel: runUsageEvents.length > 0 ? compactRunTokens : '0',
                 },
               ].map((tab) => {
                 const selected = subView === tab.id;
@@ -999,14 +1055,17 @@ export function ReportsView({
                     role="tab"
                     aria-selected={selected}
                     className={`seg-btn has-indicator ${selected ? 'is-selected' : ''}`}
-                    onClick={() => setSubView(tab.id)}
+                    onClick={() => {
+                      setSubView(tab.id);
+                      if (tab.id === 'token_usage') onRefreshUsage?.();
+                    }}
                   >
                     {selected && (
                       <motion.span layoutId="reportSubViewPill" className="seg-indicator" transition={SPRING_SNAPPY} />
                     )}
                     <span className="seg-text">
                       <span>{tab.label}</span>
-                      <span className="seg-count">{tab.count.toLocaleString()}</span>
+                      <span className="seg-count">{tab.countLabel}</span>
                     </span>
                   </button>
                 );
@@ -1254,7 +1313,7 @@ export function ReportsView({
                   });
                 })()}
               </div>
-            ) : (
+            ) : subView === 'agent_health' ? (
               <div className="health-grid">
                 <div className="panel">
                   <div className="panel-head">
@@ -1318,6 +1377,15 @@ export function ReportsView({
                   )}
                 </div>
               </div>
+            ) : (
+              <GatewayAnalyticsPanel
+                usage={runUsageEvents}
+                pool={gatewayPool ?? []}
+                healthMap={{}}
+                scopedRunId={reportRun.id}
+                scopedRunLabel={formatRunName(reportRun)}
+                onRefresh={() => onRefreshUsage?.()}
+              />
             )}
           </PanelSwitch>
         </>

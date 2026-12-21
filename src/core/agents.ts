@@ -1258,7 +1258,12 @@ export function reconcileManifest(
         evidenceKeys: liveProbe?.evidenceKeys?.length ? [liveProbe.evidenceKeys[0]] : [],
         timestamp: now,
       });
-    } else if (!claimsAuth && [...parsed.authUnprotectedPaths].some(p => routesMatch(p, match.path)) && match.observedRequiresAuth === true) {
+    } else if (
+      !claimsAuth &&
+      [...parsed.authUnprotectedPaths].some((p) => routesMatch(p, match.path)) &&
+      match.observedRequiresAuth === true &&
+      !/\/(?:login|signin|sign-in|register|signup|auth\/session|auth\/token)$/i.test(match.path)
+    ) {
       match.provenance = 'contradiction';
       match.contradictionNote = 'Live route enforces auth (401/403) while manifest lists no auth middleware.';
       contradictions.push({
@@ -1573,8 +1578,8 @@ Return strict JSON: {"testCases":[{
           : 'api_security';
     const rawPath =
       typeof raw.params?.path === 'string' && raw.params.path.trim()
-        ? raw.params.path
-        : targetStr.split(/\s+/).pop() || '/';
+        ? raw.params.path.trim()
+        : targetStr.match(/(\/[^\s,)]*)/)?.[1] || '/';
     const rawMethod = String(
       raw.params?.method ?? (targetStr.includes(' ') ? targetStr.split(/\s+/)[0] : 'GET')
     ).toUpperCase();
@@ -1616,6 +1621,7 @@ Return strict JSON: {"testCases":[{
       steps: Array.isArray(raw.steps) && raw.steps.length ? raw.steps : ['Execute probe and assert safe response'],
       params: {
         ...raw.params,
+        ...(normalizedType !== 'chaos' ? { method: rawMethod, path: rawPath } : {}),
         ...(bodyFields?.length ? { bodyFields } : {}),
         ...(sampleBody ? { sampleBody } : {}),
       },
@@ -1678,12 +1684,15 @@ Return strict JSON: {"testCases":[{
 
   // Ensure manifest-declared routes missed by live HTML/JS crawlers still get probed cleanly
   for (const mr of manifestOnlyRoutes) {
-    const isCovered = cases.some(
-      (c) =>
-        c.type === 'api_security' &&
-        (c.params?.path ? routesMatch(c.params.path, mr.path) : c.target.includes(mr.path)) &&
-        (!c.params?.method || c.params.method.toUpperCase() === mr.method)
-    );
+    const isCovered = cases.some((c) => {
+      if (c.type !== 'api_security') return false;
+      const cPath = c.params?.path ?? c.target.match(/(\/[^\s,)]*)/)?.[1];
+      return Boolean(
+        cPath &&
+          routesMatch(cPath, mr.path) &&
+          (!c.params?.method || c.params.method.toUpperCase() === mr.method)
+      );
+    });
     const shouldProbeManifestRoute =
       mr.path.startsWith('/api') ||
       mr.bodyFields.length > 0 ||
@@ -2567,7 +2576,7 @@ const DETERMINISTIC_FINDING_RULES: Array<{
       remediation: 'Validate positive numeric bounds server-side, compute totals/discounts on the backend, and whitelist mutable fields to block role/balance escalation.',
     },
     {
-      pattern: /concurrent race-condition|parallel .* requests succeeded/i,
+      pattern: /concurrent (?:race-condition|quota\/credit race)|parallel .* requests succeeded/i,
       title: (t) => `Concurrent race-condition / missing idempotency lock on ${t}`,
       severity: 'high',
       category: 'security',
@@ -2644,7 +2653,7 @@ const DETERMINISTIC_FINDING_RULES: Array<{
       remediation: 'Render URL hash and query banner text using textContent rather than innerHTML.',
     },
     {
-      pattern: /missing httponly|localstorage.*token|role cookie|discountpercent|client-controlled/i,
+      pattern: /missing httponly|(?:localstorage|sessionstorage|browser storage).*(?:token|jwt)|(?:token|jwt).*browser storage|role cookie|discountpercent|client-controlled/i,
       title: (t) => `Client-trusted token, storage, or price tampering on ${t}`,
       severity: 'high',
       category: 'auth',

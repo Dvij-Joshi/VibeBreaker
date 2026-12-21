@@ -31,7 +31,9 @@ interface Props {
   pool: GatewayPoolEntry[];
   healthMap: Record<string, GatewayEntryHealth>;
   onRefresh: () => void;
-  onClearUsage: () => Promise<void>;
+  onClearUsage?: () => Promise<void>;
+  scopedRunId?: string;
+  scopedRunLabel?: string;
 }
 
 function triggerDownload(filename: string, content: string, mime: string) {
@@ -60,6 +62,8 @@ export function GatewayAnalyticsPanel({
   healthMap,
   onRefresh,
   onClearUsage,
+  scopedRunId,
+  scopedRunLabel,
 }: Props) {
   const [windowFilter, setWindowFilter] = useState<TimeWindow>('all');
   const [roleFilter, setRoleFilter] = useState<string>('all');
@@ -78,11 +82,11 @@ export function GatewayAnalyticsPanel({
   const filtered = useMemo(() => {
     const now = Date.now();
     const cutoff =
-      windowFilter === '1h'
-        ? now - 3_600_000
-        : windowFilter === '24h'
-          ? now - 86_400_000
-          : 0;
+      scopedRunId || windowFilter === 'all'
+        ? 0
+        : windowFilter === '1h'
+          ? now - 3_600_000
+          : now - 86_400_000;
     return usage.filter((ev) => {
       if (cutoff && Date.parse(ev.timestamp) < cutoff) return false;
       if (roleFilter !== 'all' && ev.role !== (roleFilter as AgentRole)) return false;
@@ -92,7 +96,7 @@ export function GatewayAnalyticsPanel({
       }
       return true;
     });
-  }, [usage, windowFilter, roleFilter, endpointFilter]);
+  }, [usage, scopedRunId, windowFilter, roleFilter, endpointFilter]);
 
   const summary = useMemo(() => aggregateGatewayAnalytics(filtered), [filtered]);
   const recentChrono = useMemo(() => filtered.slice(-40), [filtered]);
@@ -165,6 +169,7 @@ export function GatewayAnalyticsPanel({
   );
 
   const handleClear = async () => {
+    if (!onClearUsage) return;
     setClearing(true);
     try {
       await onClearUsage();
@@ -178,30 +183,36 @@ export function GatewayAnalyticsPanel({
       {/* Filters & Export Bar */}
       <div className="panel toolbar-bar">
         <div className="row wrap gap-xs">
-          <div className="segmented-pills" role="group" aria-label="Time window filter">
-            {(
-              [
-                { id: '1h', label: 'Last 1h' },
-                { id: '24h', label: 'Last 24h' },
-                { id: 'all', label: `All (${usage.length.toLocaleString()})` },
-              ] as const
-            ).map((opt) => {
-              const active = windowFilter === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  className={`seg-btn has-indicator ${active ? 'is-selected' : ''}`}
-                  onClick={() => setWindowFilter(opt.id)}
-                >
-                  {active && (
-                    <motion.span layoutId="gatewayRangePill" className="seg-indicator" transition={SPRING_SNAPPY} />
-                  )}
-                  <span className="seg-text">{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          {scopedRunId ? (
+            <span className="pill pill-accent mono" title={`Filtered to ${scopedRunId}`}>
+              Run scope · {scopedRunLabel || scopedRunId} ({usage.length.toLocaleString()} calls)
+            </span>
+          ) : (
+            <div className="segmented-pills" role="group" aria-label="Time window filter">
+              {(
+                [
+                  { id: '1h', label: 'Last 1h' },
+                  { id: '24h', label: 'Last 24h' },
+                  { id: 'all', label: `All (${usage.length.toLocaleString()})` },
+                ] as const
+              ).map((opt) => {
+                const active = windowFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`seg-btn has-indicator ${active ? 'is-selected' : ''}`}
+                    onClick={() => setWindowFilter(opt.id)}
+                  >
+                    {active && (
+                      <motion.span layoutId="gatewayRangePill" className="seg-indicator" transition={SPRING_SNAPPY} />
+                    )}
+                    <span className="seg-text">{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <select
             aria-label="Filter by agent virtual key"
@@ -244,7 +255,7 @@ export function GatewayAnalyticsPanel({
             disabled={filtered.length === 0}
             onClick={() =>
               triggerDownload(
-                `vibebreaker-gateway-usage-${Date.now()}.csv`,
+                `vibebreaker-${scopedRunId || 'gateway'}-usage-${Date.now()}.csv`,
                 formatGatewayUsageCsv(filtered),
                 'text/csv'
               )
@@ -259,7 +270,7 @@ export function GatewayAnalyticsPanel({
             disabled={filtered.length === 0}
             onClick={() =>
               triggerDownload(
-                `vibebreaker-gateway-usage-${Date.now()}.json`,
+                `vibebreaker-${scopedRunId || 'gateway'}-usage-${Date.now()}.json`,
                 JSON.stringify({ summary, events: filtered }, null, 2),
                 'application/json'
               )
@@ -268,16 +279,18 @@ export function GatewayAnalyticsPanel({
             <DownloadIcon size={13} />
             <span>JSON</span>
           </button>
-          <Tooltip label="Hold to clear usage log">
-            <HoldConfirmButton
-              className="ghost-btn small danger-text"
-              disabled={usage.length === 0 || clearing}
-              onConfirm={() => void handleClear()}
-              label={clearing ? 'Clearing...' : 'Clear Log'}
-              holdingLabel="Hold…"
-              icon={<TrashIcon size={13} />}
-            />
-          </Tooltip>
+          {!scopedRunId && onClearUsage && (
+            <Tooltip label="Hold to clear usage log">
+              <HoldConfirmButton
+                className="ghost-btn small danger-text"
+                disabled={usage.length === 0 || clearing}
+                onConfirm={() => void handleClear()}
+                label={clearing ? 'Clearing...' : 'Clear Log'}
+                holdingLabel="Hold…"
+                icon={<TrashIcon size={13} />}
+              />
+            </Tooltip>
+          )}
         </div>
       </div>
 

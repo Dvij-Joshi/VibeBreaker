@@ -422,6 +422,21 @@ export class RunOrchestrator {
       if (sessionCtx.adminSession) ctx.adminSession = sessionCtx.adminSession;
       if (Object.keys(sessionCtx.roleSessions).length > 0) ctx.roleSessions = sessionCtx.roleSessions;
       ctx.sampleValues = sessionCtx.sampleValues;
+      const validRoleCreds = [...(options.roleCredentials ?? [])]
+        .filter((rc) => rc.identifier?.trim() && rc.password)
+        .sort((a, b) => (a.privilegeLevel ?? 0) - (b.privilegeLevel ?? 0));
+      const browserCred =
+        validRoleCreds.find(
+          (rc) => sessionCtx.authSession?.roleName && rc.roleName.toLowerCase() === sessionCtx.authSession.roleName.toLowerCase()
+        ) ?? validRoleCreds[0];
+      if (browserCred) {
+        ctx.browserLogin = {
+          roleName: browserCred.roleName,
+          identifier: browserCred.identifier.trim(),
+          password: browserCred.password,
+          ...(browserCred.loginRoute ? { loginRoute: browserCred.loginRoute } : {}),
+        };
+      }
 
       // 3. Concurrent multi-agent execution: API worker pool + Browser Agent + Chaos Executor run in parallel
       const execAndPersist = async (tc: TestCase): Promise<ExecutionResult> => {
@@ -753,6 +768,10 @@ export class RunOrchestrator {
       run.findings = [...run.report.rankedFindings, ...run.report.manifestContradictions];
       run.status = killSwitch.isKilled() ? 'aborted' : 'completed';
       run.endedAt = new Date().toISOString();
+      const capturedUsage = (this.llm.getUsageHistory?.() ?? []).filter((ev) => ev.runId === runId);
+      if (capturedUsage.length > 0) {
+        run.gatewayUsage = capturedUsage;
+      }
       emit({
         plane: 'system',
         actor: 'Orchestrator',
@@ -766,6 +785,10 @@ export class RunOrchestrator {
       run.status = isKill ? 'aborted' : 'failed';
       run.error = err instanceof Error ? err.message : String(err);
       run.endedAt = new Date().toISOString();
+      const capturedUsage = (this.llm.getUsageHistory?.() ?? []).filter((ev) => ev.runId === runId);
+      if (capturedUsage.length > 0) {
+        run.gatewayUsage = capturedUsage;
+      }
       for (const tc of run.testCases) {
         if (tc.status === 'queued' || tc.status === 'running') {
           tc.status = isKill ? 'aborted' : 'error';

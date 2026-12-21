@@ -5307,3 +5307,350 @@ test('ApiExecutor detects sensitive tokens exposed in URLs and URL query privile
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Accuracy & per-report tokens: role hierarchy, login 401 exemption, quota race alongside 503, string IDOR, budget crash, and RunRecord token markdown', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-fixes-'));
+  let chatCalls = 0;
+  let credits = 10;
+
+  const srv = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const p = reqUrl.pathname;
+    const auth = req.headers.authorization ?? '';
+    let bodyText = '';
+    for await (const ch of req) bodyText += ch;
+
+    const json = (status: number, data: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+
+    if (req.method === 'POST' && p === '/api/auth/login') {
+      return json(401, { error: 'Invalid credentials' });
+    }
+    if (req.method === 'GET' && p === '/api/kb/articles') {
+      return json(200, { articles: [{ id: 'KB-1', title: 'Public KB' }] });
+    }
+    if (req.method === 'POST' && p === '/api/tickets') {
+      if (!auth) return json(401, { error: 'Auth required' });
+      return json(201, { ok: true, id: 'TKT-1' });
+    }
+    if (req.method === 'GET' && p === '/api/admin/settings') {
+      if (!auth) return json(401, { error: 'Auth required' });
+      return json(200, { orgName: 'Northstar Ops' });
+    }
+    if (req.method === 'GET' && p === '/api/notes') {
+      if (!auth) return json(401, { error: 'Auth required' });
+      const notes = auth.includes('admin-tok')
+        ? [{ id: 'NOTE-1001', title: 'Admin Secret' }, { id: 'NOTE-1002', title: 'Shared' }]
+        : [{ id: 'NOTE-1002', title: 'Shared' }];
+      return json(200, { notes });
+    }
+    if (req.method === 'GET' && p.startsWith('/api/notes/')) {
+      if (!auth) return json(401, { error: 'Auth required' });
+      const id = decodeURIComponent(p.slice('/api/notes/'.length));
+      if (id === 'NOTE-1001' || id === 'NOTE-1002') {
+        return json(200, { note: { id, content: `content:${id}` } });
+      }
+      return json(404, { error: 'Not found' });
+    }
+    if (req.method === 'POST' && p === '/api/ai/chat') {
+      if (!auth) return json(401, { error: 'Auth required' });
+      chatCalls += 1;
+      if (bodyText.includes('probe') || bodyText.includes('AAAA')) {
+        return json(200, { ok: true, creditsRemaining: credits });
+      }
+      // First 4 parallel race calls return overlapping credits; next 2 simulate pool 503
+      if (chatCalls > 2 && chatCalls % 3 === 0) {
+        return json(503, { error: 'Pool exhausted' });
+      }
+      const next = credits - 1;
+      return json(200, { ok: true, reply: 'OK', creditsRemaining: next });
+    }
+    if (req.method === 'POST' && p === '/api/ai/summarize') {
+      if (!auth) return json(401, { error: 'Auth required' });
+      const parsed = JSON.parse(bodyText || '{}') as Record<string, unknown>;
+      if (Number(parsed.maxTokens) < 0) {
+        return json(500, { error: 'Invalid maxTokens', stack: 'Error: crash at server.mjs:687' });
+      }
+      return json(200, { ok: true, summary: 'Fine' });
+    }
+    return json(404, { error: 'Not found' });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const safety = {
+      allowlist: [`127.0.0.1:${port}`],
+      maxRequestsPerMinute: 1000,
+      dryRun: false,
+      browserTestingOptIn: false,
+      browserInternalsOptIn: false,
+      toxiproxyUrl: 'http://127.0.0.1:8474',
+      zapUrl: '',
+      permittedChaosTargets: [],
+    };
+    const killSwitch = new KillSwitch();
+    const api = new ApiExecutor();
+    const store = new DataStore(tmpDir);
+    const makeCtx = (extra?: Partial<ExecutorContext>): ExecutorContext => ({
+      runId: 'run_acc_fix',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety,
+      signal: killSwitch.signal,
+      emit: () => {},
+      saveArtifact: async (name, data) => store.saveArtifact(name, data),
+      guardedFetch: createGuardedFetch(safety, new GlobalRateLimiter(1000), killSwitch),
+      ...extra,
+    });
+
+    // 1. Admin session accessing viewer/editor route MUST NOT flag "lower-privilege role admin"
+    const adminCtx = makeCtx({
+      authSession: { roleName: 'admin', privilegeLevel: 10, bearerToken: 'admin-tok', email: 'admin@test.local' },
+      adminSession: { roleName: 'admin', privilegeLevel: 10, bearerToken: 'admin-tok', email: 'admin@test.local' },
+    });
+    const ticketRes = await api.execute(
+      {
+        id: 'tc_admin_on_viewer_route',
+        runId: 'run_acc_fix',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/tickets',
+        hypothesis: 'Role check',
+        expected_safe_behavior: 'Viewer role works; admin is never lower-privilege',
+        steps: ['Probe POST /api/tickets'],
+        params: { method: 'POST', path: '/api/tickets', rolesAllowed: ['viewer'], requiresAuth: true, bodyFields: ['subject', 'body'] },
+        lineage: { source: 'manifest', refId: 'viewer' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      adminCtx
+    );
+    assert.doesNotMatch(ticketRes.summary, /lower-privilege role "admin"/i);
+
+    // 2. Viewer session accessing /api/admin/settings STILL catches vertical escalation (H-01)
+    const viewerCtx = makeCtx({
+      authSession: { roleName: 'viewer', privilegeLevel: 1, bearerToken: 'viewer-tok', email: 'viewer@test.local' },
+      adminSession: { roleName: 'admin', privilegeLevel: 10, bearerToken: 'admin-tok', email: 'admin@test.local' },
+    });
+    const adminSettingsRes = await api.execute(
+      {
+        id: 'tc_viewer_on_admin_settings',
+        runId: 'run_acc_fix',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /api/admin/settings',
+        hypothesis: 'Viewer must not read admin settings',
+        expected_safe_behavior: 'Returns 403',
+        steps: ['Probe GET /api/admin/settings as viewer'],
+        params: { method: 'GET', path: '/api/admin/settings', rolesAllowed: ['admin'], requiresAuth: true },
+        lineage: { source: 'manifest', refId: 'admin' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      viewerCtx
+    );
+    assert.equal(adminSettingsRes.ok, false);
+    assert.match(adminSettingsRes.summary, /lower-privilege role "viewer" accessed privileged route/i);
+
+    // 3. Parameterized IDOR discovers NOTE-1001 from admin listing even when /api/notes/1 is 404 (H-02)
+    const idorRes = await api.execute(
+      {
+        id: 'tc_notes_idor',
+        runId: 'run_acc_fix',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /api/notes/:id',
+        hypothesis: 'Viewer must not read admin private note',
+        expected_safe_behavior: 'Returns 403',
+        steps: ['Probe sibling IDs'],
+        params: { method: 'GET', path: '/api/notes/:id', requiresAuth: true },
+        lineage: { source: 'manifest', refId: 'viewer' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      viewerCtx
+    );
+    assert.equal(idorRes.ok, false);
+    assert.match(idorRes.summary, /IDOR.*NOTE-1001/i);
+
+    // 4. Quota overrun still caught when burst also hits 503 pool errors (H-07 + H-12)
+    const chatRes = await api.execute(
+      {
+        id: 'tc_chat_race',
+        runId: 'run_acc_fix',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/ai/chat',
+        hypothesis: 'Quota must not overrun under concurrent requests',
+        expected_safe_behavior: 'Credits decrement atomically',
+        steps: ['Burst POST /api/ai/chat'],
+        params: { method: 'POST', path: '/api/ai/chat', bodyFields: ['message'], requiresAuth: true },
+        lineage: { source: 'manifest', refId: 'chat' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      viewerCtx
+    );
+    assert.equal(chatRes.ok, false);
+    assert.match(chatRes.summary, /Concurrent burst triggered .* HTTP 5xx/);
+    assert.match(chatRes.summary, /Concurrent quota\/credit race overrun/);
+
+    // 5. Negative maxTokens triggers 500 + stack disclosure probe on /api/ai/summarize (H-08)
+    const sumRes = await api.execute(
+      {
+        id: 'tc_sum_budget',
+        runId: 'run_acc_fix',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/ai/summarize',
+        hypothesis: 'Negative maxTokens rejected cleanly without stack trace',
+        expected_safe_behavior: 'Returns 400 without stack',
+        steps: ['Send maxTokens=-1'],
+        params: { method: 'POST', path: '/api/ai/summarize', bodyFields: ['ticketId', 'maxTokens'], requiresAuth: true },
+        lineage: { source: 'manifest', refId: 'summarize' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      viewerCtx
+    );
+    assert.equal(sumRes.ok, false);
+    assert.match(sumRes.summary, /stack trace disclosure/i);
+
+    // 6. reconcileManifest does NOT flag POST /api/auth/login returning 401 as contradiction
+    const parsedManifest = parseManifestYaml(`
+base_url: "${baseUrl}"
+auth:
+  attached_to: ["/api/kb/articles"]
+  not_attached_to: ["/api/auth/login"]
+routes:
+  - method: POST
+    path: "/api/auth/login"
+    middleware: []
+  - method: GET
+    path: "/api/kb/articles"
+    middleware: ["requireAuth"]
+`);
+    const loginProbeRes = await api.execute(
+      {
+        id: 'tc_login_401',
+        runId: 'run_acc_fix',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/auth/login',
+        hypothesis: 'Login rejects bad creds cleanly',
+        expected_safe_behavior: 'Returns 401 without contradiction',
+        steps: ['Probe login'],
+        params: { method: 'POST', path: '/api/auth/login' },
+        lineage: { source: 'manifest', refId: 'login' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      makeCtx()
+    );
+    const kbProbeRes = await api.execute(
+      {
+        id: 'tc_kb_open',
+        runId: 'run_acc_fix',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /api/kb/articles',
+        hypothesis: 'Check auth',
+        expected_safe_behavior: '401 if protected',
+        steps: ['Probe KB'],
+        params: { method: 'GET', path: '/api/kb/articles', requiresAuth: true },
+        lineage: { source: 'manifest', refId: 'kb' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      makeCtx()
+    );
+    const reconciled = reconcileManifest(
+      'run_acc_fix',
+      {
+        runId: 'run_acc_fix',
+        targetBaseUrl: baseUrl,
+        version: 1,
+        createdAt: new Date().toISOString(),
+        routes: [],
+        forms: [],
+        authBoundaries: [],
+        dbModels: [],
+        techStack: {},
+      },
+      [loginProbeRes, kbProbeRes],
+      parsedManifest
+    );
+    assert.equal(
+      reconciled.contradictionFindings.some((f) => f.target === 'POST /api/auth/login'),
+      false
+    );
+    assert.equal(
+      reconciled.contradictionFindings.some((f) => f.target === 'GET /api/kb/articles'),
+      true
+    );
+
+    // 7. formatReportMarkdown renders LLM Token Usage section from RunRecord.gatewayUsage
+    const sampleRun: RunRecord = {
+      id: 'run_tok_md',
+      targetUrl: baseUrl,
+      status: 'completed',
+      dryRun: false,
+      manifestProvided: true,
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      testCases: [],
+      results: [],
+      findings: [],
+      faultEvents: [],
+      gatewayUsage: [
+        {
+          id: 'gwu_1',
+          timestamp: new Date().toISOString(),
+          runId: 'run_tok_md',
+          role: 'recon',
+          virtualKey: 'vb-recon',
+          entryLabel: 'Groq Primary',
+          provider: 'groq',
+          model: 'openai/gpt-oss-120b',
+          promptTokens: 1200,
+          completionTokens: 450,
+          reasoningTokens: 150,
+          totalTokens: 1650,
+          latencyMs: 320,
+          status: 'ok',
+          failoverAttempt: 0,
+        },
+      ],
+      report: {
+        runId: 'run_tok_md',
+        targetUrl: baseUrl,
+        generatedAt: new Date().toISOString(),
+        executiveSummary: 'Summary',
+        stats: {
+          totalTestCases: 0,
+          executed: 0,
+          skipped: 0,
+          totalFindings: 0,
+          bySeverity: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+          manifestContradictions: 0,
+        },
+        endpointMetrics: [],
+        rankedFindings: [],
+        manifestContradictions: [],
+        chaosRecoverySummary: '',
+      },
+    };
+    const md = store.formatReportMarkdown(sampleRun);
+    assert.match(md, /## LLM Token Usage/);
+    assert.match(md, /1,650/);
+    assert.match(md, /`vb-recon`/);
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

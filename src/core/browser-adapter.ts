@@ -257,6 +257,18 @@ export function createDockerBrowserAdapter(
             relayMode,
             interactive,
             testCase: tc,
+            ...(ctx.authSession
+              ? {
+                  authSession: {
+                    roleName: ctx.authSession.roleName,
+                    email: ctx.authSession.email,
+                    bearerToken: ctx.authSession.bearerToken,
+                    cookieHeader: ctx.authSession.cookieHeader,
+                    loginPath: ctx.authSession.loginPath,
+                  },
+                }
+              : {}),
+            ...(ctx.browserLogin ? { loginCreds: ctx.browserLogin } : {}),
           }),
           signal: ctx.signal,
         });
