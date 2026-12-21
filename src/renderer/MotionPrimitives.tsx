@@ -1,5 +1,12 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import {
+  AnimatePresence,
+  motion,
+  useMotionValue,
+  useMotionValueEvent,
+  useReducedMotion,
+  useSpring,
+} from 'motion/react';
 
 export const SPRING_QUICK = {
   type: 'spring' as const,
@@ -152,6 +159,50 @@ export function CollapsibleSection({
 /** Renders functional numeric metrics without per-frame React state re-renders. */
 export function AnimatedNumber({ value }: { value: number }) {
   return <>{Number.isFinite(value) ? value.toLocaleString() : '—'}</>;
+}
+
+/** Smoothly rolls numeric values via DOM textContent without per-frame React re-renders. */
+export function SpringNumber({
+  value,
+  compact = false,
+}: {
+  value: number;
+  compact?: boolean;
+}) {
+  const prefersReduced = useReducedMotion();
+  const ref = useRef<HTMLSpanElement>(null);
+  const motionVal = useMotionValue(Number.isFinite(value) ? value : 0);
+  const springVal = useSpring(motionVal, { stiffness: 260, damping: 28, mass: 0.8 });
+
+  const format = (v: number) => {
+    const n = Math.max(0, Math.round(v));
+    if (compact && n >= 1000) {
+      return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
+    }
+    return n.toLocaleString();
+  };
+
+  useEffect(() => {
+    if (!Number.isFinite(value)) return;
+    if (prefersReduced) {
+      motionVal.jump(value);
+      if (ref.current) ref.current.textContent = format(value);
+      return;
+    }
+    motionVal.set(value);
+  }, [value, prefersReduced, motionVal, compact]);
+
+  useMotionValueEvent(springVal, 'change', (latest) => {
+    if (ref.current) {
+      ref.current.textContent = format(latest);
+    }
+  });
+
+  return (
+    <span ref={ref} style={{ fontVariantNumeric: 'tabular-nums' }}>
+      {Number.isFinite(value) ? format(value) : '—'}
+    </span>
+  );
 }
 
 /** Stacked label grid that prevents button width shifts when text swaps between idle and active states. */

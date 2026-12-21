@@ -7,6 +7,7 @@ import {
   parseManifestProjectMetaFromYaml,
   parseManifestRolesFromYaml,
 } from '../shared/manifestRoles';
+import { estimateAuditTokenUsage } from '../shared/tokenEstimate';
 import {
   AppSettings,
   AttackSurfaceRole,
@@ -37,6 +38,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CopyIcon,
+  CpuIcon,
   FileCodeIcon,
   HomeIcon,
   LayersIcon,
@@ -62,6 +64,7 @@ import {
   PageTransition,
   PanelSwitch,
   SPRING_SNAPPY,
+  SpringNumber,
   SwapButtonLabel,
   Tooltip,
 } from './MotionPrimitives';
@@ -275,6 +278,9 @@ export function App() {
   const [simulationPreset, setSimulationPreset] = useState<SimulationPreset>('smoke_mix');
   const [simulationContainer, setSimulationContainer] = useState('');
   const [requireApproval, setRequireApproval] = useState(true);
+  const [showTokenEstimate, setShowTokenEstimate] = useState<boolean>(
+    () => localStorage.getItem('runnerTokenEstimate') !== 'false'
+  );
   const [queueFilter, setQueueFilter] = useState<'all' | TestCaseType>('all');
   const [runnerExploreTab, setRunnerExploreTab] = useState<RunnerExploreTab>('surface');
   const [activeRunnerStep, setActiveRunnerStep] = useState<RunnerStepId>('configure');
@@ -1124,6 +1130,47 @@ export function App() {
     };
   }, [manifestYaml]);
 
+  const activeServiceKeyCount = useMemo(
+    () => Object.values(serviceKeysById).filter((s) => Boolean(s?.apiKey?.trim())).length,
+    [serviceKeysById]
+  );
+
+  const tokenEstimate = useMemo(
+    () =>
+      estimateAuditTokenUsage({
+        dryRun: dryRunOverride,
+        skipLoad,
+        browserTesting,
+        browserInternals,
+        browserDecisionReady,
+        requireApproval,
+        runLighthouse,
+        runSimulation,
+        simulationPreset,
+        manifestStats,
+        roleCount: configuredRoleCount,
+        serviceKeyCount: activeServiceKeyCount,
+        settings,
+        projectRuns,
+      }),
+    [
+      dryRunOverride,
+      skipLoad,
+      browserTesting,
+      browserInternals,
+      browserDecisionReady,
+      requireApproval,
+      runLighthouse,
+      runSimulation,
+      simulationPreset,
+      manifestStats,
+      configuredRoleCount,
+      activeServiceKeyCount,
+      settings,
+      projectRuns,
+    ]
+  );
+
   const runnerReadyState = dryRunOverride || !runnerTargetHost || runnerHostAllowlisted;
 
   const navItems: Array<{ id: Tab; label: string; badge?: number }> = [
@@ -1702,6 +1749,34 @@ export function App() {
                               </span>
                               <span className="check-module-desc">
                                 Simulate users on different connections with Locust and Toxiproxy.
+                              </span>
+                            </span>
+                          </label>
+
+                          <label className={`check-module-card check-module-full ${showTokenEstimate ? 'is-on' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="check-input-sr"
+                              checked={showTokenEstimate}
+                              onChange={(e) => {
+                                const next = e.target.checked;
+                                setActiveRunnerStep('checks');
+                                setShowTokenEstimate(next);
+                                localStorage.setItem('runnerTokenEstimate', String(next));
+                              }}
+                            />
+                            <span className="check-box-ui" aria-hidden="true">
+                              {showTokenEstimate && <CheckIcon size={12} />}
+                            </span>
+                            <span className="check-module-body">
+                              <span className="check-module-title-row">
+                                <span className="check-module-title">
+                                  Estimate token usage
+                                </span>
+                                <span className="pill">Live Preview</span>
+                              </span>
+                              <span className="check-module-desc">
+                                Estimate approximate LLM tokens and request count in Run summary as you select options.
                               </span>
                             </span>
                           </label>
@@ -2363,6 +2438,93 @@ export function App() {
                             </div>
                           </div>
                         </div>
+
+                        <CollapsibleSection open={showTokenEstimate}>
+                          <div className="summary-divider" style={{ marginTop: 12, marginBottom: 12 }} />
+                          <div className="summary-metric-row">
+                            <span className="summary-metric-icon" aria-hidden="true">
+                              <CpuIcon size={15} />
+                            </span>
+                            <div className="summary-metric-body">
+                              <div className="summary-metric-head">
+                                <span className="summary-metric-label">Est. token usage</span>
+                                <span className="pill pill-accent">
+                                  ~
+                                  {tokenEstimate.minRequests === tokenEstimate.maxRequests ? (
+                                    <SpringNumber value={tokenEstimate.minRequests} />
+                                  ) : (
+                                    <>
+                                      <SpringNumber value={tokenEstimate.minRequests} />–
+                                      <SpringNumber value={tokenEstimate.maxRequests} />
+                                    </>
+                                  )}{' '}
+                                  reqs
+                                </span>
+                              </div>
+                              <div className="token-estimate-total">
+                                <span>
+                                  ~<SpringNumber value={tokenEstimate.minTokens} /> –{' '}
+                                  <SpringNumber value={tokenEstimate.maxTokens} /> tok
+                                </span>
+                              </div>
+                              <div className="token-bar-track" aria-hidden="true">
+                                {tokenEstimate.phases.map((phase) => {
+                                  const phaseMid = (phase.minTokens + phase.maxTokens) / 2;
+                                  const totalMid = Math.max(
+                                    1,
+                                    tokenEstimate.phases.reduce((s, p) => s + (p.minTokens + p.maxTokens) / 2, 0)
+                                  );
+                                  const pct = (phaseMid / totalMid) * 100;
+                                  return (
+                                    <motion.div
+                                      key={phase.id}
+                                      className={`token-bar-seg phase-${phase.id}`}
+                                      initial={false}
+                                      animate={{ width: `${pct.toFixed(1)}%` }}
+                                      transition={SPRING_SNAPPY}
+                                    />
+                                  );
+                                })}
+                              </div>
+                              <div className="token-phase-list">
+                                {tokenEstimate.phases.map((phase) => (
+                                  <div key={phase.id} className="token-phase-row">
+                                    <span className="token-phase-name">
+                                      <span className={`token-phase-dot phase-${phase.id}`} aria-hidden="true" />
+                                      <span>{phase.label}</span>
+                                    </span>
+                                    <span className="token-phase-val">
+                                      {phase.maxTokens > 0 ? (
+                                        <>
+                                          ~<SpringNumber value={phase.minTokens} compact />–
+                                          <SpringNumber value={phase.maxTokens} compact />
+                                        </>
+                                      ) : (
+                                        phase.note ?? '0 tok'
+                                      )}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                              {requireApproval && (
+                                <span className="tiny muted" style={{ marginTop: 6 }}>
+                                  Review gate: +~3k tok only if AI plan revision requested
+                                </span>
+                              )}
+                              {tokenEstimate.lastMatchedRun && (
+                                <span className="tiny muted" style={{ marginTop: 4 }}>
+                                  Last similar run: {tokenEstimate.lastMatchedRun.totalTokens.toLocaleString()} tok ·{' '}
+                                  {tokenEstimate.lastMatchedRun.modelRequests} reqs
+                                </span>
+                              )}
+                              {tokenEstimate.notes.length > 0 && (
+                                <span className="tiny muted" style={{ marginTop: 3 }}>
+                                  {tokenEstimate.notes.join(' · ')}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </CollapsibleSection>
 
                         {(!dryRunOverride && (!browserTesting || !browserInternals)) && (
                           <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 12 }}>

@@ -387,4 +387,65 @@
     .audit-row, .audit-columns { gap: 8px; padding-inline: 8px; }
     .project-url, .audit-target { font-size: 13px; }
   }
+  .token-estimate-total {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    font: 700 15px/1.25 var(--font-sans);
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+  .token-bar-track {
+    display: flex;
+    gap: 2px;
+    height: 7px;
+    margin: 7px 0 8px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--border-subtle);
+  }
+  .token-bar-seg {
+    height: 100%;
+    min-width: 0;
+  }
+  .token-bar-seg.phase-planning { background: var(--ink); }
+  .token-bar-seg.phase-browser { background: var(--signal); }
+  .token-bar-seg.phase-analyst { background: var(--tide); }
+  .token-bar-seg.phase-simulation_chaos { background: var(--storm); }
+  .token-phase-list {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+  .token-phase-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--tide);
+  }
+  .token-phase-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .token-phase-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+  .token-phase-dot.phase-planning { background: var(--ink); }
+  .token-phase-dot.phase-browser { background: var(--signal); border: 1px solid var(--ink); }
+  .token-phase-dot.phase-analyst { background: var(--tide); }
+  .token-phase-dot.phase-simulation_chaos { background: var(--storm); }
+  .token-phase-val {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
 }

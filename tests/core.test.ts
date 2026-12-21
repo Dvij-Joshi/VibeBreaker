@@ -13,6 +13,10 @@ import {
   parseManifestRolesFromYaml,
 } from '../src/shared/manifestRoles.ts';
 import { splitCaseOutcomes } from '../src/shared/caseOutcomes.ts';
+import {
+  estimateAuditTokenUsage,
+  findLatestMeteredRunBaseline,
+} from '../src/shared/tokenEstimate.ts';
 import { createDockerBrowserAdapter, filterBrowserActionsForScope } from '../src/core/browser-adapter.ts';
 import {
   ApiExecutor,
@@ -4881,4 +4885,217 @@ roles:
     srv.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('estimateAuditTokenUsage reacts accurately to audit options, reasoning models, and run history', () => {
+  const mkSettings = (model: string): AppSettings => ({
+    safety: {
+      allowlist: ['localhost:4010'],
+      maxRequestsPerMinute: 120,
+      dryRun: false,
+      browserTestingOptIn: true,
+      browserInternalsOptIn: true,
+      toxiproxyUrl: 'http://localhost:8474',
+      zapUrl: 'http://localhost:8080',
+      permittedChaosTargets: [],
+    },
+    groqLimits: { requestsPerMinute: 30, tokensPerMinute: 8000 },
+    gateway: {
+      enabled: true,
+      pool: [
+        {
+          id: 'gw1',
+          label: `groq · ${model}`,
+          provider: 'groq',
+          baseUrl: 'https://api.groq.com/openai/v1',
+          apiKey: 'gsk_test',
+          model,
+          temperature: 0.2,
+          maxTokens: 4096,
+          tpmLimit: 8000,
+          enabled: true,
+          priority: 1,
+        },
+      ],
+      virtualRoutes: {
+        recon: { virtualKey: 'vb-recon', mode: 'pool' },
+        designer: { virtualKey: 'vb-designer', mode: 'pool' },
+        analyst: { virtualKey: 'vb-analyst', mode: 'pool' },
+        reporter: { virtualKey: 'vb-reporter', mode: 'pool' },
+        chaos: { virtualKey: 'vb-chaos', mode: 'pool' },
+        browser_decision: { virtualKey: 'vb-browser', mode: 'pool' },
+      },
+    },
+    agents: {
+      recon: { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', apiKey: '', model, temperature: 0.2, maxTokens: 4096 },
+      designer: { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', apiKey: '', model, temperature: 0.2, maxTokens: 4096 },
+      analyst: { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', apiKey: '', model, temperature: 0.2, maxTokens: 4096 },
+      reporter: { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', apiKey: '', model, temperature: 0.2, maxTokens: 4096 },
+      chaos: { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', apiKey: '', model, temperature: 0.2, maxTokens: 4096 },
+      browser_decision: { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', apiKey: '', model, temperature: 0.2, maxTokens: 4096 },
+    },
+  });
+
+  const baseLive = estimateAuditTokenUsage({
+    dryRun: false,
+    skipLoad: false,
+    browserTesting: false,
+    browserInternals: false,
+    browserDecisionReady: true,
+    requireApproval: true,
+    runLighthouse: false,
+    runSimulation: false,
+    simulationPreset: 'smoke_mix',
+    settings: mkSettings('llama-3.3-70b-versatile'),
+  });
+
+  const dry = estimateAuditTokenUsage({
+    dryRun: true,
+    skipLoad: true,
+    browserTesting: true,
+    browserInternals: true,
+    browserDecisionReady: true,
+    requireApproval: true,
+    runLighthouse: false,
+    runSimulation: true,
+    simulationPreset: 'smoke_mix',
+    settings: mkSettings('llama-3.3-70b-versatile'),
+  });
+  assert.ok(dry.minTokens < baseLive.minTokens);
+  assert.ok(dry.midTokens < baseLive.midTokens);
+  assert.ok(dry.maxTokens < baseLive.maxTokens);
+  assert.equal(dry.phases.find((p) => p.id === 'analyst')?.maxTokens, 0);
+  assert.equal(dry.phases.find((p) => p.id === 'browser')?.maxTokens, 0);
+
+  const withBrowserAndInternals = estimateAuditTokenUsage({
+    dryRun: false,
+    skipLoad: false,
+    browserTesting: true,
+    browserInternals: true,
+    browserDecisionReady: true,
+    requireApproval: true,
+    runLighthouse: false,
+    runSimulation: false,
+    simulationPreset: 'smoke_mix',
+    settings: mkSettings('llama-3.3-70b-versatile'),
+  });
+  assert.ok(withBrowserAndInternals.minTokens > baseLive.maxTokens);
+  assert.ok(withBrowserAndInternals.maxTokens > baseLive.maxTokens + 15000);
+
+  const deterministicBrowser = estimateAuditTokenUsage({
+    dryRun: false,
+    skipLoad: false,
+    browserTesting: true,
+    browserInternals: true,
+    browserDecisionReady: false,
+    requireApproval: true,
+    runLighthouse: false,
+    runSimulation: false,
+    simulationPreset: 'smoke_mix',
+    settings: mkSettings('llama-3.3-70b-versatile'),
+  });
+  assert.equal(deterministicBrowser.phases.find((p) => p.id === 'browser')?.maxTokens, 0);
+
+  const withLighthouse = estimateAuditTokenUsage({
+    dryRun: false,
+    skipLoad: false,
+    browserTesting: false,
+    browserInternals: false,
+    browserDecisionReady: true,
+    requireApproval: true,
+    runLighthouse: true,
+    runSimulation: false,
+    simulationPreset: 'smoke_mix',
+    settings: mkSettings('llama-3.3-70b-versatile'),
+  });
+  assert.equal(withLighthouse.minTokens, baseLive.minTokens);
+  assert.equal(withLighthouse.maxTokens, baseLive.maxTokens);
+  assert.ok(withLighthouse.notes.some((n) => n.includes('Lighthouse: 0 LLM tok')));
+
+  const withSimAndManifestAndReasoning = estimateAuditTokenUsage({
+    dryRun: false,
+    skipLoad: false,
+    browserTesting: true,
+    browserInternals: true,
+    browserDecisionReady: true,
+    requireApproval: true,
+    runLighthouse: true,
+    runSimulation: true,
+    simulationPreset: 'launch_spike',
+    manifestStats: { routes: 24, features: 6, workflows: 4 },
+    roleCount: 2,
+    settings: mkSettings('openai/gpt-oss-120b'),
+  });
+  assert.equal(withSimAndManifestAndReasoning.hasReasoningModel, true);
+  assert.equal(withSimAndManifestAndReasoning.tpmLimit, 8000);
+  assert.ok(withSimAndManifestAndReasoning.maxTokens > withBrowserAndInternals.maxTokens);
+
+  const baseline = findLatestMeteredRunBaseline(
+    [
+      {
+        id: 'run_old',
+        targetUrl: 'http://localhost:4010',
+        status: 'completed',
+        dryRun: false,
+        manifestProvided: false,
+        startedAt: '2026-12-20T10:00:00.000Z',
+        testCases: [],
+        results: [],
+        findings: [],
+        faultEvents: [],
+        monitorEvents: [
+          {
+            id: 'e1',
+            runId: 'run_old',
+            timestamp: '2026-12-20T10:00:01.000Z',
+            plane: 'brain',
+            actor: 'Recon',
+            kind: 'model_response',
+            message: 'ok',
+            data: { totalTokens: 12000 },
+          },
+        ],
+      },
+      {
+        id: 'run_new',
+        targetUrl: 'http://localhost:4010',
+        status: 'completed',
+        dryRun: false,
+        manifestProvided: false,
+        startedAt: '2026-12-21T10:00:00.000Z',
+        testCases: [],
+        results: [],
+        findings: [],
+        faultEvents: [],
+        monitorEvents: [
+          {
+            id: 'e2',
+            runId: 'run_new',
+            timestamp: '2026-12-21T10:00:01.000Z',
+            plane: 'brain',
+            actor: 'Recon',
+            kind: 'model_request',
+            message: 'req',
+          },
+          {
+            id: 'e3',
+            runId: 'run_new',
+            timestamp: '2026-12-21T10:00:02.000Z',
+            plane: 'brain',
+            actor: 'Recon',
+            kind: 'model_response',
+            message: 'ok',
+            data: { totalTokens: 34024 },
+          },
+        ],
+      },
+    ],
+    false
+  );
+  assert.deepEqual(baseline, {
+    runId: 'run_new',
+    totalTokens: 34024,
+    modelRequests: 1,
+    startedAt: '2026-12-21T10:00:00.000Z',
+  });
 });
