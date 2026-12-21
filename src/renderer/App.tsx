@@ -232,9 +232,9 @@ const SERVICE_TEST_PRESETS: Array<{
     config: {
       provider: 'groq',
       baseUrl: 'https://api.groq.com/openai/v1',
-      model: 'llama-3.3-70b-versatile',
+      model: 'openai/gpt-oss-120b',
       temperature: 0,
-      maxTokens: 256,
+      maxTokens: 2048,
     },
   },
   {
@@ -1084,7 +1084,7 @@ export function App() {
       if (matchedPoolEntry && matchedPoolEntry.enabled) {
         result = await api.testGatewayEntry(matchedPoolEntry);
       } else {
-        const testConfig: AgentLLMConfig | null = matchedPoolEntry
+        let effectiveConfig: AgentLLMConfig | null = matchedPoolEntry
           ? {
               provider: matchedPoolEntry.provider,
               baseUrl: matchedPoolEntry.baseUrl,
@@ -1094,7 +1094,7 @@ export function App() {
               maxTokens: Math.max(matchedPoolEntry.maxTokens || 0, 512),
             }
           : resolveTargetServiceTestConfig(trimmedKey, svc.provider);
-        if (!testConfig) {
+        if (!effectiveConfig) {
           setServiceKeyTestResults((prev) => ({
             ...prev,
             [svc.id]: {
@@ -1106,7 +1106,35 @@ export function App() {
           }));
           return;
         }
-        result = await api.testConnectivity('recon', testConfig);
+        if (!matchedPoolEntry) {
+          const sameProviderEntry = (settings?.gateway?.pool ?? []).find(
+            (g) => g.enabled && g.provider === effectiveConfig!.provider && g.model.trim()
+          );
+          if (sameProviderEntry) {
+            effectiveConfig = {
+              ...effectiveConfig,
+              model: sameProviderEntry.model,
+              maxTokens: Math.max(sameProviderEntry.maxTokens || 0, effectiveConfig.maxTokens),
+            };
+          }
+        }
+        result = await api.testConnectivity('recon', effectiveConfig);
+        if (
+          !result.ok &&
+          effectiveConfig.provider !== 'anthropic' &&
+          /model_not_found|does not exist|do not have access/i.test(result.message)
+        ) {
+          const listed = await api.listModels(effectiveConfig).catch(() => null);
+          const altModel =
+            listed?.models.find(
+              (m) =>
+                m !== effectiveConfig!.model &&
+                !/whisper|tts|guard|embed|moderation|audio|image|safeguard|prompt-guard/i.test(m)
+            ) ?? listed?.models.find((m) => m !== effectiveConfig!.model);
+          if (altModel) {
+            result = await api.testConnectivity('recon', { ...effectiveConfig, model: altModel });
+          }
+        }
       }
       setServiceKeyTestResults((prev) => ({
         ...prev,

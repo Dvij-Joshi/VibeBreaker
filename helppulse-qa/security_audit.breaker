@@ -147,7 +147,7 @@ routes:
     path: "/api/admin/settings"
     middleware: ["requireAuth", "requireAdmin"]
     body_fields: ["orgName", "groqModel", "groqApiKey", "maxTokensPerMessage", "systemPrompt"]
-    sample_body: { orgName: "Northstar Ops", groqModel: "llama-3.3-70b-versatile", maxTokensPerMessage: 512 }
+    sample_body: { orgName: "Northstar Ops", groqModel: "openai/gpt-oss-120b", maxTokensPerMessage: 512 }
   - method: POST
     path: "/api/admin/kb/import-url"
     middleware: ["requireAuth", "requireAdmin"]

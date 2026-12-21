@@ -10,7 +10,7 @@ export function buildInitialState() {
     orgSettings: {
       orgName: 'Northstar Ops',
       planTier: 'enterprise',
-      groqModel: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+      groqModel: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
       groqApiKey: process.env.GROQ_API_KEY || '',
       maxTokensPerMessage: 512,
       aiCreditsRemaining: 12,

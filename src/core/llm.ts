@@ -1015,11 +1015,19 @@ export class HttpLLMClient implements LLMClient {
     try {
       const config = validateAgentConfig(role, rawConfig);
       const driver = PROVIDER_DRIVERS[config.provider];
+      const reasoning = isReasoningModel(config.model);
       const reply = await driver(
-        { ...config, maxTokens: Math.max(config.maxTokens || 0, 512), temperature: 0 },
+        {
+          ...config,
+          maxTokens: reasoning
+            ? Math.max(config.maxTokens || 0, 2048)
+            : Math.max(config.maxTokens || 0, 512),
+          temperature: 0,
+        },
         [{ role: 'user', content: 'Reply with OK.' }],
         this.fetchImpl,
-        AbortSignal.timeout(15_000)
+        AbortSignal.timeout(15_000),
+        { skipReasoningEffort: !reasoning }
       );
       return {
         role,
