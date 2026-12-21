@@ -9,6 +9,7 @@ import {
 } from '../shared/manifestRoles';
 import { estimateAuditTokenUsage } from '../shared/tokenEstimate';
 import {
+  AgentLLMConfig,
   AppSettings,
   AttackSurfaceRole,
   LighthousePreset,
@@ -220,6 +221,80 @@ Requirements:
 2. Document ALL distinct product features, multi-step workflows, external API integrations, client-controlled fields, and business invariants so security agents can test business logic and role boundaries (never include hardcoded secrets).
 3. Update \`.gitignore\` to ignore \`security_audit.breaker\` (and optionally \`*.breaker\`) so local audit manifests stay untracked.`;
 
+const SERVICE_TEST_PRESETS: Array<{
+  matchKey: string[];
+  matchProvider: string[];
+  config: Omit<AgentLLMConfig, 'apiKey'>;
+}> = [
+  {
+    matchKey: ['gsk_'],
+    matchProvider: ['groq'],
+    config: {
+      provider: 'groq',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: 'llama-3.3-70b-versatile',
+      temperature: 0,
+      maxTokens: 256,
+    },
+  },
+  {
+    matchKey: ['sk-ant-'],
+    matchProvider: ['anthropic', 'claude'],
+    config: {
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com/v1',
+      model: 'claude-sonnet-4-5',
+      temperature: 0,
+      maxTokens: 256,
+    },
+  },
+  {
+    matchKey: ['AIza'],
+    matchProvider: ['gemini', 'google'],
+    config: {
+      provider: 'openai-compatible',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model: 'gemini-2.5-flash',
+      temperature: 0,
+      maxTokens: 256,
+    },
+  },
+  {
+    matchKey: ['sk-or-'],
+    matchProvider: ['openrouter'],
+    config: {
+      provider: 'openai-compatible',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'meta-llama/llama-3.3-70b-instruct',
+      temperature: 0,
+      maxTokens: 256,
+    },
+  },
+  {
+    matchKey: ['sk-'],
+    matchProvider: ['openai', 'openai-compatible'],
+    config: {
+      provider: 'openai-compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      temperature: 0,
+      maxTokens: 256,
+    },
+  },
+];
+
+function resolveTargetServiceTestConfig(
+  apiKey: string,
+  providerHint?: string
+): AgentLLMConfig | null {
+  const trimmed = apiKey.trim();
+  const hint = (providerHint ?? '').trim().toLowerCase();
+  const preset =
+    SERVICE_TEST_PRESETS.find((item) => item.matchKey.some((prefix) => trimmed.startsWith(prefix))) ??
+    SERVICE_TEST_PRESETS.find((item) => item.matchProvider.some((p) => hint.includes(p)));
+  return preset ? { ...preset.config, apiKey: trimmed } : null;
+}
+
 export function App() {
   const api = window.aetherBreaker;
   const [tab, setTab] = useState<Tab>('home');
@@ -297,6 +372,10 @@ export function App() {
     Record<string, { apiKey: string; keyField: string; settingsRoute?: string; role?: string; onlyIfUnconfigured?: boolean }>
   >({});
   const [showCustomServiceKey, setShowCustomServiceKey] = useState(false);
+  const [testingServiceKeyId, setTestingServiceKeyId] = useState<string | null>(null);
+  const [serviceKeyTestResults, setServiceKeyTestResults] = useState<
+    Record<string, { ok: boolean; latencyMs: number; message: string; testedKey: string }>
+  >({});
   const [rolePromptModal, setRolePromptModal] = useState<{
     override?: {
       projectId?: string;
@@ -981,6 +1060,78 @@ export function App() {
     [settings]
   );
 
+  const handleTestServiceKey = async (svc: TargetServiceIntegration, rawApiKey: string) => {
+    const trimmedKey = rawApiKey.trim();
+    if (!trimmedKey) {
+      setServiceKeyTestResults((prev) => ({
+        ...prev,
+        [svc.id]: {
+          ok: false,
+          latencyMs: 0,
+          message: 'Enter an API key or choose a Gateway Pool key to test.',
+          testedKey: '',
+        },
+      }));
+      return;
+    }
+
+    setTestingServiceKeyId(svc.id);
+    try {
+      const matchedPoolEntry = (settings?.gateway?.pool ?? []).find(
+        (g) => g.apiKey.trim() === trimmedKey
+      );
+      let result: { ok: boolean; latencyMs: number; message: string };
+      if (matchedPoolEntry && matchedPoolEntry.enabled) {
+        result = await api.testGatewayEntry(matchedPoolEntry);
+      } else {
+        const testConfig: AgentLLMConfig | null = matchedPoolEntry
+          ? {
+              provider: matchedPoolEntry.provider,
+              baseUrl: matchedPoolEntry.baseUrl,
+              apiKey: trimmedKey,
+              model: matchedPoolEntry.model,
+              temperature: 0,
+              maxTokens: Math.max(matchedPoolEntry.maxTokens || 0, 512),
+            }
+          : resolveTargetServiceTestConfig(trimmedKey, svc.provider);
+        if (!testConfig) {
+          setServiceKeyTestResults((prev) => ({
+            ...prev,
+            [svc.id]: {
+              ok: false,
+              latencyMs: 0,
+              message: `Cannot directly test provider "${svc.provider || 'custom'}". Supports Groq, OpenAI, Anthropic, Gemini, or OpenRouter keys.`,
+              testedKey: trimmedKey,
+            },
+          }));
+          return;
+        }
+        result = await api.testConnectivity('recon', testConfig);
+      }
+      setServiceKeyTestResults((prev) => ({
+        ...prev,
+        [svc.id]: {
+          ok: result.ok,
+          latencyMs: result.latencyMs,
+          message: result.message,
+          testedKey: trimmedKey,
+        },
+      }));
+    } catch (err) {
+      setServiceKeyTestResults((prev) => ({
+        ...prev,
+        [svc.id]: {
+          ok: false,
+          latencyMs: 0,
+          message: err instanceof Error ? err.message : String(err),
+          testedKey: trimmedKey,
+        },
+      }));
+    } finally {
+      setTestingServiceKeyId((current) => (current === svc.id ? null : current));
+    }
+  };
+
   const renderServiceKeyCards = (integrations: TargetServiceIntegration[], allowFieldEdit: boolean) =>
     integrations.map((svc) => {
       const cur = serviceKeysById[svc.id] ?? {
@@ -997,6 +1148,11 @@ export function App() {
       });
       const selectedGatewayId =
         sortedGatewayOpts.find((g) => cur.apiKey.trim() && g.apiKey.trim() === cur.apiKey.trim())?.id ?? '';
+      const rawKeyTestResult = serviceKeyTestResults[svc.id];
+      const keyTestResult =
+        rawKeyTestResult && rawKeyTestResult.testedKey === cur.apiKey.trim()
+          ? rawKeyTestResult
+          : null;
 
       return (
         <div
@@ -1024,12 +1180,18 @@ export function App() {
               type="password"
               style={{ flex: '1 1 210px' }}
               value={cur.apiKey}
-              onChange={(e) =>
+              onChange={(e) => {
                 setServiceKeysById((prev) => ({
                   ...prev,
                   [svc.id]: { ...cur, apiKey: e.target.value },
-                }))
-              }
+                }));
+                setServiceKeyTestResults((prev) => {
+                  if (!(svc.id in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[svc.id];
+                  return next;
+                });
+              }}
               placeholder="Target API key (optional — leave blank if target already set)"
               aria-label={`${svc.name} API key`}
             />
@@ -1045,6 +1207,12 @@ export function App() {
                     ...prev,
                     [svc.id]: { ...cur, apiKey: chosen.apiKey },
                   }));
+                  setServiceKeyTestResults((prev) => {
+                    if (!(svc.id in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[svc.id];
+                    return next;
+                  });
                 }}
               >
                 <option value="">Use Gateway Pool key...</option>
@@ -1055,7 +1223,34 @@ export function App() {
                 ))}
               </select>
             )}
+            <button
+              type="button"
+              className="ghost-btn"
+              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+              disabled={!cur.apiKey.trim() || testingServiceKeyId === svc.id}
+              title={
+                cur.apiKey.trim()
+                  ? `Verify this ${svc.provider || 'API'} key works live`
+                  : 'Enter an API key or select one from Gateway Pool first'
+              }
+              onClick={() => void handleTestServiceKey(svc, cur.apiKey)}
+            >
+              <ZapIcon size={13} />
+              <SwapButtonLabel
+                active={testingServiceKeyId === svc.id}
+                idleLabel="Test API"
+                activeLabel="Testing..."
+              />
+            </button>
           </div>
+          {keyTestResult && (
+            <div
+              className={keyTestResult.ok ? 'alert-ok mt-xs' : 'alert-error mt-xs'}
+              role="status"
+            >
+              {keyTestResult.ok ? 'PASS' : 'FAIL'} ({keyTestResult.latencyMs}ms): {keyTestResult.message}
+            </div>
+          )}
           {allowFieldEdit && (
             <div className="row wrap gap-xs mt-xs">
               <input
