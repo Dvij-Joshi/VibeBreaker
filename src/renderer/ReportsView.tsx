@@ -26,10 +26,12 @@ import {
   AnimatedNumber,
   HoldConfirmButton,
   PanelSwitch,
+  SPRING_GENTLE,
   SPRING_SNAPPY,
   Tooltip,
 } from './MotionPrimitives';
 import { SimulationReportPanel } from './SimulationReportPanel';
+import { SeverityTrendChart } from './VisxCharts';
 
 interface Props {
   projectRuns: RunRecord[];
@@ -181,7 +183,8 @@ export function ReportsView({
     }));
   const [telemetryView, setTelemetryView] = useState<'charts' | 'table'>('charts');
   const [selectedFindingId, setSelectedFindingId] = useState<string>('');
-  const [severityFilter, setSeverityFilter] = useState<'all' | 'high_crit'>('all');
+  const [severityFilter, setSeverityFilter] = useState<'all' | 'high_crit' | FindingSeverity>('all');
+  const [searchQuery, setSearchQuery] = useState('');
 
   const report = reportRun?.report;
 
@@ -274,14 +277,21 @@ export function ReportsView({
   }, [reportRun, resultByTcId]);
 
   const filteredFindings = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return allAppFindings.filter(({ finding, domain }) => {
       if (selectedLayer !== 'all' && domain !== selectedLayer) return false;
-      if (severityFilter === 'high_crit' && finding.severity !== 'critical' && finding.severity !== 'high') {
+      if (severityFilter === 'high_crit') {
+        if (finding.severity !== 'critical' && finding.severity !== 'high') return false;
+      } else if (severityFilter !== 'all' && finding.severity !== severityFilter) {
         return false;
+      }
+      if (q) {
+        const hay = `${finding.id} ${finding.title} ${finding.target} ${finding.observedBehavior}`.toLowerCase();
+        if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [allAppFindings, selectedLayer, severityFilter]);
+  }, [allAppFindings, selectedLayer, severityFilter, searchQuery]);
 
   const activeEntry = useMemo(() => {
     if (filteredFindings.length === 0) return null;
@@ -464,12 +474,25 @@ export function ReportsView({
               )}
 
               <div className="severity-strip">
-                {(['critical', 'high', 'medium', 'low'] as FindingSeverity[]).map((sev) => (
-                  <div key={sev} className="sev-chip-row">
-                    <span className={`sev sev-${sev}`}>{sev}</span>
-                    <strong>{severityCounts[sev].toLocaleString()}</strong>
-                  </div>
-                ))}
+                {(['critical', 'high', 'medium', 'low'] as FindingSeverity[]).map((sev) => {
+                  const isActive = severityFilter === sev;
+                  return (
+                    <button
+                      key={sev}
+                      type="button"
+                      className={`sev-chip-row sev-chip-btn ${isActive ? 'is-active' : ''}`}
+                      aria-pressed={isActive}
+                      title={`Filter findings to ${sev} severity`}
+                      onClick={() => {
+                        setSeverityFilter((prev) => (prev === sev ? 'all' : sev));
+                        setSubView('inspector');
+                      }}
+                    >
+                      <span className={`sev sev-${sev}`}>{sev}</span>
+                      <strong>{severityCounts[sev].toLocaleString()}</strong>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -482,43 +505,53 @@ export function ReportsView({
                 <svg width="84" height="84" viewBox="0 0 84 84" className="outcome-ring-svg">
                   <circle cx="42" cy="42" r={radius} className="ring-track" />
                   {passedCount > 0 && (
-                    <circle
+                    <motion.circle
                       cx="42"
                       cy="42"
                       r={radius}
                       className="ring-seg ring-pass"
-                      strokeDasharray={`${segPassed} ${circumference}`}
-                      strokeDashoffset={0}
+                      initial={false}
+                      animate={{ strokeDasharray: `${segPassed} ${circumference}`, strokeDashoffset: 0 }}
+                      transition={SPRING_GENTLE}
                     />
                   )}
                   {exploitCasesCount > 0 && (
-                    <circle
+                    <motion.circle
                       cx="42"
                       cy="42"
                       r={radius}
                       className="ring-seg ring-fail"
-                      strokeDasharray={`${segExploited} ${circumference}`}
-                      strokeDashoffset={-segPassed}
+                      initial={false}
+                      animate={{ strokeDasharray: `${segExploited} ${circumference}`, strokeDashoffset: -segPassed }}
+                      transition={SPRING_GENTLE}
                     />
                   )}
                   {agentErrors.length > 0 && (
-                    <circle
+                    <motion.circle
                       cx="42"
                       cy="42"
                       r={radius}
                       className="ring-seg ring-err"
-                      strokeDasharray={`${segAgentErr} ${circumference}`}
-                      strokeDashoffset={-(segPassed + segExploited)}
+                      initial={false}
+                      animate={{
+                        strokeDasharray: `${segAgentErr} ${circumference}`,
+                        strokeDashoffset: -(segPassed + segExploited),
+                      }}
+                      transition={SPRING_GENTLE}
                     />
                   )}
                   {skippedCases.length > 0 && (
-                    <circle
+                    <motion.circle
                       cx="42"
                       cy="42"
                       r={radius}
                       className="ring-seg ring-skip"
-                      strokeDasharray={`${segSkipped} ${circumference}`}
-                      strokeDashoffset={-(segPassed + segExploited + segAgentErr)}
+                      initial={false}
+                      animate={{
+                        strokeDasharray: `${segSkipped} ${circumference}`,
+                        strokeDashoffset: -(segPassed + segExploited + segAgentErr),
+                      }}
+                      transition={SPRING_GENTLE}
                     />
                   )}
                   <text x="42" y="45" textAnchor="middle" className="ring-center-label">
@@ -527,30 +560,86 @@ export function ReportsView({
                 </svg>
 
                 <div className="ring-legend">
-                  <div className="legend-row">
+                  <button
+                    type="button"
+                    className="legend-row legend-btn"
+                    onClick={() => {
+                      setSeverityFilter('all');
+                      setSearchQuery('');
+                      setSubView('inspector');
+                    }}
+                  >
                     <span className="dot dot-pass" />
                     <span>Passed safe checks</span>
                     <strong>{passedCount}</strong>
-                  </div>
-                  <div className="legend-row">
+                  </button>
+                  <button
+                    type="button"
+                    className="legend-row legend-btn"
+                    onClick={() => {
+                      setSelectedLayer('all');
+                      setSeverityFilter('all');
+                      setSubView('inspector');
+                    }}
+                  >
                     <span className="dot dot-fail" />
                     <span>Failed / exploited cases</span>
                     <strong>{exploitCasesCount}</strong>
-                  </div>
-                  <div className="legend-row">
+                  </button>
+                  <button
+                    type="button"
+                    className="legend-row legend-btn"
+                    onClick={() => setSubView('agent_health')}
+                  >
                     <span className="dot dot-err" />
                     <span>Agent or runner error</span>
                     <strong>{agentErrors.length}</strong>
-                  </div>
-                  <div className="legend-row">
+                  </button>
+                  <button
+                    type="button"
+                    className="legend-row legend-btn"
+                    onClick={() => setSubView('agent_health')}
+                  >
                     <span className="dot dot-skip" />
                     <span>Safety-gate skipped</span>
                     <strong>{skippedCases.length}</strong>
-                  </div>
+                  </button>
                 </div>
               </div>
             </div>
           </div>
+
+          {projectRuns.length >= 2 && (
+            <div className="panel">
+              <div className="panel-head wrap">
+                <div className="row gap-xs">
+                  <ActivityIcon size={15} />
+                  <span>Severity trend across runs</span>
+                </div>
+                <div className="row gap-xs wrap">
+                  {report?.priorRunComparison && (
+                    <>
+                      <span className={`pill ${report.priorRunComparison.newFindings.length > 0 ? 'pill-crit' : ''}`}>
+                        +{report.priorRunComparison.newFindings.length} new
+                      </span>
+                      <span className={`pill ${report.priorRunComparison.resolvedFindings.length > 0 ? 'pill-ok' : ''}`}>
+                        -{report.priorRunComparison.resolvedFindings.length} resolved
+                      </span>
+                      <span className="pill mono">
+                        Latency {report.priorRunComparison.avgLatencyDeltaMs > 0 ? '+' : ''}
+                        {report.priorRunComparison.avgLatencyDeltaMs}ms vs prev
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+              <SeverityTrendChart
+                runs={projectRuns}
+                activeRunId={reportRun.id}
+                onSelectRun={onSelectRun}
+              />
+            </div>
+          )}
 
           {((report?.endpointMetrics?.length ?? 0) > 0 || Boolean(reportRun.lighthouseReport)) && (
             <div className="telemetry-benchmarks-grid">
@@ -664,7 +753,18 @@ export function ReportsView({
 
                     <PanelSwitch panelKey={telemetryView} direction={telemetryView === 'table' ? 1 : -1}>
                       {telemetryView === 'charts' ? (
-                        <LatencyCharts bursts={loadBenchmarks.slice(0, 4)} slowest={slowestBars} maximum={maxBarLatency} />
+                        <LatencyCharts
+                          bursts={loadBenchmarks.slice(0, 4)}
+                          slowest={slowestBars}
+                          maximum={maxBarLatency}
+                          onSelectEndpoint={(target) => {
+                            const routeToken = target.split(' ').pop() || target;
+                            setSearchQuery(routeToken);
+                            setSelectedLayer('all');
+                            setSeverityFilter('all');
+                            setSubView('inspector');
+                          }}
+                        />
                       ) : (
                         <div className="bench-table-wrap">
                           <table className="bench-table">
@@ -795,14 +895,27 @@ export function ReportsView({
                         <span>Findings Index ({filteredFindings.length})</span>
                         <button
                           type="button"
-                          className={`ghost-btn small ${severityFilter === 'high_crit' ? 'is-toggled' : ''}`}
+                          className={`ghost-btn small ${severityFilter !== 'all' ? 'is-toggled' : ''}`}
                           onClick={() =>
                             setSeverityFilter((prev) => (prev === 'all' ? 'high_crit' : 'all'))
                           }
                         >
-                          {severityFilter === 'high_crit' ? 'High/Crit only' : 'All severities'}
+                          {severityFilter === 'all'
+                            ? 'All severities'
+                            : severityFilter === 'high_crit'
+                              ? 'High/Crit only'
+                              : `${severityFilter} only`}
                         </button>
                       </div>
+
+                      <input
+                        type="search"
+                        className="master-search-input"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Filter by route, title, or signal…"
+                        aria-label="Filter findings"
+                      />
 
                       <div className="master-list-scroll">
                         {filteredFindings.map(({ finding, domain }) => {

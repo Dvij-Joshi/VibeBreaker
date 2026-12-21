@@ -1,4 +1,6 @@
+import { motion } from 'motion/react';
 import type { FinalReport, LighthouseAuditReport } from '../shared/types';
+import { SPRING_GENTLE, SPRING_SNAPPY, SpringNumber } from './MotionPrimitives';
 
 type Endpoint = FinalReport['endpointMetrics'][number];
 
@@ -23,16 +25,24 @@ export function LighthouseResults({ report }: { report: LighthouseAuditReport })
       <div className="score-list" role="group" aria-label="Lighthouse scores out of 100">
         {categories.map(([key, label]) => {
           const score = report.scores[key];
+          const clampedScore = Math.min(100, Math.max(0, score));
           const tone = score >= 90 ? 'safe' : score >= 50 ? 'warn' : 'danger';
           return (
             <div key={key} className="score-measure">
               <div className="score-dial" data-tone={tone}>
                 <svg aria-hidden="true" viewBox="0 0 64 64">
                   <circle cx="32" cy="32" r="28" />
-                  <circle cx="32" cy="32" r="28" pathLength="100"
-                    strokeDasharray={`${Math.min(100, Math.max(0, score))} 100`} />
+                  <motion.circle
+                    cx="32"
+                    cy="32"
+                    r="28"
+                    pathLength="100"
+                    initial={false}
+                    animate={{ strokeDasharray: `${clampedScore} 100` }}
+                    transition={SPRING_GENTLE}
+                  />
                 </svg>
-                <strong>{score}</strong>
+                <strong><SpringNumber value={score} /></strong>
               </div>
               {label}
             </div>
@@ -53,17 +63,24 @@ export function LighthouseResults({ report }: { report: LighthouseAuditReport })
 
 function LatencyBar({ endpoint, maximum }: { endpoint: Endpoint; maximum: number }) {
   const tone = endpoint.failures > 0 ? 'danger' : endpoint.avgLatencyMs >= 500 ? 'warn' : 'normal';
+  const pct = Math.min(100, Math.max(2, (endpoint.avgLatencyMs / Math.max(1, maximum)) * 100));
   return (
     <span className="latency-track" aria-hidden="true">
-      <span data-tone={tone} style={{ width: `${(endpoint.avgLatencyMs / maximum) * 100}%` }} />
+      <motion.span
+        data-tone={tone}
+        initial={false}
+        animate={{ width: `${pct.toFixed(1)}%` }}
+        transition={SPRING_SNAPPY}
+      />
     </span>
   );
 }
 
-export function LatencyCharts({ bursts, slowest, maximum }: {
+export function LatencyCharts({ bursts, slowest, maximum, onSelectEndpoint }: {
   bursts: Endpoint[];
   slowest: Endpoint[];
   maximum: number;
+  onSelectEndpoint?: (target: string) => void;
 }) {
   if (!bursts.length && !slowest.length) return <p>No latency samples for this run.</p>;
   return (
@@ -72,7 +89,13 @@ export function LatencyCharts({ bursts, slowest, maximum }: {
         <section>
           <h3>Load bursts <span>Average response time</span></h3>
           {bursts.map(m => (
-            <div key={m.target} className="burst-row">
+            <div
+              key={m.target}
+              className="burst-row"
+              style={onSelectEndpoint ? { cursor: 'pointer' } : undefined}
+              onClick={onSelectEndpoint ? () => onSelectEndpoint(m.target) : undefined}
+              title={onSelectEndpoint ? `Filter findings by ${m.target}` : undefined}
+            >
               <div className="chart-line">
                 <code title={m.target}>{m.target}</code>
                 <strong>{m.avgLatencyMs} ms</strong>
@@ -94,7 +117,13 @@ export function LatencyCharts({ bursts, slowest, maximum }: {
         <section>
           <h3>Slowest checks <span>Peak average {maximum} ms</span></h3>
           {slowest.map(m => (
-            <div key={m.target} className="rank-row">
+            <div
+              key={m.target}
+              className="rank-row"
+              style={onSelectEndpoint ? { cursor: 'pointer' } : undefined}
+              onClick={onSelectEndpoint ? () => onSelectEndpoint(m.target) : undefined}
+              title={onSelectEndpoint ? `Filter findings by ${m.target}` : undefined}
+            >
               <code title={m.target}>{m.target}</code>
               <LatencyBar endpoint={m} maximum={maximum} />
               <strong>{m.avgLatencyMs} ms</strong>

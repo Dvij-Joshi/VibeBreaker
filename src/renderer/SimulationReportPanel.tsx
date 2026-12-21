@@ -1,33 +1,10 @@
-import type { SimulationReport } from '../shared/types';
+import type { SimulationReport, SimulationSample } from '../shared/types';
 import { ActivityIcon, ZapIcon } from './Icons';
+import { InteractiveTimeSeriesChart, type TimeSeriesSpec } from './VisxCharts';
 
 interface SimulationReportPanelProps {
   report: SimulationReport;
   onInspectArtifact?: (key: string) => void;
-}
-
-function buildPolylinePoints(
-  values: number[],
-  maxVal: number,
-  width: number,
-  height: number,
-  padX: number,
-  padY: number
-): string {
-  if (values.length === 0) return '';
-  const spanW = width - padX * 2;
-  const spanH = height - padY * 2;
-  const safeMax = Math.max(1, maxVal);
-  return values
-    .map((val, idx) => {
-      const x =
-        values.length === 1
-          ? padX + spanW / 2
-          : padX + (idx / (values.length - 1)) * spanW;
-      const y = padY + spanH - Math.min(1, Math.max(0, val / safeMax)) * spanH;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
 }
 
 export function SimulationReportPanel({
@@ -52,38 +29,38 @@ export function SimulationReportPanel({
   }
 
   const timeline = report.timeline ?? [];
-  const maxRps = Math.max(1, ...timeline.map((t) => t.rps));
-  const chartW = 560;
-  const chartH = 148;
-  const padX = 14;
-  const padY = 14;
-  const rpsPoints = buildPolylinePoints(
-    timeline.map((t) => t.rps),
-    maxRps,
-    chartW,
-    chartH,
-    padX,
-    padY
-  );
-  const failPoints = buildPolylinePoints(
-    timeline.map((t) => t.failRatioPct),
-    100,
-    chartW,
-    chartH,
-    padX,
-    padY
-  );
   const hasCpu = timeline.some((t) => t.cpuPct !== undefined);
-  const cpuPoints = hasCpu
-    ? buildPolylinePoints(
-        timeline.map((t) => t.cpuPct ?? 0),
-        100,
-        chartW,
-        chartH,
-        padX,
-        padY
-      )
-    : '';
+  const simSeries: TimeSeriesSpec<SimulationSample>[] = [
+    {
+      id: 'rps',
+      label: 'RPS',
+      color: 'var(--ink)',
+      area: true,
+      getValue: (s) => s.rps,
+      formatValue: (v) => `${v} req/s`,
+    },
+    {
+      id: 'fail',
+      label: 'Fail %',
+      color: 'var(--danger)',
+      percentAxis: true,
+      getValue: (s) => s.failRatioPct,
+      formatValue: (v) => `${v}%`,
+    },
+    ...(hasCpu
+      ? [
+          {
+            id: 'cpu',
+            label: 'CPU %',
+            color: 'var(--warn)',
+            dashed: true,
+            percentAxis: true,
+            getValue: (s: SimulationSample) => s.cpuPct,
+            formatValue: (v: number) => `${v}%`,
+          },
+        ]
+      : []),
+  ];
 
   return (
     <div className="panel sim-panel">
@@ -157,42 +134,17 @@ export function SimulationReportPanel({
 
       {timeline.length >= 2 && (
         <div className="sim-chart-card">
-          <div className="row between gap-sm wrap" style={{ marginBottom: 6 }}>
-            <span className="tiny muted">Traffic over time (0–{report.durationSec} s)</span>
-            <div className="row gap-md tiny mono">
-              <span className="sim-legend-item">
-                <i className="sim-swatch sim-swatch-rps" /> RPS (max {maxRps})
-              </span>
-              <span className="sim-legend-item">
-                <i className="sim-swatch sim-swatch-fail" /> Fail %
-              </span>
-              {hasCpu && (
-                <span className="sim-legend-item">
-                  <i className="sim-swatch sim-swatch-cpu" /> CPU %
-                </span>
-              )}
-            </div>
-          </div>
-          <svg
-            preserveAspectRatio="none"
-            viewBox={`0 0 ${chartW} ${chartH}`}
-            className="sim-chart-svg"
-            role="img"
-            aria-label="Simulation RPS and error progression"
-          >
-            <line x1={padX} y1={chartH - padY} x2={chartW - padX} y2={chartH - padY} className="sim-axis" />
-            <line x1={padX} y1={padY} x2={padX} y2={chartH - padY} className="sim-axis" />
-            <line
-              x1={padX}
-              y1={chartH / 2}
-              x2={chartW - padX}
-              y2={chartH / 2}
-              className="sim-grid"
-            />
-            {rpsPoints && <polyline points={rpsPoints} className="sim-line-rps" />}
-            {failPoints && <polyline points={failPoints} className="sim-line-fail" />}
-            {cpuPoints && <polyline points={cpuPoints} className="sim-line-cpu" />}
-          </svg>
+          <InteractiveTimeSeriesChart
+            data={timeline}
+            series={simSeries}
+            getXLabel={(s) => `${s.elapsedSec}s`}
+            getTooltipTitle={(s) => `t = ${s.elapsedSec}s · ${s.users} VUs · p95 ${s.p95Ms}ms`}
+            getTooltipDetail={(s) =>
+              s.memMb !== undefined ? `Memory: ${s.memMb} MB · p50: ${s.p50Ms}ms` : `p50 latency: ${s.p50Ms}ms`
+            }
+            height={178}
+            ariaLabel="Simulation throughput, failure rate, and CPU timeline"
+          />
         </div>
       )}
 

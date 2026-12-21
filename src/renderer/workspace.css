@@ -551,4 +551,191 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
+
+  /* Visx Interactive Charts & Drill-Down Analytics */
+  .visx-chart-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .visx-series-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .visx-series-toggle {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 26px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--paper-soft);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: opacity 140ms var(--ease-out), border-color 140ms var(--ease-out), background-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+  .visx-series-toggle.is-off {
+    opacity: 0.45;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .visx-series-toggle:hover {
+      border-color: var(--ink);
+      background: var(--hover);
+    }
+  }
+  .visx-series-swatch {
+    width: 12px;
+    height: 2.5px;
+    border-radius: 2px;
+    background: var(--series-color, var(--ink));
+  }
+  .visx-series-swatch.is-dashed {
+    background: repeating-linear-gradient(90deg, var(--series-color, var(--ink)) 0 4px, transparent 4px 6px);
+  }
+  .visx-legend-static {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--tide);
+    margin-right: 6px;
+  }
+  .visx-legend-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .visx-hint-right {
+    margin-left: auto;
+  }
+  .visx-plot-frame {
+    position: relative;
+    width: 100%;
+    user-select: none;
+  }
+  .visx-svg {
+    display: block;
+    overflow: visible;
+  }
+  .visx-tooltip-card {
+    position: absolute;
+    pointer-events: none;
+    z-index: 40;
+    min-width: 158px;
+    max-width: 240px;
+    padding: 8px 10px;
+    border-radius: var(--control-radius);
+    border: 1px solid var(--ink);
+    background: color-mix(in oklch, var(--ink) 94%, black);
+    color: white;
+    font-size: 12px;
+    box-shadow: 0 10px 24px -8px rgba(0, 0, 0, 0.35);
+  }
+  .visx-tooltip-title {
+    font-weight: 600;
+    color: var(--signal);
+    margin-bottom: 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .visx-tooltip-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .visx-tooltip-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .visx-tooltip-key {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: color-mix(in oklch, white 82%, transparent);
+  }
+  .visx-tooltip-key i {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    display: inline-block;
+  }
+  .visx-tooltip-note {
+    margin-top: 5px;
+    padding-top: 4px;
+    border-top: 1px solid color-mix(in oklch, white 16%, transparent);
+    font-size: 11px;
+    color: var(--signal);
+  }
+  .sev-chip-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    border-radius: var(--control-radius);
+    background: transparent;
+    padding: 3px 6px;
+    cursor: pointer;
+    transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+  .sev-chip-btn.is-active {
+    background: var(--selection);
+    border-color: var(--ink);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .sev-chip-btn:hover {
+      background: var(--hover);
+      border-color: var(--border);
+    }
+  }
+  .legend-btn {
+    appearance: none;
+    width: 100%;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    padding: 3px 6px;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .legend-btn:hover {
+      background: var(--hover);
+    }
+  }
+  .master-search-input {
+    width: 100%;
+    margin-bottom: 8px;
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: 13px;
+  }
+  .gw-bar-btn {
+    appearance: none;
+    width: 100%;
+    border: 1px solid transparent;
+    border-radius: var(--control-radius);
+    background: transparent;
+    padding: 6px 8px;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+  .gw-bar-btn.is-active {
+    background: var(--selection);
+    border-color: var(--ink);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .gw-bar-btn:hover {
+      background: var(--hover);
+    }
+  }
 }

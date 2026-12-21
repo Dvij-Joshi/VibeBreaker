@@ -18,6 +18,11 @@ import {
   ZapIcon,
 } from './Icons';
 import { HoldConfirmButton, SPRING_SNAPPY, Tooltip } from './MotionPrimitives';
+import {
+  InteractiveTimeSeriesChart,
+  type TimeSeriesMarker,
+  type TimeSeriesSpec,
+} from './VisxCharts';
 
 type TimeWindow = '1h' | '24h' | 'all';
 
@@ -27,30 +32,6 @@ interface Props {
   healthMap: Record<string, GatewayEntryHealth>;
   onRefresh: () => void;
   onClearUsage: () => Promise<void>;
-}
-
-function buildPolylinePoints(
-  values: number[],
-  maxVal: number,
-  width: number,
-  height: number,
-  padX: number,
-  padY: number
-): string {
-  if (values.length === 0) return '';
-  const spanW = width - padX * 2;
-  const spanH = height - padY * 2;
-  const safeMax = Math.max(1, maxVal);
-  return values
-    .map((val, idx) => {
-      const x =
-        values.length === 1
-          ? padX + spanW / 2
-          : padX + (idx / (values.length - 1)) * spanW;
-      const y = padY + spanH - Math.min(1, Math.max(0, val / safeMax)) * spanH;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
 }
 
 function triggerDownload(filename: string, content: string, mime: string) {
@@ -117,29 +98,54 @@ export function GatewayAnalyticsPanel({
   const recentChrono = useMemo(() => filtered.slice(-40), [filtered]);
   const latestNewestFirst = useMemo(() => filtered.slice(-60).reverse(), [filtered]);
 
-  const chartW = 560;
-  const chartH = 148;
-  const padX = 14;
-  const padY = 14;
-  const maxChartTok = Math.max(
-    100,
-    ...recentChrono.map((ev) => Math.max(ev.promptTokens, ev.completionTokens))
-  );
-  const promptPoints = buildPolylinePoints(
-    recentChrono.map((ev) => ev.promptTokens),
-    maxChartTok,
-    chartW,
-    chartH,
-    padX,
-    padY
-  );
-  const outputPoints = buildPolylinePoints(
-    recentChrono.map((ev) => ev.completionTokens),
-    maxChartTok,
-    chartW,
-    chartH,
-    padX,
-    padY
+  const tokenSeries: TimeSeriesSpec<GatewayUsageEvent>[] = useMemo(() => {
+    const base: TimeSeriesSpec<GatewayUsageEvent>[] = [
+      {
+        id: 'prompt',
+        label: 'Prompt',
+        color: 'var(--ink)',
+        area: true,
+        getValue: (ev) => ev.promptTokens,
+        formatValue: (v) => `${v.toLocaleString()} tok`,
+      },
+      {
+        id: 'output',
+        label: 'Output',
+        color: 'var(--warn)',
+        dashed: true,
+        getValue: (ev) => ev.completionTokens,
+        formatValue: (v) => `${v.toLocaleString()} tok`,
+      },
+    ];
+    if (recentChrono.some((ev) => ev.reasoningTokens > 0)) {
+      base.push({
+        id: 'reasoning',
+        label: 'Reasoning',
+        color: 'var(--signal)',
+        getValue: (ev) => ev.reasoningTokens,
+        formatValue: (v) => `${v.toLocaleString()} tok`,
+      });
+    }
+    return base;
+  }, [recentChrono]);
+
+  const tokenMarkers = useMemo<TimeSeriesMarker<GatewayUsageEvent>[]>(
+    () =>
+      recentChrono.flatMap((ev, index) => {
+        if (ev.status === 'ok' && ev.failoverAttempt === 0) return [];
+        return [
+          {
+            index,
+            color: ev.status === 'ok' ? 'var(--sun)' : 'var(--danger)',
+            label:
+              ev.status === 'ok'
+                ? `Rescued on fallback #${ev.failoverAttempt}`
+                : `${outcomeBadge(ev).label}${ev.error ? `: ${ev.error.slice(0, 60)}` : ''}`,
+            item: ev,
+          },
+        ];
+      }),
+    [recentChrono]
   );
 
   const headroomRows = useMemo(
@@ -426,40 +432,62 @@ export function GatewayAnalyticsPanel({
           <>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 14 }}>
               {summary.byRole.map((row) => {
-                const maxTok = Math.max(1, summary.byRole[0]?.totalTokens ?? 1);
-                const visibleOut = Math.max(0, row.completionTokens - row.reasoningTokens);
-                const promptW = (row.promptTokens / maxTok) * 100;
-                const visibleW = (visibleOut / maxTok) * 100;
-                const reasonW = (row.reasoningTokens / maxTok) * 100;
-                return (
-                  <div key={row.role}>
-                    <div className="row between tiny" style={{ marginBottom: 3 }}>
-                      <span>
-                        <strong className="mono">{row.virtualKey}</strong>{' '}
-                        <span className="muted">
-                          ({row.calls.toLocaleString()} {row.calls === 1 ? 'call' : 'calls'})
-                        </span>
-                      </span>
-                      <span className="mono">
-                        {row.totalTokens.toLocaleString()} tok ({row.tokenSharePct}%)
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        display: 'flex',
-                        height: 9,
-                        background: 'var(--paper-soft)',
-                        border: '1px solid var(--border)',
-                        borderRadius: 4,
-                        overflow: 'hidden',
-                      }}
-                    >
-                      <div style={{ width: `${promptW}%`, background: 'var(--shadow-grey)' }} />
-                      <div style={{ width: `${visibleW}%`, background: 'var(--ok)' }} />
-                      <div style={{ width: `${reasonW}%`, background: 'var(--sun)' }} />
-                    </div>
-                  </div>
-                );
+                    const maxTok = Math.max(1, summary.byRole[0]?.totalTokens ?? 1);
+                    const visibleOut = Math.max(0, row.completionTokens - row.reasoningTokens);
+                    const promptW = (row.promptTokens / maxTok) * 100;
+                    const visibleW = (visibleOut / maxTok) * 100;
+                    const reasonW = (row.reasoningTokens / maxTok) * 100;
+                    const isActiveRole = roleFilter === row.role;
+                    return (
+                      <button
+                        key={row.role}
+                        type="button"
+                        className={`gw-bar-btn ${isActiveRole ? 'is-active' : ''}`}
+                        aria-pressed={isActiveRole}
+                        onClick={() => setRoleFilter((prev) => (prev === row.role ? 'all' : row.role))}
+                      >
+                        <div className="row between tiny" style={{ marginBottom: 3 }}>
+                          <span>
+                            <strong className="mono">{row.virtualKey}</strong>{' '}
+                            <span className="muted">
+                              ({row.calls.toLocaleString()} {row.calls === 1 ? 'call' : 'calls'})
+                            </span>
+                          </span>
+                          <span className="mono">
+                            {row.totalTokens.toLocaleString()} tok ({row.tokenSharePct}%)
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            display: 'flex',
+                            height: 9,
+                            background: 'var(--paper-soft)',
+                            border: '1px solid var(--border)',
+                            borderRadius: 4,
+                            overflow: 'hidden',
+                          }}
+                        >
+                          <motion.div
+                            initial={false}
+                            animate={{ width: `${promptW.toFixed(1)}%` }}
+                            transition={SPRING_SNAPPY}
+                            style={{ background: 'var(--shadow-grey)' }}
+                          />
+                          <motion.div
+                            initial={false}
+                            animate={{ width: `${visibleW.toFixed(1)}%` }}
+                            transition={SPRING_SNAPPY}
+                            style={{ background: 'var(--ok)' }}
+                          />
+                          <motion.div
+                            initial={false}
+                            animate={{ width: `${reasonW.toFixed(1)}%` }}
+                            transition={SPRING_SNAPPY}
+                            style={{ background: 'var(--sun)' }}
+                          />
+                        </div>
+                      </button>
+                    );
               })}
             </div>
 
@@ -507,48 +535,26 @@ export function GatewayAnalyticsPanel({
               <ActivityIcon size={15} />
               <span>Token Burn Per Call (Last {recentChrono.length} Calls)</span>
             </span>
-            <div className="row gap-xs tiny muted">
-              <span>Solid: Prompt</span>
-              <span>Dashed: Completion/Reasoning</span>
-              <span>Peak: {maxChartTok.toLocaleString()} tok</span>
-            </div>
+            <span className="muted tiny">Hover for call telemetry · Click a point to filter agent</span>
           </div>
           <div className="sim-chart-card" style={{ marginTop: 0 }}>
-            <svg viewBox={`0 0 ${chartW} ${chartH}`} className="sim-chart-svg" role="img" aria-label="Token burn timeline chart">
-              <line x1={padX} y1={padY} x2={padX} y2={chartH - padY} className="sim-axis" />
-              <line x1={padX} y1={chartH - padY} x2={chartW - padX} y2={chartH - padY} className="sim-axis" />
-              <line x1={padX} y1={chartH / 2} x2={chartW - padX} y2={chartH / 2} className="sim-grid" />
-              {promptPoints && <polyline points={promptPoints} className="sim-line-rps" />}
-              {outputPoints && (
-                <polyline
-                  points={outputPoints}
-                  fill="none"
-                  stroke="var(--warn)"
-                  strokeWidth={2}
-                  strokeDasharray="5 3"
-                />
-              )}
-              {recentChrono.map((ev, idx) => {
-                if (ev.status === 'ok' && ev.failoverAttempt === 0) return null;
-                const spanW = chartW - padX * 2;
-                const x =
-                  recentChrono.length === 1
-                    ? padX + spanW / 2
-                    : padX + (idx / (recentChrono.length - 1)) * spanW;
-                const spanH = chartH - padY * 2;
-                const y =
-                  padY + spanH - Math.min(1, Math.max(0, ev.promptTokens / maxChartTok)) * spanH;
-                return (
-                  <circle
-                    key={ev.id}
-                    cx={x}
-                    cy={y}
-                    r={4}
-                    fill={ev.status === 'ok' ? 'var(--sun)' : 'var(--danger)'}
-                  />
-                );
-              })}
-            </svg>
+            <InteractiveTimeSeriesChart
+              data={recentChrono}
+              series={tokenSeries}
+              markers={tokenMarkers}
+              getXLabel={(ev) =>
+                new Date(ev.timestamp).toLocaleTimeString([], { minute: '2-digit', second: '2-digit' })
+              }
+              getTooltipTitle={(ev) => `${ev.virtualKey} · ${ev.model}`}
+              getTooltipDetail={(ev) =>
+                `${ev.entryLabel} · ${ev.latencyMs.toLocaleString()}ms · ${outcomeBadge(ev).label}`
+              }
+              onSelectPoint={(ev) =>
+                setRoleFilter((prev) => (prev === ev.role ? 'all' : ev.role))
+              }
+              height={186}
+              ariaLabel="Token burn per LLM gateway call"
+            />
           </div>
         </div>
       )}
