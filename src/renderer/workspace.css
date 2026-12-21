@@ -225,9 +225,10 @@
   .runner-summary-column {
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    top: 98px;
-    max-height: calc(100dvh - 122px);
+    gap: 12px;
+    top: 96px;
+    max-height: none;
+    overflow: visible;
   }
   .runner-pipeline-list {
     display: flex;

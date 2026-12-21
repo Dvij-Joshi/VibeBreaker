@@ -2590,9 +2590,9 @@ export function App() {
                           </div>
                         </div>
 
-                        <div className="summary-divider" style={{ margin: '12px 0' }} />
+                        <div className="summary-divider" style={{ margin: '10px 0' }} />
 
-                        <div className="row between wrap gap-xs" style={{ marginBottom: 12 }}>
+                        <div className="row between wrap gap-xs">
                           <button
                             type="button"
                             className="ghost-btn small"
@@ -2615,17 +2615,6 @@ export function App() {
                             </span>
                           </button>
                         </div>
-
-                        <button
-                          type="button"
-                          className="primary-btn"
-                          style={{ width: '100%' }}
-                          onClick={() => void launchAudit()}
-                          disabled={running}
-                        >
-                          <span>{running ? 'Audit Running…' : 'Start audit'}</span>
-                          <ArrowRightIcon size={14} />
-                        </button>
                       </div>
                     </aside>
                   </div>
