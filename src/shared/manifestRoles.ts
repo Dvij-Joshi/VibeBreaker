@@ -161,3 +161,102 @@ export function parseManifestIntegrationsFromYaml(rawYaml: string): TargetServic
     return [];
   }
 }
+
+export function extractUrlPort(rawUrl?: string): number | null {
+  if (!rawUrl?.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.port) {
+      const n = Number(parsed.port);
+      return Number.isInteger(n) && n > 0 ? n : null;
+    }
+    return parsed.protocol === 'https:' ? 443 : 80;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Computes the next unused localhost URL port so every created project gets a distinct port address.
+ */
+export function nextUniqueLocalUrl(
+  projects: Array<{ targetUrl?: string }>,
+  basePort = 4010
+): string {
+  const usedPorts = new Set<number>();
+  for (const p of projects) {
+    const port = extractUrlPort(p.targetUrl);
+    if (port !== null) usedPorts.add(port);
+  }
+  let candidate = basePort;
+  while (usedPorts.has(candidate)) {
+    candidate += 1;
+  }
+  return `http://localhost:${candidate}`;
+}
+
+function hostConflictKey(rawUrl?: string): string | null {
+  if (!rawUrl?.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const h = parsed.hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
+      ? '__loopback__'
+      : h;
+  } catch {
+    return null;
+  }
+}
+
+export function findProjectPortConflict<T extends { id?: string; name?: string; targetUrl?: string }>(
+  projects: T[],
+  candidateUrl: string,
+  excludeId?: string
+): { project: T; port: number } | null {
+  const candidatePort = extractUrlPort(candidateUrl);
+  const candidateHost = hostConflictKey(candidateUrl);
+  if (candidatePort === null || !candidateHost) return null;
+  for (const proj of projects) {
+    if (excludeId && proj.id === excludeId) continue;
+    const existingPort = extractUrlPort(proj.targetUrl);
+    const existingHost = hostConflictKey(proj.targetUrl);
+    if (existingPort !== null && existingPort === candidatePort && existingHost === candidateHost) {
+      return { project: proj, port: candidatePort };
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts `base_url` / `app.base_url` and `app_name` from a `.breaker` YAML manifest when present.
+ */
+export function parseManifestProjectMetaFromYaml(rawYaml: string): {
+  targetUrl?: string;
+  appName?: string;
+} {
+  if (!rawYaml.trim()) return {};
+  try {
+    const doc = (yaml.load(rawYaml) ?? {}) as Record<string, unknown>;
+    const appObj = (doc?.app && typeof doc.app === 'object' ? doc.app : {}) as Record<string, unknown>;
+    const rawUrl = doc?.base_url ?? doc?.target_url ?? doc?.url ?? appObj.base_url ?? appObj.target_url;
+    const rawName = doc?.app_name ?? appObj.name ?? doc?.name;
+
+    let targetUrl: string | undefined;
+    if (typeof rawUrl === 'string' && rawUrl.trim()) {
+      try {
+        const parsed = new URL(rawUrl.trim());
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          targetUrl = rawUrl.trim().replace(/\/+$/, '');
+        }
+      } catch {
+        // Ignore invalid non-URL strings
+      }
+    }
+
+    const appName = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : undefined;
+    return { ...(targetUrl ? { targetUrl } : {}), ...(appName ? { appName } : {}) };
+  } catch {
+    return {};
+  }
+}

@@ -1,5 +1,10 @@
 import { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import {
+  findProjectPortConflict,
+  nextUniqueLocalUrl,
+  parseManifestProjectMetaFromYaml,
+} from '../shared/manifestRoles';
 import { RunRecord, TargetProject } from '../shared/types';
 import {
   AgentSymbol,
@@ -48,11 +53,11 @@ const SAFETY_CONTRACTS = [
   ['04', 'Zero Cloud Gateway Lock-in'],
 ];
 
-function emptyDraft(): TargetProject {
+function emptyDraft(existingProjects: TargetProject[] = []): TargetProject {
   return {
     id: `proj_${Date.now()}`,
     name: '',
-    targetUrl: 'http://localhost:4010',
+    targetUrl: nextUniqueLocalUrl(existingProjects),
     description: '',
     tag: 'local-docker',
     pinned: false,
@@ -155,7 +160,7 @@ export function HomeProjectsView({
           className="btn btn-dark"
           onClick={() => {
             setAuthorizeHostOnSave(true);
-            setEditing(emptyDraft());
+            setEditing(emptyDraft(projects));
           }}
         >
           <PlusIcon size={15} />
@@ -542,13 +547,39 @@ export function HomeProjectsView({
               </div>
 
               <div className="field">
-                <label>Target Base URL</label>
+                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                  <label>Target Base URL</label>
+                  {findProjectPortConflict(projects, editing.targetUrl, editing.id) && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: '2px 8px', fontSize: 12 }}
+                      onClick={() =>
+                        setEditing({
+                          ...editing,
+                          targetUrl: nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id)),
+                        })
+                      }
+                    >
+                      Assign Unique Port
+                    </button>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={editing.targetUrl}
                   onChange={(e) => setEditing({ ...editing, targetUrl: e.target.value })}
-                  placeholder="http://localhost:4010"
+                  placeholder={nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id))}
                 />
+                {(() => {
+                  const conflict = findProjectPortConflict(projects, editing.targetUrl, editing.id);
+                  if (!conflict) return null;
+                  return (
+                    <div className="tiny" style={{ color: 'var(--warn, #b45309)', marginTop: 4 }}>
+                      Port {conflict.port} is already used by "{conflict.project.name || conflict.project.targetUrl}". Give each running app a unique port or click Assign Unique Port.
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="field">
@@ -598,7 +629,14 @@ export function HomeProjectsView({
                     type="button"
                     onClick={async () => {
                       const picked = await onPickManifest();
-                      if (picked) setEditing({ ...editing, manifestYaml: picked.content });
+                      if (!picked) return;
+                      const meta = parseManifestProjectMetaFromYaml(picked.content);
+                      setEditing({
+                        ...editing,
+                        manifestYaml: picked.content,
+                        ...(meta.targetUrl ? { targetUrl: meta.targetUrl } : {}),
+                        ...(!editing.name.trim() && meta.appName ? { name: meta.appName } : {}),
+                      });
                     }}
                   >
                     <FileCodeIcon size={13} />
@@ -608,7 +646,18 @@ export function HomeProjectsView({
                 <textarea
                   rows={4}
                   value={editing.manifestYaml ?? ''}
-                  onChange={(e) => setEditing({ ...editing, manifestYaml: e.target.value })}
+                  onChange={(e) => {
+                    const yamlText = e.target.value;
+                    const meta = parseManifestProjectMetaFromYaml(yamlText);
+                    const autoDefault = nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id));
+                    const stillDefault = editing.targetUrl.trim() === autoDefault;
+                    setEditing({
+                      ...editing,
+                      manifestYaml: yamlText,
+                      ...(meta.targetUrl && stillDefault ? { targetUrl: meta.targetUrl } : {}),
+                      ...(!editing.name.trim() && meta.appName ? { name: meta.appName } : {}),
+                    });
+                  }}
                   placeholder="Optional YAML manifest..."
                 />
               </div>

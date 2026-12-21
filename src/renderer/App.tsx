@@ -2,7 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import type { AetherDesktopAPI } from '../electron/preload';
 import { isAgentReadyWithGateway, isGatewayEntryReady } from '../shared/gateway';
-import { parseManifestIntegrationsFromYaml, parseManifestRolesFromYaml } from '../shared/manifestRoles';
+import {
+  parseManifestIntegrationsFromYaml,
+  parseManifestProjectMetaFromYaml,
+  parseManifestRolesFromYaml,
+} from '../shared/manifestRoles';
 import {
   AppSettings,
   AttackSurfaceRole,
@@ -116,6 +120,10 @@ function formatElapsed(ms: number): string {
 const IDE_BREAKER_PROMPT = `Scan this codebase and create a \`security_audit.breaker\` YAML file at the repository root describing the real implemented attack surface, business features, workflows, and access rules, then add \`security_audit.breaker\` to \`.gitignore\`.
 
 Document ONLY what actually exists in source files (do NOT add vulnerability spoilers, TODO comments, real/prod secrets, or pretend middleware is attached when it is missing). Use this exact YAML structure:
+
+version: "1.0"
+app_name: My Target App
+base_url: http://localhost:4010 # exact local or staging URL & unique port for this app
 
 routes:
   - path: /api/example
@@ -741,6 +749,8 @@ export function App() {
     if (picked) {
       setManifestName(picked.fileName);
       setManifestYaml(picked.content);
+      const meta = parseManifestProjectMetaFromYaml(picked.content);
+      if (meta.targetUrl) setTargetUrl(meta.targetUrl);
       setOpenManifestAccordion(true);
     }
   };
@@ -1203,10 +1213,15 @@ export function App() {
                     });
                   }}
                   onSaveProject={async (proj, authorizeHost) => {
+                    const isNew = !projects.some((p) => p.id === proj.id);
                     const updated = await api.saveProject(proj);
                     setProjects(updated);
                     if (authorizeHost) {
                       await authorizeTargetHost(proj.targetUrl);
+                    }
+                    const saved = updated.find((p) => p.id === proj.id) ?? proj;
+                    if (isNew || proj.id === activeProjectId || !activeProjectId) {
+                      applyProjectToRunner(saved);
                     }
                   }}
                   onDeleteProject={async (id) => {
@@ -1324,14 +1339,23 @@ export function App() {
                                 <p>Define the audit scope, target, and run behavior.</p>
                               </div>
                             </div>
-                            <span className={`runner-ready-pill ${runnerReadyState ? 'is-ready' : 'is-warn'}`}>
-                              <span className="runner-ready-dot" aria-hidden="true" />
-                              <span>
-                                {runnerReadyState
-                                  ? `Ready: ${targetUrl || 'target'}`
-                                  : `Allowlist needed: ${runnerTargetHost?.host}`}
+                            {runnerReadyState ? (
+                              <span className="runner-ready-pill is-ready">
+                                <span className="runner-ready-dot" aria-hidden="true" />
+                                <span>{`Ready: ${targetUrl || 'target'}`}</span>
                               </span>
-                            </span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="runner-ready-pill is-warn"
+                                style={{ border: 'none', cursor: 'pointer' }}
+                                title="Click to add this target host:port to Settings Allowlist (NFR-1)"
+                                onClick={() => void authorizeTargetHost(targetUrl)}
+                              >
+                                <span className="runner-ready-dot" aria-hidden="true" />
+                                <span>Allowlist needed: {runnerTargetHost?.host} (Click to allow)</span>
+                              </button>
+                            )}
                           </div>
 
                           <div className="mission-fields-grid">

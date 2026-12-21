@@ -5,7 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { acquireRunSessionContext, analyzeResultsAndAdapt, compileFinalReport, consolidateFindings, designTestCases, normalizeRoutePath, parseManifestYaml, reconcileManifest, runLiveRecon } from '../src/core/agents.ts';
-import { parseManifestIntegrationsFromYaml, parseManifestRolesFromYaml } from '../src/shared/manifestRoles.ts';
+import {
+  findProjectPortConflict,
+  nextUniqueLocalUrl,
+  parseManifestIntegrationsFromYaml,
+  parseManifestProjectMetaFromYaml,
+  parseManifestRolesFromYaml,
+} from '../src/shared/manifestRoles.ts';
 import { splitCaseOutcomes } from '../src/shared/caseOutcomes.ts';
 import { createDockerBrowserAdapter, filterBrowserActionsForScope } from '../src/core/browser-adapter.ts';
 import {
@@ -4625,7 +4631,7 @@ test('acquireRunSessionContext preserves configured keys, seeds unconfigured key
       dryRun: false,
       safety: settings.safety,
       signal: new AbortController().signal,
-      emit: () => {},
+      emit: () => { },
       saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
         store.saveArtifact(name, content, ext),
       guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(1200), new KillSwitch()),
@@ -4688,4 +4694,36 @@ routes:
     srv.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('nextUniqueLocalUrl, findProjectPortConflict, and parseManifestProjectMetaFromYaml assign unique ports and avoid 4010 duplicates', () => {
+  assert.equal(nextUniqueLocalUrl([]), 'http://localhost:4010');
+  assert.equal(
+    nextUniqueLocalUrl([{ targetUrl: 'http://localhost:4010' }]),
+    'http://localhost:4011'
+  );
+  assert.equal(
+    nextUniqueLocalUrl([
+      { targetUrl: 'http://localhost:4010' },
+      { targetUrl: 'http://127.0.0.1:4011' },
+      { targetUrl: 'http://localhost:4030' },
+    ]),
+    'http://localhost:4012'
+  );
+
+  const projects = [
+    { id: 'p1', name: 'Storefront', targetUrl: 'http://localhost:4010' },
+    { id: 'p2', name: 'Prod Site', targetUrl: 'https://app.example.com' },
+  ];
+  assert.equal(findProjectPortConflict(projects, 'http://127.0.0.1:4010')?.project.id, 'p1');
+  assert.equal(findProjectPortConflict(projects, 'http://localhost:4010', 'p1'), null);
+  assert.equal(findProjectPortConflict(projects, 'https://other.example.com'), null);
+
+  const meta = parseManifestProjectMetaFromYaml(`
+version: "1.0"
+app_name: "HelpPulse AI QA Copilot"
+base_url: "http://127.0.0.1:4030/"
+`);
+  assert.equal(meta.appName, 'HelpPulse AI QA Copilot');
+  assert.equal(meta.targetUrl, 'http://127.0.0.1:4030');
 });
