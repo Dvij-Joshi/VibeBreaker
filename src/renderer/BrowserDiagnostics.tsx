@@ -22,7 +22,7 @@ interface BrowserDiagnosticsProps {
 
 export function BrowserDiagnostics({
   api,
-  defaultTargetUrl = 'http://localhost:4010',
+  defaultTargetUrl = '',
   onInspectArtifact,
 }: BrowserDiagnosticsProps) {
   const [adapter, setAdapter] = useState<'checking' | 'ok' | 'missing' | 'error'>('checking');
@@ -40,23 +40,14 @@ export function BrowserDiagnostics({
 
   useEffect(() => {
     if (!defaultTargetUrl?.trim()) return;
-    setLhUrl(defaultTargetUrl);
-    setSimUrl(defaultTargetUrl);
+    if (!lhRunning) setLhUrl(defaultTargetUrl);
+    if (!simRunning) setSimUrl(defaultTargetUrl);
   }, [defaultTargetUrl]);
   const [stackStatus, setStackStatus] = useState<{
     browserReady: boolean;
     locustReady: boolean;
     toxiproxyReady: boolean;
   } | null>(null);
-
-  useEffect(() => {
-    if (defaultTargetUrl && !lhRunning) {
-      setLhUrl(defaultTargetUrl);
-    }
-    if (defaultTargetUrl && !simRunning) {
-      setSimUrl(defaultTargetUrl);
-    }
-  }, [defaultTargetUrl]);
 
   useEffect(() => {
     let mounted = true;
@@ -166,21 +157,8 @@ export function BrowserDiagnostics({
               type="text"
               value={lhUrl}
               onChange={(e) => setLhUrl(e.target.value)}
-              placeholder="http://localhost:4010"
+              placeholder="Enter target URL (e.g. http://localhost:3000)"
             />
-          </div>
-          <div className="field lh-preset-field">
-            <label htmlFor="lighthouse-profile">Network and device preset</label>
-            <select id="lighthouse-profile"
-              value={lhPreset}
-              onChange={(e) => setLhPreset(e.target.value as LighthousePreset)}
-            >
-              {(Object.keys(LIGHTHOUSE_PRESET_COPY) as LighthousePreset[]).map((key) => (
-                <option key={key} value={key}>
-                  {LIGHTHOUSE_PRESET_COPY[key].shortLabel}
-                </option>
-              ))}
-            </select>
           </div>
           <button
             type="button"
@@ -223,7 +201,10 @@ export function BrowserDiagnostics({
                   <motion.span layoutId="lhPresetIndicator" className="master-indicator" transition={SPRING_SNAPPY} />
                 )}
                 <span className="preset-guide-tag mono">{info.tag}</span>
-                <span className="preset-guide-text">{info.description}</span>
+                <span className="preset-guide-meta">
+                  <span className="preset-guide-title">{info.shortLabel}</span>
+                  <span className="preset-guide-text">{info.description}</span>
+                </span>
               </button>
             );
           })}
@@ -307,21 +288,8 @@ export function BrowserDiagnostics({
               type="text"
               value={simUrl}
               onChange={(e) => setSimUrl(e.target.value)}
-              placeholder="http://localhost:4010"
+              placeholder="Enter target URL (e.g. http://localhost:3000)"
             />
-          </div>
-          <div className="field lh-preset-field">
-            <label htmlFor="traffic-profile">Traffic preset</label>
-            <select id="traffic-profile"
-              value={simPreset}
-              onChange={(e) => setSimPreset(e.target.value as SimulationPreset)}
-            >
-              {(Object.keys(SIMULATION_PRESET_COPY) as SimulationPreset[]).map((key) => (
-                <option key={key} value={key}>
-                  {SIMULATION_PRESET_COPY[key].shortLabel}
-                </option>
-              ))}
-            </select>
           </div>
           <div className="field lh-preset-field">
             <label htmlFor="container-name">Container telemetry (optional)</label>
@@ -377,7 +345,10 @@ export function BrowserDiagnostics({
                   <motion.span layoutId="simPresetIndicator" className="master-indicator" transition={SPRING_SNAPPY} />
                 )}
                 <span className="preset-guide-tag mono">{info.tag}</span>
-                <span className="preset-guide-text">{info.description}</span>
+                <span className="preset-guide-meta">
+                  <span className="preset-guide-title">{info.shortLabel}</span>
+                  <span className="preset-guide-text">{info.description}</span>
+                </span>
               </button>
             );
           })}

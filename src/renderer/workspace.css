@@ -77,12 +77,9 @@
     color: var(--ink);
     border-color: var(--ink);
   }
-  :is(.btn, .ghost-btn, .icon-btn, .seg-btn:not(.is-selected), .project-menu button):enabled:hover { background: var(--selection); color: var(--ink); }
-  :is(.primary-btn, .btn-primary, .btn-dark, .seg-btn.is-selected:not(.has-indicator)):enabled:hover,
   .seg-btn.is-selected:not(.has-indicator) { background: var(--ink); color: var(--signal); }
   .seg-btn.has-indicator { background: transparent; border: 0; }
-  .seg-btn.has-indicator.is-selected,
-  .seg-btn.has-indicator.is-selected:enabled:hover { background: transparent; color: var(--signal); }
+  .seg-btn.has-indicator.is-selected { background: transparent; color: var(--signal); }
   .seg-indicator {
     position: absolute;
     inset: 0;
@@ -92,12 +89,26 @@
     pointer-events: none;
   }
   .seg-btn.has-indicator .seg-text { position: relative; z-index: 1; }
-  :is(.primary-btn, .btn-primary, .btn-dark):enabled:hover {
-    box-shadow: 0 4px 12px -4px color-mix(in oklch, var(--ink) 35%, transparent);
-  }
-  :is(.check-module-card, .preset-guide-row, .agent-role-tile, .wf-node):hover {
-    border-color: var(--ink);
-    transform: translateY(-1px);
+  @media (hover: hover) and (pointer: fine) {
+    :is(.btn, .ghost-btn, .icon-btn, .seg-btn:not(.is-selected), .project-menu button):enabled:hover {
+      background: var(--selection);
+      color: var(--ink);
+    }
+    :is(.primary-btn, .btn-primary, .btn-dark, .seg-btn.is-selected:not(.has-indicator)):enabled:hover {
+      background: var(--ink);
+      color: var(--signal);
+    }
+    .seg-btn.has-indicator.is-selected:enabled:hover {
+      background: transparent;
+      color: var(--signal);
+    }
+    :is(.primary-btn, .btn-primary, .btn-dark):enabled:hover {
+      box-shadow: 0 4px 12px -4px color-mix(in oklch, var(--ink) 35%, transparent);
+    }
+    :is(.check-module-card, .preset-guide-row, .agent-role-tile, .wf-node):hover {
+      border-color: var(--ink);
+      transform: translateY(-1px);
+    }
   }
   :is(.check-box-ui, .runner-step-circle, .runner-stepper-track, .accordion-chevron) {
     transition: transform 180ms var(--ease-out), background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out);
@@ -152,8 +163,14 @@
     font-size: 14px;
     border-radius: var(--control-radius);
   }
-  .nav-item:hover:not(.active), .sidebar .icon-btn:hover { background: var(--banner); }
-  .nav-item:hover:not(.active) { transform: translateX(2px); }
+  .sidebar .nav-item:nth-child(6),
+  .sidebar .nav-rail > .ui-tooltip-trigger:nth-child(6) {
+    margin-top: 0;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .nav-item:hover:not(.active), .sidebar .icon-btn:hover { background: var(--banner); }
+    .nav-item:hover:not(.active) { transform: translateX(2px); }
+  }
   .sidebar .nav-item.active { background: transparent; color: var(--signal); }
   .sidebar .nav-active-pill {
     position: absolute;
@@ -179,15 +196,36 @@
     scrollbar-gutter: auto;
   }
   .pages-viewport { max-width: none; position: relative; }
-  .page-stage, .page-section { gap: 16px; padding-inline: var(--gutter); }
-  .project-page { gap: 0; }
+  .page-stage, .page-section { gap: 20px; padding-inline: var(--gutter); }
+  .project-page { gap: var(--section-space, 20px); }
   .page-header, .page-head {
+    position: sticky;
+    top: 0;
+    z-index: 30;
     margin: 0 calc(-1 * var(--gutter)) 8px;
     padding: 14px var(--gutter);
-    min-height: 78px;
-    background: var(--banner);
+    min-height: 82px;
+    align-items: center;
+    background: color-mix(in oklch, var(--banner) 88%, white);
+    backdrop-filter: blur(14px) saturate(145%);
+    -webkit-backdrop-filter: blur(14px) saturate(145%);
+    border-bottom: 1px solid color-mix(in oklch, var(--ink) 12%, transparent);
   }
-  .project-page .page-header { margin-bottom: 24px; }
+  .project-page .page-header {
+    padding-bottom: 14px;
+    margin-bottom: 0;
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .page-header, .page-head {
+      background: var(--banner);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+  }
+  .runner-summary-column {
+    top: 98px;
+    max-height: calc(100dvh - 130px);
+  }
   .page-title, .page-head h1 { font: 600 22px var(--font-sans); letter-spacing: -.5px; }
   .page-head > div:first-child, .page-header > div:first-child { flex: 1 1 auto; min-width: 0; }
   .panel-head, .card-title { font-size: 16px; flex-wrap: wrap; }
@@ -280,14 +318,16 @@
     color: var(--tide);
     transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
   }
-  :is(tbody tr, .project-card, .audit-row):hover { background: var(--hover); }
-  .projects-grid .project-card:hover {
-    border-color: var(--ink);
-    transform: translateY(-1.5px);
-    box-shadow: 0 8px 20px -10px color-mix(in oklch, var(--ink) 28%, transparent);
+  @media (hover: hover) and (pointer: fine) {
+    :is(tbody tr, .project-card, .audit-row):hover { background: var(--hover); }
+    .projects-grid .project-card:hover {
+      border-color: var(--ink);
+      transform: translateY(-1.5px);
+      box-shadow: 0 8px 20px -10px color-mix(in oklch, var(--ink) 28%, transparent);
+    }
+    .audit-row:hover svg:last-child { transform: translateX(3px); }
   }
   .audit-row svg:last-child { transition: transform 150ms var(--ease-out); }
-  .audit-row:hover svg:last-child { transform: translateX(3px); }
   .project-menu {
     transform-origin: top right;
     transition:
@@ -395,9 +435,29 @@
     color: var(--ink);
     font-variant-numeric: tabular-nums;
   }
+  .check-box-ui svg {
+    transition: transform 150ms var(--ease-out), opacity 130ms var(--ease-out);
+  }
+  @starting-style {
+    .check-box-ui svg {
+      opacity: 0;
+      transform: scale(0.65);
+    }
+  }
+  .preset-guide-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .preset-guide-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    line-height: 1.3;
+  }
   .token-bar-track {
     display: flex;
-    gap: 2px;
     height: 7px;
     margin: 7px 0 8px;
     border-radius: 999px;
@@ -407,6 +467,7 @@
   .token-bar-seg {
     height: 100%;
     min-width: 0;
+    box-shadow: inset -1px 0 0 color-mix(in oklch, white 75%, transparent);
   }
   .token-bar-seg.phase-planning { background: var(--ink); }
   .token-bar-seg.phase-browser { background: var(--signal); }

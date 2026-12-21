@@ -16,77 +16,77 @@ export const SPRING_QUICK = {
 
 export const SPRING_SNAPPY = {
   type: 'spring' as const,
-  duration: 0.32,
+  duration: 0.26,
   bounce: 0,
 };
 
 export const SPRING_GENTLE = {
   type: 'spring' as const,
-  duration: 0.42,
+  duration: 0.34,
   bounce: 0,
 };
 
+const EASE_OUT_FAST = {
+  duration: 0.18,
+  ease: [0.23, 1, 0.32, 1] as const,
+};
+
 const pageVariants = {
-  enter: (direction: number) => ({
+  enter: (reduced: boolean) => ({
     opacity: 0.01,
-    y: direction >= 0 ? 18 : -18,
-    scale: 0.992,
+    ...(reduced ? {} : { filter: 'blur(2px)' }),
   }),
   center: {
     opacity: 1,
-    y: 0,
-    scale: 1,
+    filter: 'blur(0px)',
+    transitionEnd: { filter: 'none' },
   },
-  exit: (direction: number) => ({
+  exit: (reduced: boolean) => ({
     opacity: 0,
-    y: direction >= 0 ? -12 : 12,
-    scale: 0.995,
+    ...(reduced ? {} : { filter: 'blur(1.5px)' }),
   }),
 };
 
 const panelVariants = {
   enter: (direction: number) => ({
     opacity: 0.01,
-    x: direction >= 0 ? 14 : -14,
-    scale: 0.995,
+    x: direction >= 0 ? 10 : -10,
   }),
   center: {
     opacity: 1,
     x: 0,
-    scale: 1,
   },
   exit: (direction: number) => ({
     opacity: 0,
-    x: direction >= 0 ? -10 : 10,
-    scale: 0.995,
+    x: direction >= 0 ? -8 : 8,
   }),
 };
 
 /**
- * Directional, interruptible spatial transition between top-level navigation views.
- * Moves along the rail axis (downward = glides upward, upward = glides downward) using popLayout so rapid clicks never block.
+ * Peer-level blur-masked crossfade between top-level navigation views without ancestor transforms
+ * so sticky page headers remain locked cleanly at the top of the scroll container.
  */
 export function PageTransition({
   routeKey,
-  direction = 1,
+  direction: _direction = 1,
   children,
 }: {
   routeKey: string;
   direction?: number;
   children: ReactNode;
 }) {
+  const prefersReduced = Boolean(useReducedMotion());
   return (
-    <AnimatePresence mode="popLayout" initial={false} custom={direction}>
+    <AnimatePresence mode="popLayout" initial={false} custom={prefersReduced}>
       <motion.div
         key={routeKey}
-        custom={direction}
+        custom={prefersReduced}
         variants={pageVariants}
         initial="enter"
         animate="center"
         exit="exit"
-        transition={SPRING_SNAPPY}
+        transition={prefersReduced ? { duration: 0.14 } : EASE_OUT_FAST}
         className="page-pane"
-        style={{ transformOrigin: direction >= 0 ? 'top center' : 'bottom center' }}
       >
         {children}
       </motion.div>

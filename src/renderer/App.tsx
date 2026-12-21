@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { motion, MotionConfig } from 'motion/react';
+import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import type { AetherDesktopAPI } from '../electron/preload';
 import { isAgentReadyWithGateway, isGatewayEntryReady } from '../shared/gateway';
 import {
@@ -63,6 +63,7 @@ import {
   ModalDialog,
   PageTransition,
   PanelSwitch,
+  SPRING_QUICK,
   SPRING_SNAPPY,
   SpringNumber,
   SwapButtonLabel,
@@ -226,6 +227,7 @@ export function App() {
   const tabDirection = TAB_ORDER[tab] >= TAB_ORDER[prevTabRef.current] ? 1 : -1;
   useEffect(() => {
     prevTabRef.current = tab;
+    mainAreaRef.current?.scrollTo({ top: 0 });
   }, [tab]);
   const mainAreaRef = useRef<HTMLElement>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -259,7 +261,7 @@ export function App() {
 
   // Runner form state
   const [auditLabel, setAuditLabel] = useState('');
-  const [targetUrl, setTargetUrl] = useState('http://localhost:4010');
+  const [targetUrl, setTargetUrl] = useState('');
   const [manifestYaml, setManifestYaml] = useState('');
   const [manifestName, setManifestName] = useState<string | null>(null);
   const [showIdePrompt, setShowIdePrompt] = useState(false);
@@ -1344,6 +1346,9 @@ export function App() {
                         setActiveProjectId(null);
                         localStorage.removeItem('activeProjectId');
                         setSelectedRunId(null);
+                        setTargetUrl('');
+                        setManifestYaml('');
+                        setManifestName(null);
                       }
                     }
                   }}
@@ -1365,6 +1370,7 @@ export function App() {
                   <div className="page-head">
                     <div>
                       <h1>Audit runner</h1>
+                      <p>Configure target checks, load limits, browser probes, and traffic profiles.</p>
                     </div>
                     <div className="row wrap gap-xs">
                       {projects.length > 0 && (
@@ -1444,10 +1450,12 @@ export function App() {
                                 <h2>Run settings</h2>
                               </div>
                             </div>
-                            {runnerReadyState ? (
+                            {!targetUrl.trim() ? (
+                              <span className="pill">Enter target URL</span>
+                            ) : runnerReadyState ? (
                               <span className="runner-ready-pill is-ready">
                                 <span className="runner-ready-dot" aria-hidden="true" />
-                                <span>{`Ready: ${targetUrl || 'target'}`}</span>
+                                <span>{`Ready: ${targetUrl}`}</span>
                               </span>
                             ) : (
                               <button
@@ -1489,7 +1497,7 @@ export function App() {
                                   value={targetUrl}
                                   onFocus={() => setActiveRunnerStep('configure')}
                                   onChange={(e) => setTargetUrl(e.target.value)}
-                                  placeholder="http://localhost:4020"
+                                  placeholder="Enter target URL (e.g. http://localhost:3000)"
                                 />
                               </div>
                             </div>
@@ -1831,38 +1839,7 @@ export function App() {
                                   </div>
                                 )}
 
-                                <div className="grid-2 runner-aligned-grid" style={{ marginBottom: 8 }}>
-                                  <div className="field">
-                                    <label htmlFor="traffic-mix">Traffic &amp; Network Mix</label>
-                                    <select id="traffic-mix"
-                                      value={simulationPreset}
-                                      onChange={(e) => {
-                                        setSimulationPreset(e.target.value as SimulationPreset);
-                                        if (!runSimulation) setRunSimulation(true);
-                                      }}
-                                    >
-                                      {(Object.keys(SIMULATION_PRESET_COPY) as SimulationPreset[]).map((key) => (
-                                        <option key={key} value={key}>
-                                          {SIMULATION_PRESET_COPY[key].shortLabel}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </div>
-                                  <div className="field">
-                                    <label htmlFor="container-telemetry">Docker Container Telemetry (optional)</label>
-                                    <input id="container-telemetry"
-                                      type="text"
-                                      value={simulationContainer}
-                                      onChange={(e) => setSimulationContainer(e.target.value)}
-                                      placeholder="Auto-detect by port (or enter name)"
-                                    />
-                                    <span className="field-hint">
-                                      Samples CPU/RAM &amp; scrapes <code>/metrics</code> automatically if exposed.
-                                    </span>
-                                  </div>
-                                </div>
-
-                                <div className="preset-guide-list">
+                                <div className="preset-guide-list" style={{ marginBottom: 12 }}>
                                   {(Object.keys(SIMULATION_PRESET_COPY) as SimulationPreset[]).map((key) => {
                                     const info = SIMULATION_PRESET_COPY[key];
                                     const active = simulationPreset === key;
@@ -1870,57 +1847,40 @@ export function App() {
                                       <button
                                         key={key}
                                         type="button"
-                                        className={`preset-guide-row ${active ? 'is-active' : ''}`}
+                                        className={`preset-guide-row has-indicator ${active ? 'is-active' : ''}`}
                                         onClick={() => {
                                           setSimulationPreset(key);
                                           if (!runSimulation) setRunSimulation(true);
                                         }}
                                       >
+                                        {active && (
+                                          <motion.span
+                                            layoutId="runnerSimPresetIndicator"
+                                            className="master-indicator"
+                                            transition={SPRING_QUICK}
+                                          />
+                                        )}
                                         <span className="preset-guide-tag mono">{info.tag}</span>
-                                        <span className="preset-guide-text">{info.description}</span>
+                                        <span className="preset-guide-meta">
+                                          <span className="preset-guide-title">{info.shortLabel}</span>
+                                          <span className="preset-guide-text">{info.description}</span>
+                                        </span>
                                       </button>
                                     );
                                   })}
+                                </div>
 
-                                  <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
-                                    <div className="row between wrap gap-xs mb-sm">
-                                      <div>
-                                        <strong>Target Service API Keys (External AI / API Exploits)</strong>
-                                        <div className="muted tiny">
-                                          {detectedManifestIntegrations.length > 0
-                                            ? `Detected ${detectedManifestIntegrations.length} external API integration(s) — supply a key or pick one from your Gateway Pool to exercise live AI/API flows.`
-                                            : 'Optional: inject a test API key (e.g. Groq) into target settings before running if your target app is unconfigured.'}
-                                        </div>
-                                      </div>
-                                      {detectedManifestIntegrations.length === 0 && (
-                                        <button
-                                          type="button"
-                                          className="ghost-btn small"
-                                          onClick={() => setShowCustomServiceKey((v) => !v)}
-                                        >
-                                          <span>{showCustomServiceKey ? 'Hide API Key Input' : '+ Add Target API Key'}</span>
-                                        </button>
-                                      )}
-                                    </div>
-                                    {renderServiceKeyCards(
-                                      detectedManifestIntegrations.length > 0
-                                        ? detectedManifestIntegrations
-                                        : showCustomServiceKey
-                                          ? [
-                                              {
-                                                id: 'custom_service',
-                                                name: 'Target Service API Key',
-                                                provider: 'groq',
-                                                keyField: 'groqApiKey',
-                                                settingsRoute: 'PATCH /api/admin/settings',
-                                                role: 'admin',
-                                                inferred: true,
-                                              },
-                                            ]
-                                          : [],
-                                      detectedManifestIntegrations.length === 0
-                                    )}
-                                  </div>
+                                <div className="field">
+                                  <label htmlFor="container-telemetry">Docker Container Telemetry (optional)</label>
+                                  <input id="container-telemetry"
+                                    type="text"
+                                    value={simulationContainer}
+                                    onChange={(e) => setSimulationContainer(e.target.value)}
+                                    placeholder="Auto-detect by port (or enter name)"
+                                  />
+                                  <span className="field-hint">
+                                    Samples CPU/RAM &amp; scrapes <code>/metrics</code> automatically if exposed.
+                                  </span>
                                 </div>
                               </div>
                           </div>
@@ -1975,23 +1935,6 @@ export function App() {
                                   </div>
                                 )}
 
-                                <div className="field" style={{ marginBottom: 8 }}>
-                                  <label htmlFor="device-network">Device &amp; Network Throttling</label>
-                                  <select id="device-network"
-                                    value={lighthousePreset}
-                                    onChange={(e) => {
-                                      setLighthousePreset(e.target.value as LighthousePreset);
-                                      if (!runLighthouse) setRunLighthouse(true);
-                                    }}
-                                  >
-                                    {(Object.keys(LIGHTHOUSE_PRESET_COPY) as LighthousePreset[]).map((key) => (
-                                      <option key={key} value={key}>
-                                        {LIGHTHOUSE_PRESET_COPY[key].shortLabel}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </div>
-
                                 <div className="preset-guide-list">
                                   {(Object.keys(LIGHTHOUSE_PRESET_COPY) as LighthousePreset[]).map((key) => {
                                     const info = LIGHTHOUSE_PRESET_COPY[key];
@@ -2000,57 +1943,27 @@ export function App() {
                                       <button
                                         key={key}
                                         type="button"
-                                        className={`preset-guide-row ${active ? 'is-active' : ''}`}
+                                        className={`preset-guide-row has-indicator ${active ? 'is-active' : ''}`}
                                         onClick={() => {
                                           setLighthousePreset(key);
                                           if (!runLighthouse) setRunLighthouse(true);
                                         }}
                                       >
+                                        {active && (
+                                          <motion.span
+                                            layoutId="runnerDevicePresetIndicator"
+                                            className="master-indicator"
+                                            transition={SPRING_QUICK}
+                                          />
+                                        )}
                                         <span className="preset-guide-tag mono">{info.tag}</span>
-                                        <span className="preset-guide-text">{info.description}</span>
+                                        <span className="preset-guide-meta">
+                                          <span className="preset-guide-title">{info.shortLabel}</span>
+                                          <span className="preset-guide-text">{info.description}</span>
+                                        </span>
                                       </button>
                                     );
                                   })}
-
-                                  <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
-                                    <div className="row between wrap gap-xs mb-sm">
-                                      <div>
-                                        <strong>Target Service API Keys (External AI / API Exploits)</strong>
-                                        <div className="muted tiny">
-                                          {detectedManifestIntegrations.length > 0
-                                            ? `Detected ${detectedManifestIntegrations.length} external API integration(s) — supply a key or pick one from your Gateway Pool to exercise live AI/API flows.`
-                                            : 'Optional: inject a test API key (e.g. Groq) into target settings before running if your target app is unconfigured.'}
-                                        </div>
-                                      </div>
-                                      {detectedManifestIntegrations.length === 0 && (
-                                        <button
-                                          type="button"
-                                          className="ghost-btn small"
-                                          onClick={() => setShowCustomServiceKey((v) => !v)}
-                                        >
-                                          <span>{showCustomServiceKey ? 'Hide API Key Input' : '+ Add Target API Key'}</span>
-                                        </button>
-                                      )}
-                                    </div>
-                                    {renderServiceKeyCards(
-                                      detectedManifestIntegrations.length > 0
-                                        ? detectedManifestIntegrations
-                                        : showCustomServiceKey
-                                          ? [
-                                              {
-                                                id: 'custom_service',
-                                                name: 'Target Service API Key',
-                                                provider: 'groq',
-                                                keyField: 'groqApiKey',
-                                                settingsRoute: 'PATCH /api/admin/settings',
-                                                role: 'admin',
-                                                inferred: true,
-                                              },
-                                            ]
-                                          : [],
-                                      detectedManifestIntegrations.length === 0
-                                    )}
-                                  </div>
                                 </div>
                               </div>
                           </div>
@@ -2376,20 +2289,48 @@ export function App() {
                                 </span>
                               </div>
                               <div className="summary-chip-grid">
-                                {enabledModuleChips.length > 0 ? (
-                                  enabledModuleChips.map((chip) => (
-                                    <span key={chip} className="summary-module-chip">
-                                      {chip}
-                                    </span>
-                                  ))
-                                ) : (
-                                  <span className="summary-module-chip">API Recon Baseline</span>
-                                )}
-                                {configuredRoleCount > 0 && (
-                                  <span className="summary-module-chip">
-                                    {configuredRoleCount} Role Login{configuredRoleCount === 1 ? '' : 's'}
-                                  </span>
-                                )}
+                                <AnimatePresence mode="popLayout" initial={false}>
+                                  {enabledModuleChips.length > 0 ? (
+                                    enabledModuleChips.map((chip) => (
+                                      <motion.span
+                                        key={chip}
+                                        layout="position"
+                                        initial={{ opacity: 0, scale: 0.9 }}
+                                        animate={{ opacity: 1, scale: 1 }}
+                                        exit={{ opacity: 0, scale: 0.9 }}
+                                        transition={SPRING_QUICK}
+                                        className="summary-module-chip"
+                                      >
+                                        {chip}
+                                      </motion.span>
+                                    ))
+                                  ) : (
+                                    <motion.span
+                                      key="baseline"
+                                      layout="position"
+                                      initial={{ opacity: 0, scale: 0.9 }}
+                                      animate={{ opacity: 1, scale: 1 }}
+                                      exit={{ opacity: 0, scale: 0.9 }}
+                                      transition={SPRING_QUICK}
+                                      className="summary-module-chip"
+                                    >
+                                      API Recon Baseline
+                                    </motion.span>
+                                  )}
+                                  {configuredRoleCount > 0 && (
+                                    <motion.span
+                                      key="role-logins"
+                                      layout="position"
+                                      initial={{ opacity: 0, scale: 0.9 }}
+                                      animate={{ opacity: 1, scale: 1 }}
+                                      exit={{ opacity: 0, scale: 0.9 }}
+                                      transition={SPRING_QUICK}
+                                      className="summary-module-chip"
+                                    >
+                                      {configuredRoleCount} Role Login{configuredRoleCount === 1 ? '' : 's'}
+                                    </motion.span>
+                                  )}
+                                </AnimatePresence>
                               </div>
                             </div>
                           </div>
@@ -2526,7 +2467,7 @@ export function App() {
                           </div>
                         </CollapsibleSection>
 
-                        {(!dryRunOverride && (!browserTesting || !browserInternals)) && (
+                        <CollapsibleSection open={!dryRunOverride && (!browserTesting || !browserInternals)}>
                           <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 12 }}>
                             <span>
                               {!browserTesting
@@ -2546,21 +2487,21 @@ export function App() {
                               Enable
                             </button>
                           </div>
-                        )}
+                        </CollapsibleSection>
 
-                        {missingCoreAgents && (
+                        <CollapsibleSection open={missingCoreAgents}>
                           <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 10 }}>
                             <span>Enable a provider in the LLM gateway.</span>
                             <button type="button" className="ghost-btn small" onClick={() => setTab('gateway')}>
                               LLM Gateway
                             </button>
                           </div>
-                        )}
+                        </CollapsibleSection>
 
-                        {!dryRunOverride && settings && runnerTargetHost && !runnerHostAllowlisted && (
+                        <CollapsibleSection open={Boolean(!dryRunOverride && settings && runnerTargetHost && !runnerHostAllowlisted)}>
                           <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 10 }}>
                             <span>
-                              <code>{runnerTargetHost.host}</code> is outside the allowlist.
+                              <code>{runnerTargetHost?.host}</code> is outside the allowlist.
                             </span>
                             <button
                               type="button"
@@ -2570,16 +2511,16 @@ export function App() {
                               Authorize
                             </button>
                           </div>
-                        )}
+                        </CollapsibleSection>
 
-                        {!missingCoreAgents && settings && browserTesting && !browserDecisionReady && (
+                        <CollapsibleSection open={Boolean(!missingCoreAgents && settings && browserTesting && !browserDecisionReady)}>
                           <div className="alert-warn row between gap-xs wrap" style={{ marginTop: 10 }}>
                             <span>Browser Decision virtual key has no active API — deterministic Chromium probes will run.</span>
                             <button type="button" className="ghost-btn small" onClick={() => setTab('gateway')}>
                               LLM Gateway
                             </button>
                           </div>
-                        )}
+                        </CollapsibleSection>
                       </div>
                     </aside>
                   </div>

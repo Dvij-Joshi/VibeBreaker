@@ -84,11 +84,11 @@ function ProjectMark({ id }: { id: string }) {
 }
 
 
-function emptyDraft(existingProjects: TargetProject[] = []): TargetProject {
+function emptyDraft(): TargetProject {
   return {
     id: `proj_${Date.now()}`,
     name: '',
-    targetUrl: nextUniqueLocalUrl(existingProjects),
+    targetUrl: '',
     description: '',
     tag: 'local-docker',
     pinned: false,
@@ -165,7 +165,7 @@ export function HomeProjectsView({
   const addProject = (
     <button type="button" className="btn btn-dark" onClick={() => {
       setAuthorizeHostOnSave(true);
-      setEditing(emptyDraft(projects));
+      setEditing(emptyDraft());
     }}>
       <PlusIcon size={15} /> New project
     </button>
@@ -174,7 +174,10 @@ export function HomeProjectsView({
   return (
     <div className="page-stage project-page">
       <header className="page-header">
-        <h1 className="page-title">Projects</h1>
+        <div>
+          <h1 className="page-title">Projects</h1>
+          <p className="page-subtitle">Save target apps, manifests and audit history.</p>
+        </div>
         {projects.length > 0 && addProject}
       </header>
 
@@ -387,7 +390,7 @@ export function HomeProjectsView({
                 id="project-targetUrl"
                 value={editing.targetUrl}
                 onChange={(e) => setEditing({ ...editing, targetUrl: e.target.value })}
-                placeholder={nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id))}
+                placeholder="Enter target URL (e.g. http://localhost:3000)"
               />
               {(() => {
                 const conflict = findProjectPortConflict(projects, editing.targetUrl, editing.id);
@@ -471,12 +474,10 @@ export function HomeProjectsView({
                 onChange={(e) => {
                   const yamlText = e.target.value;
                   const meta = parseManifestProjectMetaFromYaml(yamlText);
-                  const autoDefault = nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id));
-                  const stillDefault = editing.targetUrl.trim() === autoDefault;
                   setEditing({
                     ...editing,
                     manifestYaml: yamlText,
-                    ...(meta.targetUrl && stillDefault ? { targetUrl: meta.targetUrl } : {}),
+                    ...(meta.targetUrl && !editing.targetUrl.trim() ? { targetUrl: meta.targetUrl } : {}),
                     ...(!editing.name.trim() && meta.appName ? { name: meta.appName } : {}),
                   });
                 }}
