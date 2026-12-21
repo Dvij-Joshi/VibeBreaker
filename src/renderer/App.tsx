@@ -2522,6 +2522,111 @@ export function App() {
                           </div>
                         </CollapsibleSection>
                       </div>
+
+                      <div className="audit-summary-card">
+                        <div className="runner-card-header" style={{ marginBottom: 12 }}>
+                          <div className="runner-card-title-group">
+                            <span className="runner-header-icon neutral">
+                              <ZapIcon size={16} />
+                            </span>
+                            <div>
+                              <h2>Execution pipeline</h2>
+                            </div>
+                          </div>
+                          <span className={`pill ${dryRunOverride ? 'sev-medium' : 'pill-accent'}`}>
+                            {dryRunOverride ? 'Dry-Run' : 'Live Audit'}
+                          </span>
+                        </div>
+
+                        <div className="runner-pipeline-list">
+                          <div className="runner-pipeline-row">
+                            <span className="runner-pipeline-step">
+                              <span className="runner-pipeline-num">1</span>
+                              <span>Recon &amp; Case Design</span>
+                            </span>
+                            <span className="muted tiny">
+                              {manifestStats ? `${manifestStats.routes} manifest routes` : 'Live crawl'}
+                            </span>
+                          </div>
+
+                          <div className={`runner-pipeline-row ${requireApproval ? '' : 'is-dim'}`}>
+                            <span className="runner-pipeline-step">
+                              <span className="runner-pipeline-num">2</span>
+                              <span>Plan Review Gate</span>
+                            </span>
+                            <span className="muted tiny">
+                              {requireApproval ? 'Pause for approval' : 'Auto-run'}
+                            </span>
+                          </div>
+
+                          <div className={`runner-pipeline-row ${dryRunOverride ? 'is-dim' : ''}`}>
+                            <span className="runner-pipeline-step">
+                              <span className="runner-pipeline-num">3</span>
+                              <span>Execution Lanes</span>
+                            </span>
+                            <span className="muted tiny">
+                              {dryRunOverride
+                                ? 'Skipped'
+                                : [
+                                    'API',
+                                    browserTesting ? 'Browser' : null,
+                                    !skipLoad ? 'Load' : null,
+                                    runLighthouse ? 'LH' : null,
+                                    runSimulation ? 'Sim' : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                            </span>
+                          </div>
+
+                          <div className="runner-pipeline-row">
+                            <span className="runner-pipeline-step">
+                              <span className="runner-pipeline-num">4</span>
+                              <span>{dryRunOverride ? 'Plan Report' : 'Analyst & Report'}</span>
+                            </span>
+                            <span className="muted tiny">
+                              {dryRunOverride ? 'No triage' : 'Triage + diff'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="summary-divider" style={{ margin: '12px 0' }} />
+
+                        <div className="row between wrap gap-xs" style={{ marginBottom: 12 }}>
+                          <button
+                            type="button"
+                            className="ghost-btn small"
+                            onClick={() => setTab('gateway')}
+                          >
+                            <ServerIcon size={13} />
+                            <span>
+                              {readyGatewayCount > 0 ? `${readyGatewayCount} Gateway Ready` : 'Setup Gateway'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="ghost-btn small"
+                            onClick={() => jumpToRunnerStep('review')}
+                          >
+                            <span>
+                              {detectedManifestRoles.length > 0
+                                ? `Roles ${configuredRoleCount}/${detectedManifestRoles.length}`
+                                : `Roles ${configuredRoleCount}`}
+                            </span>
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          className="primary-btn"
+                          style={{ width: '100%' }}
+                          onClick={() => void launchAudit()}
+                          disabled={running}
+                        >
+                          <span>{running ? 'Audit Running…' : 'Start audit'}</span>
+                          <ArrowRightIcon size={14} />
+                        </button>
+                      </div>
                     </aside>
                   </div>
 
