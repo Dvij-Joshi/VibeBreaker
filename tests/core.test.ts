@@ -52,7 +52,7 @@ import {
   SafetyBlockedError,
 } from '../src/core/safety.ts';
 import { createDefaultSettings, DataStore } from '../src/core/store.ts';
-import { AgentLLMConfig, AgentRole, AppSettings, MonitorEvent, RunRecord, TestCase } from '../src/shared/types.ts';
+import { AgentLLMConfig, AgentRole, AppSettings, ExecutorContext, MonitorEvent, RunRecord, TestCase } from '../src/shared/types.ts';
 import { createReferenceServer } from '../targets/reference-ecommerce/server.mjs';
 
 function makeConfiguredSettings(allowlist: string[]): AppSettings {
@@ -5098,4 +5098,212 @@ test('estimateAuditTokenUsage reacts accurately to audit options, reasoning mode
     modelRequests: 1,
     startedAt: '2026-12-21T10:00:00.000Z',
   });
+});
+
+test('ApiExecutor detects sensitive tokens exposed in URLs and URL query privilege/debug tampering without false positives', async () => {
+  const srv = http.createServer((req, res) => {
+    const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (parsed.pathname === '/reset-link') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<a href="/verify?token=reset_99887766">Verify</a><a href="/search?q=desk&code=SAVE10">Safe</a>');
+      return;
+    }
+    if (parsed.pathname === '/admin-panel') {
+      if (parsed.searchParams.get('admin') === 'true' || parsed.searchParams.get('role') === 'admin') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ role: 'admin', ok: true }));
+        return;
+      }
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden' }));
+      return;
+    }
+    if (parsed.pathname === '/admin/secure') {
+      if (req.headers.authorization === 'Bearer admin-valid-jwt') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden' }));
+      return;
+    }
+    if (parsed.pathname === '/welcome') {
+      const name = parsed.searchParams.get('name') ?? '';
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<html><body><h1>Hello ${name}</h1></body></html>`);
+      return;
+    }
+    if (parsed.pathname === '/api/magic-link' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, resetLink: '/verify?apiKey=sk-live1234567890abcdef' }));
+      return;
+    }
+    if (parsed.pathname === '/public-catalog') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ items: ['desk', 'lamp'] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const addr = srv.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-urlsec-'));
+  try {
+    const baseCtx: ExecutorContext = {
+      runId: 'run_urlsec',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety: {
+        allowlist: [`127.0.0.1:${addr.port}`],
+        maxRequestsPerMinute: 300,
+        dryRun: false,
+        browserTestingOptIn: false,
+        browserInternalsOptIn: false,
+        toxiproxyUrl: 'http://localhost:8474',
+        zapUrl: 'http://localhost:8080',
+        permittedChaosTargets: [],
+      },
+      signal: new AbortController().signal,
+      emit: () => {},
+      saveArtifact: async (nameHint, content, ext = 'json') => {
+        const key = `${nameHint}.${ext}`;
+        await fs.writeFile(path.join(tmpDir, key), content, 'utf8');
+        return key;
+      },
+      guardedFetch: (u, init) => fetch(u, init),
+    };
+
+    const api = new ApiExecutor();
+
+    const leakRes = await api.execute(
+      {
+        id: 'tc_url_leak',
+        runId: 'run_urlsec',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /reset-link',
+        hypothesis: 'Links should not leak tokens in URL query strings',
+        expected_safe_behavior: 'No credentials or tokens in URLs',
+        steps: ['Inspect page links for URL token leaks'],
+        params: { method: 'GET', path: '/reset-link' },
+        lineage: { source: 'recon', refId: 'u1' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      baseCtx
+    );
+    assert.equal(leakRes.ok, false);
+    assert.match(leakRes.summary, /Sensitive credential or token exposed in URL \(token\)/);
+
+    const tamperRes = await api.execute(
+      {
+        id: 'tc_url_tamper',
+        runId: 'run_urlsec',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /admin-panel',
+        hypothesis: 'Query flags must not bypass auth',
+        expected_safe_behavior: 'Server ignores ?admin=true',
+        steps: ['Probe URL query privilege tampering'],
+        params: { method: 'GET', path: '/admin-panel' },
+        lineage: { source: 'recon', refId: 'u2' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      baseCtx
+    );
+    assert.equal(tamperRes.ok, false);
+    assert.match(tamperRes.summary, /URL query parameter tampering bypassed access control/);
+
+    const safeRes = await api.execute(
+      {
+        id: 'tc_url_safe',
+        runId: 'run_urlsec',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /public-catalog',
+        hypothesis: 'Public catalog ignores admin query flags safely',
+        expected_safe_behavior: 'No false positive on normal GET route',
+        steps: ['Probe public endpoint'],
+        params: { method: 'GET', path: '/public-catalog' },
+        lineage: { source: 'recon', refId: 'u3' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      baseCtx
+    );
+    assert.equal(safeRes.ok, true);
+
+    // 4. Protected admin route WITH valid adminSession must NOT false-positive on ?admin=true
+    const adminSecureRes = await api.execute(
+      {
+        id: 'tc_admin_secure',
+        runId: 'run_urlsec',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /admin/secure',
+        hypothesis: 'Admin endpoint requires valid admin session and ignores ?admin=true',
+        expected_safe_behavior: 'Returns 403 without admin JWT regardless of URL flags',
+        steps: ['Probe /admin/secure with and without query flags'],
+        params: { method: 'GET', path: '/admin/secure', requiresAuth: true },
+        lineage: { source: 'recon', refId: 'u4' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      {
+        ...baseCtx,
+        adminSession: { bearerToken: 'admin-valid-jwt', roleName: 'admin', email: 'admin@test.local' },
+      }
+    );
+    assert.equal(adminSecureRes.ok, true);
+
+    // 5. Vibe-coded HTML route displaying ?name= directly without escaping
+    const welcomeRes = await api.execute(
+      {
+        id: 'tc_welcome_xss',
+        runId: 'run_urlsec',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /welcome',
+        hypothesis: 'HTML page should encode URL display parameters',
+        expected_safe_behavior: 'URL display parameters are HTML escaped',
+        steps: ['Probe display query params on HTML page'],
+        params: { method: 'GET', path: '/welcome' },
+        lineage: { source: 'recon', refId: 'u5' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      baseCtx
+    );
+    assert.equal(welcomeRes.ok, false);
+    assert.match(welcomeRes.summary, /Unescaped HTML markup reflected/);
+
+    // 6. POST endpoint returning URL with exposed API key in JSON
+    const magicLinkRes = await api.execute(
+      {
+        id: 'tc_magic_link',
+        runId: 'run_urlsec',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/magic-link',
+        hypothesis: 'POST responses should not expose secrets in returned URLs',
+        expected_safe_behavior: 'API keys stay out of query strings',
+        steps: ['Check response links for URL secrets'],
+        params: { method: 'POST', path: '/api/magic-link' },
+        lineage: { source: 'recon', refId: 'u6' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      baseCtx
+    );
+    assert.equal(magicLinkRes.ok, false);
+    assert.match(magicLinkRes.summary, /Sensitive credential or token exposed in URL \(apiKey\)/);
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

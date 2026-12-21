@@ -17,7 +17,7 @@ Available action tools:
 - {"tool":"set_cookie","name":"role","value":"admin","reload":true}
 - {"tool":"replay_fetch","method":"POST","path":"/api/...","headers":{"X-Role":"admin"},"body":{"role":"admin"}}
 - {"tool":"fill_submit","formSelector":"#review-form","inputs":{"comment":"<span data-qa-xss=\\"1\\">QA-CANARY</span>"}}
-- {"tool":"probe_dom_xss","hash":"notice=<span id=\\"qa-hash-xss\\">QA</span>"}
+- {"tool":"probe_dom_xss","hash":"notice=<span id=\\"qa-hash-xss\\">QA</span>","query":"q=<span id=\\"qa-url-xss\\">QA</span>"}
 - {"tool":"click","selector":"button#..."}
 - {"tool":"inspect_dom","selector":"#..."}
 Scoping rule:

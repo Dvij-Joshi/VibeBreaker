@@ -2602,6 +2602,20 @@ const DETERMINISTIC_FINDING_RULES: Array<{
       remediation: 'Send Content-Security-Policy, X-Frame-Options, and X-Content-Type-Options: nosniff on HTML responses.',
     },
     {
+      pattern: /sensitive credential or token exposed in url/i,
+      title: (t) => `Sensitive credential or token exposed in URL on ${t}`,
+      severity: 'high',
+      category: 'security',
+      remediation: 'Move tokens, API keys, and secrets out of URL query strings, hash fragments, and redirect Locations into Authorization headers, POST bodies, or HttpOnly cookies.',
+    },
+    {
+      pattern: /url query parameter tampering/i,
+      title: (t) => `URL query parameter privilege or debug bypass on ${t}`,
+      severity: 'high',
+      category: 'auth',
+      remediation: 'Ignore client-supplied admin, role, or debug URL query parameters and enforce authorization server-side from verified session state.',
+    },
+    {
       pattern: /open redirect/i,
       title: (t) => `Open redirect via unvalidated destination on ${t}`,
       severity: 'medium',

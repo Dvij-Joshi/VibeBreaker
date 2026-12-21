@@ -63,6 +63,68 @@ function headersToObject(headers: Headers): Record<string, string> {
 /**
  * High-throughput, zero-LLM API Executor (FR-10..FR-13, NFR-7, NFR-8).
  */
+const SENSITIVE_URL_PARAM_RE =
+  /^(?:token|access_token|id_token|refresh_token|reset_token|auth|apikey|api_key|secret|password|passwd|pwd|jwt|bearer|private_key|session|sessionid|credential|ssn)$/i;
+
+function findSensitiveUrlParams(rawUrl: string, prefixLabel = ''): string[] {
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    const hits: string[] = [];
+    const inspectParams = (params: URLSearchParams, hashPrefix = '') => {
+      for (const [k, v] of params.entries()) {
+        const val = v.trim();
+        if (!val) continue;
+        if (
+          SENSITIVE_URL_PARAM_RE.test(k) ||
+          (/^(?:key|code)$/i.test(k) &&
+            (val.length >= 16 || /^(?:sk-|gsk_|ghp_|AKIA|eyJ)/i.test(val)))
+        ) {
+          hits.push(`${prefixLabel}${hashPrefix}${k}`);
+        }
+      }
+    };
+    inspectParams(parsed.searchParams);
+    if (parsed.hash.length > 1 && parsed.hash.includes('=')) {
+      inspectParams(new URLSearchParams(parsed.hash.slice(1)), '#');
+    }
+    return [...new Set(hits)];
+  } catch {
+    return [];
+  }
+}
+
+function collectUrlCredentialLeaks(
+  targetUrl: string,
+  headers: Record<string, string>,
+  body: string,
+  out: Set<string>
+): void {
+  for (const hit of findSensitiveUrlParams(targetUrl)) out.add(hit);
+  const loc = headers['location'];
+  if (loc) {
+    for (const hit of findSensitiveUrlParams(loc, 'Location:')) out.add(hit);
+  }
+  const ct = (headers['content-type'] ?? '').toLowerCase();
+  if (ct.includes('html') || body.includes('<a') || body.includes('<form')) {
+    const linkRe = /\b(?:href|action)=["']([^"']+)["']/gi;
+    let count = 0;
+    let m: RegExpExecArray | null;
+    while ((m = linkRe.exec(body)) !== null && count < 40) {
+      count++;
+      for (const hit of findSensitiveUrlParams(m[1])) out.add(hit);
+    }
+  }
+  if (ct.includes('json') || body.includes('http://') || body.includes('https://')) {
+    const embeddedUrlRe = /(?:https?:\/\/|\/[a-zA-Z0-9_./-]+)\?[a-zA-Z0-9_=%&.#~+-]+/g;
+    let count = 0;
+    let m: RegExpExecArray | null;
+    while ((m = embeddedUrlRe.exec(body)) !== null && count < 20) {
+      count++;
+      for (const hit of findSensitiveUrlParams(m[0])) out.add(hit);
+    }
+  }
+}
+
 export class ApiExecutor implements Executor {
   readonly name = 'API Executor';
 
@@ -613,6 +675,7 @@ export class ApiExecutor implements Executor {
         : {};
 
       // 1c. Vertical privilege escalation probe (lower-privilege role accessing privileged/admin endpoint)
+      let roleEscalationStatus: number | undefined;
       if (isAdminOnlyTarget && hasAuth && (unauth.status === 401 || unauth.status === 403) && !isParameterized) {
         const escalationRes = await recordProbe('role_escalation_probe', url1, {
           method,
@@ -623,6 +686,7 @@ export class ApiExecutor implements Executor {
           },
           body: isStateChanging ? JSON.stringify(effectiveSampleBody) : undefined,
         });
+        roleEscalationStatus = escalationRes.status;
         if (escalationRes.status >= 200 && escalationRes.status < 300) {
           observations.push(
             `Privilege escalation (broken role check): lower-privilege role "${ctx.authSession?.roleName ?? 'member'}" accessed privileged route ${method} ${rawPath} (HTTP ${escalationRes.status})`
@@ -651,6 +715,9 @@ export class ApiExecutor implements Executor {
           );
         }
       }
+
+      const urlExposureHits = new Set<string>();
+      collectUrlCredentialLeaks(url1, unauth.headers, unauth.body, urlExposureHits);
 
       // 3. Malformed / boundary / HTML-escaping / traversal / redirect / query error checks
       const markupCanary = '<b>aether9x</b>';
@@ -860,11 +927,21 @@ export class ApiExecutor implements Executor {
       } else {
         const reflectUrl = new URL(url1);
         reflectUrl.searchParams.set(qParam, markupCanary);
+        if (unauthContentType.includes('html') || !rawPath.startsWith('/api')) {
+          for (const extraParam of ['q', 'error', 'msg', 'name', 'notice']) {
+            if (!reflectUrl.searchParams.has(extraParam)) {
+              reflectUrl.searchParams.set(extraParam, markupCanary);
+            }
+          }
+        }
         const reflected = await recordProbe('canary_query_reflection', reflectUrl.toString(), {
           method: 'GET',
           headers: sessionHeaders,
           redirect: 'manual',
         });
+        if (useSessionForProbes) {
+          collectUrlCredentialLeaks(url1, reflected.headers, reflected.body, urlExposureHits);
+        }
         const contentType = (reflected.headers['content-type'] ?? '').toLowerCase();
         if (contentType.includes('html') && reflected.body.includes(markupCanary)) {
           observations.push(`Unescaped HTML markup reflected in response on ${rawPath}`);
@@ -892,8 +969,8 @@ export class ApiExecutor implements Executor {
           }
         }
 
-        if (/next|redirect|url|return|dest/i.test(`${qParam} ${rawPath}`)) {
-          for (const rp of [...new Set([qParam, 'next', 'redirect', 'url'])]) {
+        if (/next|redirect|url|return|dest|callback|auth|login|logout|sso/i.test(`${qParam} ${rawPath}`)) {
+          for (const rp of [...new Set([qParam, 'next', 'redirect', 'url', 'returnTo', 'returnUrl'])]) {
             const redirUrl = new URL(url1);
             redirUrl.searchParams.set(rp, 'https://untrusted.invalid');
             const redir = await recordProbe('open_redirect_probe', redirUrl.toString(), {
@@ -938,6 +1015,61 @@ export class ApiExecutor implements Executor {
             observations.push(`Unhandled server HTTP ${fault.status} and stack trace leaked on ${rawPath}`);
           }
         }
+
+        // URL query privilege & debug tampering probe (?admin=true&role=admin&isAdmin=1&debug=true)
+        // Always compare against unauthenticated/non-admin baseline so adminHeaders never create false positives.
+        const tamperUrl = new URL(url1);
+        tamperUrl.searchParams.set('admin', 'true');
+        tamperUrl.searchParams.set('role', 'admin');
+        tamperUrl.searchParams.set('isAdmin', '1');
+        tamperUrl.searchParams.set('debug', 'true');
+        const tamperUnauthRes = await recordProbe('url_param_tamper_probe', tamperUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+        });
+        const unlockMarkerRe =
+          /(?:admin panel|internal secret|"apiKey"\s*:|"secret"\s*:|debug mode|"role"\s*:\s*"admin"|isAdmin["':=\s]+true)/i;
+        if (
+          (unauth.status === 401 || unauth.status === 403) &&
+          tamperUnauthRes.status >= 200 &&
+          tamperUnauthRes.status < 300
+        ) {
+          observations.push(
+            `URL query parameter tampering bypassed access control (HTTP ${tamperUnauthRes.status}) on ${rawPath}`
+          );
+        } else if (
+          unauth.status === 200 &&
+          tamperUnauthRes.status === 200 &&
+          unlockMarkerRe.test(tamperUnauthRes.body) &&
+          !unlockMarkerRe.test(unauth.body)
+        ) {
+          observations.push(
+            `URL query parameter tampering unlocked privileged or debug output on ${rawPath}`
+          );
+        } else if (
+          hasAuth &&
+          isAdminOnlyTarget &&
+          roleEscalationStatus !== undefined &&
+          roleEscalationStatus >= 400
+        ) {
+          const tamperAuthRes = await recordProbe('url_param_tamper_auth_probe', tamperUrl.toString(), {
+            method: 'GET',
+            headers: authHeaders,
+            redirect: 'manual',
+          });
+          if (tamperAuthRes.status >= 200 && tamperAuthRes.status < 300) {
+            observations.push(
+              `URL query parameter tampering bypassed access control (HTTP ${tamperAuthRes.status}) on ${rawPath}`
+            );
+          }
+        }
+      }
+
+      // Report any sensitive credential or token discovered in URL, Location, HTML links, or JSON links
+      if (urlExposureHits.size > 0) {
+        observations.push(
+          `Sensitive credential or token exposed in URL (${[...urlExposureHits].slice(0, 5).join(', ')}) on ${rawPath}`
+        );
       }
 
       // 4. Cross-origin CSRF header verification & 5. Authenticated Concurrency/race probe on state-changing routes

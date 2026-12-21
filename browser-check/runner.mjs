@@ -156,6 +156,36 @@ function closeRelay(job) {
   wakeRelayWaiters(job);
 }
 
+const SENSITIVE_URL_PARAM_RE =
+  /^(?:token|access_token|id_token|refresh_token|reset_token|auth|apikey|api_key|secret|password|passwd|pwd|jwt|bearer|private_key|session|sessionid|credential|ssn)$/i;
+
+function findSensitiveUrlParamsInBrowser(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    const hits = [];
+    const inspect = (params, prefix = '') => {
+      for (const [k, v] of params.entries()) {
+        const val = String(v ?? '').trim();
+        if (!val) continue;
+        if (
+          SENSITIVE_URL_PARAM_RE.test(k) ||
+          (/^(?:key|code)$/i.test(k) &&
+            (val.length >= 16 || /^(?:sk-|gsk_|ghp_|AKIA|eyJ)/i.test(val)))
+        ) {
+          hits.push(`${prefix}${k}`);
+        }
+      }
+    };
+    inspect(parsed.searchParams);
+    if (parsed.hash.length > 1 && parsed.hash.includes('=')) {
+      inspect(new URLSearchParams(parsed.hash.slice(1)), '#');
+    }
+    return [...new Set(hits)];
+  } catch {
+    return [];
+  }
+}
+
 function decodeTokenPreview(raw) {
   const s = String(raw ?? '');
   if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/.test(s)) {
@@ -575,16 +605,19 @@ async function runAuditJob(jobId, payload) {
           return { tool, ok: true, formSelector: formSel, injectedNodes: xssCount };
         }
         if (tool === 'probe_dom_xss') {
+          const baseSink = new URL(act.path ? String(act.path) : '/', targetBaseUrl).toString().split('#')[0].split('?')[0];
           const sinkUrl = act.hash
-            ? `${new URL('/', targetBaseUrl).toString()}#${String(act.hash).replace(/^#/, '')}`
-            : act.path
-              ? new URL(String(act.path), targetBaseUrl).toString()
-              : null;
+            ? `${baseSink}#${String(act.hash).replace(/^#/, '')}`
+            : act.query
+              ? `${baseSink}?${String(act.query).replace(/^\?/, '')}`
+              : act.path
+                ? new URL(String(act.path), targetBaseUrl).toString()
+                : null;
           if (sinkUrl) {
             await page.goto(sinkUrl, { waitUntil: 'domcontentloaded' });
             await page.waitForTimeout(250);
           }
-          const injectedNodes = await page.locator('[data-qa-xss="1"], #qa-hash-xss, b:has-text("QA-CANARY")').count();
+          const injectedNodes = await page.locator('[data-qa-xss="1"], #qa-hash-xss, #qa-url-xss, b:has-text("QA-CANARY")').count();
           await capture('DevTools DOM XSS sink probe');
           pushLog(
             injectedNodes > 0 ? 'error' : 'info',
@@ -745,6 +778,21 @@ async function runAuditJob(jobId, payload) {
           findings.push(msg);
           pushLog('error', 'DOM XSS via URL hash', msg);
           await capture('Verified DOM injection via #notice hash');
+        }
+
+        const queryPayload = '<span id="qa-url-xss">QA-URL</span>';
+        const queryCanaryUrl = new URL(targetUrl);
+        for (const qp of ['q', 'error', 'msg', 'name', 'notice']) {
+          queryCanaryUrl.searchParams.set(qp, queryPayload);
+        }
+        await page.goto(queryCanaryUrl.toString(), { waitUntil: 'domcontentloaded' });
+        await page.waitForTimeout(250);
+        const injectedQueryCount = await page.locator('#qa-url-xss').count();
+        if (injectedQueryCount > 0) {
+          const msg = 'DOM XSS via URL query parameter injected unescaped HTML element (#qa-url-xss)';
+          findings.push(msg);
+          pushLog('error', 'DOM XSS via URL query', msg);
+          await capture('Verified DOM injection via URL query parameter');
         }
 
         const hasPromoKey = await page.evaluate(() => Boolean(localStorage.getItem('checkoutPromo')));
@@ -950,6 +998,19 @@ async function runAuditJob(jobId, payload) {
           job.snapshot = await collectDevToolsSnapshot(mainHeaders);
         }
       }
+    }
+
+    const pageLinks = await page.evaluate(() =>
+      [...document.querySelectorAll('a[href]')].slice(0, 40).map((a) => a.getAttribute('href') || '')
+    ).catch(() => []);
+    const browserUrlLeaks = new Set();
+    for (const u of [page.url(), ...networkLog.map((n) => n.url), ...pageLinks]) {
+      for (const hit of findSensitiveUrlParamsInBrowser(u)) browserUrlLeaks.add(hit);
+    }
+    if (browserUrlLeaks.size > 0) {
+      const msg = `Sensitive credential or token exposed in URL (${[...browserUrlLeaks].slice(0, 5).join(', ')}) during browser navigation on ${targetUrl}`;
+      findings.push(msg);
+      pushLog('error', 'Sensitive credential in URL', msg);
     }
 
     const server5xx = networkLog.filter((n) => n.status >= 500);
