@@ -1,5 +1,5 @@
-/* Keep the shared workspace theme local until the other screens are reviewed. */
-.app-shell:has(> .main-area[data-page="home"]) {
+/* Desktop tokens shared by every workspace. */
+.app-shell {
   --signal: oklch(88.68% .1333 86.3);
   --ink: oklch(27.632% .01984 260.7);
   --tide: oklch(36.09% .0168 259.6);
@@ -14,6 +14,12 @@
   --sun-soft: var(--selection);
   --sun-ink: var(--ink);
   --muted: var(--tide);
+  --shadow-grey: var(--ink);
+  --graphite: var(--tide);
+  --surface-soft: var(--sea-2);
+  --shadow-elevated: none;
+  --radius-lg: var(--control-radius);
+  --radius-md: var(--control-radius);
   --border: var(--line);
   --border-subtle: color-mix(in oklch, var(--line) 65%, white);
   --border-strong: var(--storm);
@@ -34,7 +40,7 @@
     font-family: inherit;
   }
   button:not(:disabled):active { transform: none; }
-  :is(.btn, input:not([type=checkbox]), select, textarea, .segmented-pills) {
+  :is(.btn, .ghost-btn, .primary-btn, input:not([type=checkbox],[type=radio],[type=range]), select, textarea, .segmented-pills) {
     background: white;
     color: var(--ink);
     border: 1px solid var(--storm);
@@ -45,19 +51,19 @@
   input::placeholder, textarea::placeholder { color: var(--storm); }
   input[type=checkbox] { accent-color: var(--ink); border-color: var(--storm); }
   .btn { font-weight: 600; padding-inline: 12px; }
-  .btn svg { color: inherit; }
+  :is(.btn, .primary-btn) svg { color: inherit; }
   .field label, .checkbox-row { color: var(--tide); font-size: 13px; }
-  .btn.small { min-height: 32px; font-size: 13px; }
-  .btn:is(.btn-dark, .btn-primary) {
+  :is(.btn, .ghost-btn).small { min-height: 32px; font-size: 13px; }
+  .primary-btn, .btn:is(.btn-dark, .btn-primary) {
     background: var(--signal);
     color: var(--ink);
     border-color: var(--ink);
   }
-  :is(.btn, .icon-btn, .seg-btn, .project-menu button):enabled:hover { background: var(--selection); color: var(--ink); }
-  :is(.btn-primary, .btn-dark, .seg-btn.is-selected):enabled:hover,
+  :is(.btn, .ghost-btn, .icon-btn, .seg-btn, .project-menu button):enabled:hover { background: var(--selection); color: var(--ink); }
+  :is(.primary-btn, .btn-primary, .btn-dark, .seg-btn.is-selected):enabled:hover,
   .seg-btn.is-selected { background: var(--ink); color: var(--signal); }
   :is(button, input, select, textarea):disabled { opacity: .58; cursor: not-allowed; }
-  :is(button, input, select, textarea, a):focus-visible {
+  :is(button, input, select, textarea, a, summary, [tabindex]):focus-visible {
     outline: 2px solid var(--ink);
     outline-offset: 2px;
     box-shadow: none;
@@ -100,17 +106,61 @@
     scrollbar-gutter: auto;
   }
   .pages-viewport { max-width: none; }
-  .page-stage { gap: 0; padding-inline: var(--gutter); }
-  .page-header {
-    margin: 0 calc(-1 * var(--gutter)) 24px;
-    padding: 0 var(--gutter);
+  .page-stage, .page-section { gap: 16px; padding-inline: var(--gutter); }
+  .project-page { gap: 0; }
+  .page-header, .page-head {
+    margin: 0 calc(-1 * var(--gutter)) 8px;
+    padding: 14px var(--gutter);
     min-height: 78px;
     background: var(--banner);
   }
-  .page-title { font: 600 22px var(--font-sans); letter-spacing: -.5px; }
+  .project-page .page-header { margin-bottom: 24px; }
+  .page-title, .page-head h1 { font: 600 22px var(--font-sans); letter-spacing: -.5px; }
+  .page-head > div:first-child, .page-header > div:first-child { flex: 1 1 auto; min-width: 0; }
+  .panel-head, .card-title { font-size: 16px; flex-wrap: wrap; }
+  .panel-head > .row, .card-title > .row { flex-wrap: wrap; }
+  .panel.toolbar-bar { border: 0; background: var(--sea-2); }
+  :is(.card, .panel) :is(.card, .panel, .agent-editor-panel, .lh-score-card) {
+    background: transparent;
+    border: 0;
+    border-top: 1px solid var(--border);
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .seg-btn, .seg-count, .pill, .sev, .tiny, .ui-tooltip-popup, .stat-label,
+  .field-hint, .check-status, .active-project-url, .runner-step-label, .runner-ready-pill,
+  .check-module-desc, .toggle-card-desc, .runner-card-title-group p, .summary-metric-value,
+  .summary-metric-label, .summary-module-chip, .agent-role-name, .agent-role-sub,
+  .preset-guide-text, .preset-guide-tag, .lh-cwv-cell small, .lh-score-label, .detail-label,
+  .master-item-meta, .domain-badge, .detail-target, .flow-actor, .flow-message-box,
+  .browser-log-row, .flow-json-pre, .http-trace-box, .modal pre, .ide-prompt-drawer pre,
+  .wf-node-title, .wf-node-sub, .wf-state-chip, .wf-log-summary, .telemetry-stat-box small,
+  .browser-viewport-empty, .main-area[data-page=settings] label.field { font-size: 13px; }
+  .sev, .detail-label, .compare-label, .lh-score-label, .wf-state-chip,
+  .telemetry-stat-box small, .clean-table th, table th, .bench-table th {
+    text-transform: none;
+    letter-spacing: normal;
+  }
+  .sev.sev-critical { background: var(--danger); border-color: var(--danger); color: white; }
+  :is(.danger-text, .hold-confirm-btn) { color: var(--danger); }
+  :is(.danger-text, .hold-confirm-btn):enabled:hover { color: var(--danger); background: var(--danger-soft); }
+  .seg-count { opacity: 1; }
+  .seg-btn.is-selected .seg-count { color: inherit; }
+  :is(.mono, code, pre, .detail-target, .browser-log-row) { overflow-wrap: anywhere; }
+  :is(pre, .browser-log-row, .flow-message-box) { user-select: text; }
+  .wf-graph-board { border: 0; }
+  .wf-node-inner > .row { flex-wrap: wrap; }
+  .wf-node-title, .wf-node-sub { white-space: normal; overflow-wrap: anywhere; }
+  .wf-node.is-focused { outline: 2px solid var(--ink); background: var(--selection); }
+  .wf-state-chip { border-radius: 4px; padding: 0 5px; }
+  .telemetry-benchmarks-grid, .reports-bento { align-items: start; }
+  .reports-page .page-head > .row { flex: 1 1 auto; justify-content: flex-end; }
+  .reports-page .run-picker { flex: 1 1 270px; min-width: 0; max-width: none; }
+  .reports-page .page-head .ghost-btn:not(.hold-confirm-btn) { margin-left: 12px; }
 
   /* Data tables */
-  :is(th, .project-columns, .audit-columns) {
+  :is(table th, .clean-table th, .bench-table th, .project-columns, .audit-columns) {
+    backdrop-filter: none;
     background: var(--sheet);
     font: 600 13px var(--font-sans);
     color: var(--tide);

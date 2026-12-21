@@ -24,4 +24,4 @@ Use Segoe UI and Consolas. Set metadata at 13 px, body and URLs at 14 px, projec
 
 Align the project and recent audit columns. Identify saved and tested addresses explicitly. Give evidence the largest share of space. Keep primary actions in the header. Use immediate feedback for daily actions and a clear keyboard outline. Avoid animated press effects.
 
-The shared CSS components apply only within the Projects workspace until rollout. Reuse the existing dialog, buttons, alerts and table structures. Do not add a notification service or alter data flow.
+All workspaces share the same frame, headers, controls, tables, dialogs and alerts in src/renderer/workspace.css. Use dividers between related items and reserve outlines for controls and distinct panes. Keep logs selectable and numerical values aligned.
