@@ -22,6 +22,7 @@ import {
   RunRecord,
   RunStartOptions,
   SafetyConfig,
+  TargetServiceKeyInput,
   TestCase,
   TestCaseType,
 } from '../shared/types.js';
@@ -780,7 +781,8 @@ export async function acquireRunSessionContext(
   surface: AttackSurfaceMap,
   parsedManifest?: ParsedManifest,
   emit?: (ev: Omit<MonitorEvent, 'id' | 'runId' | 'timestamp'>) => void,
-  roleCredentials?: RoleCredentialInput[]
+  roleCredentials?: RoleCredentialInput[],
+  serviceKeys?: TargetServiceKeyInput[]
 ): Promise<{
   authSession?: AuthSessionContext;
   adminSession?: AuthSessionContext;
@@ -1027,12 +1029,119 @@ export async function acquireRunSessionContext(
       ? topSession
       : undefined;
 
+  await provisionTargetServiceKeys(
+    ctx,
+    surface,
+    parsedManifest,
+    roleSessions,
+    authSession,
+    adminSession,
+    serviceKeys,
+    emit
+  );
+
   return {
     ...(authSession ? { authSession } : {}),
     ...(adminSession ? { adminSession } : {}),
     roleSessions,
     sampleValues,
   };
+}
+
+async function provisionTargetServiceKeys(
+  ctx: ExecutorContext,
+  surface: AttackSurfaceMap,
+  parsedManifest: ParsedManifest | undefined,
+  roleSessions: Record<string, AuthSessionContext>,
+  authSession: AuthSessionContext | undefined,
+  adminSession: AuthSessionContext | undefined,
+  serviceKeys: TargetServiceKeyInput[] | undefined,
+  emit?: (ev: Omit<MonitorEvent, 'id' | 'runId' | 'timestamp'>) => void
+): Promise<void> {
+  if (ctx.dryRun || !serviceKeys?.length) return;
+  for (const svc of serviceKeys) {
+    const keyVal = svc.apiKey?.trim();
+    const keyField = svc.keyField?.trim();
+    if (!keyVal || !keyField) continue;
+
+    const explicitWrite = svc.settingsRoute?.trim()
+      ? parseEntryRouteSpec(
+          /^(GET|POST|PUT|PATCH|DELETE)\s+/i.test(svc.settingsRoute.trim())
+            ? svc.settingsRoute
+            : `PATCH ${svc.settingsRoute.trim()}`
+        )
+      : undefined;
+    const manifestWrite = parsedManifest?.routes.find(
+      (r) => /^(POST|PUT|PATCH)$/.test(r.method) && r.bodyFields.includes(keyField)
+    );
+    const surfaceWrite = surface.routes.find(
+      (r) => /^(POST|PUT|PATCH)$/.test(r.method) && r.inputFields.includes(keyField)
+    );
+    const writeMethod = explicitWrite?.method ?? manifestWrite?.method ?? surfaceWrite?.method ?? 'PATCH';
+    const writePath = explicitWrite?.path ?? manifestWrite?.path ?? surfaceWrite?.path;
+    if (!writePath) {
+      emit?.({
+        plane: 'system',
+        actor: 'Auth Session',
+        kind: 'agent_thinking',
+        message: `Skipped seeding "${svc.name || keyField}": no target settings route accepts "${keyField}".`,
+      });
+      continue;
+    }
+
+    const session = (svc.role ? roleSessions[svc.role] : undefined) ?? adminSession ?? authSession;
+    const baseHeaders: Record<string, string> = {};
+    if (session?.cookieHeader) baseHeaders.Cookie = session.cookieHeader;
+    if (session?.bearerToken) baseHeaders.Authorization = `Bearer ${session.bearerToken}`;
+
+    if (svc.onlyIfUnconfigured !== false) {
+      const statusSpec = svc.statusRoute?.trim()
+        ? parseEntryRouteSpec(svc.statusRoute)
+        : { method: 'GET', path: writePath };
+      try {
+        const stRes = await ctx.guardedFetch(new URL(statusSpec.path, ctx.targetBaseUrl).toString(), {
+          method: statusSpec.method,
+          headers: baseHeaders,
+        });
+        if (stRes.ok) {
+          const stJson = (await stRes.json()) as Record<string, unknown>;
+          const alreadyConfigured = svc.statusField
+            ? Boolean(stJson[svc.statusField])
+            : Boolean(stJson[keyField]) ||
+              Object.entries(stJson).some(([k, v]) => /configured$/i.test(k) && v === true);
+          if (alreadyConfigured) {
+            emit?.({
+              plane: 'system',
+              actor: 'Auth Session',
+              kind: 'agent_thinking',
+              message: `Preserved existing configured key for "${svc.name || keyField}" on ${statusSpec.path}.`,
+            });
+            continue;
+          }
+        }
+      } catch {
+        // Proceed cleanly to provisioning if status check is unavailable
+      }
+    }
+
+    try {
+      const writeRes = await ctx.guardedFetch(new URL(writePath, ctx.targetBaseUrl).toString(), {
+        method: writeMethod,
+        headers: { 'Content-Type': 'application/json', ...baseHeaders },
+        body: JSON.stringify({ [keyField]: keyVal }),
+      });
+      emit?.({
+        plane: 'system',
+        actor: 'Auth Session',
+        kind: 'agent_thinking',
+        message: writeRes.ok
+          ? `Provisioned target service key "${keyField}" via ${writeMethod} ${writePath} (${svc.provider || 'external'}).`
+          : `Could not provision "${keyField}" via ${writeMethod} ${writePath} (HTTP ${writeRes.status}); verify privileged role credentials or configure target manually.`,
+      });
+    } catch {
+      // Non-fatal: continue audit execution even if service provisioning fails
+    }
+  }
 }
 
 /**

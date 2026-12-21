@@ -376,8 +376,8 @@ export class ApiExecutor implements Executor {
         (/code|coupon|promo|voucher/i.test(f) ? ctx.sampleValues?.code ?? ctx.sampleValues?.coupon : undefined);
       if (hint && isGenericPlaceholder(f, effectiveSampleBody[f])) {
         effectiveSampleBody[f] = hint;
-      } else if (/api[_-]?key|groq[_-]?key/i.test(f) && isGenericPlaceholder(f, effectiveSampleBody[f])) {
-        // Avoid overwriting real target LLM/service API keys with synthetic 'probe' strings mid-audit
+      } else if (/(?:api[_-]?key|groq[_-]?key|model|system[_-]?prompt)$/i.test(f) && isGenericPlaceholder(f, effectiveSampleBody[f])) {
+        // Avoid overwriting real target LLM keys, model IDs, or system prompts with synthetic 'probe' strings mid-audit
         delete effectiveSampleBody[f];
       } else if (/^email$/i.test(f) && ctx.authSession?.email && isGenericPlaceholder(f, effectiveSampleBody[f])) {
         effectiveSampleBody[f] = ctx.authSession.email;

@@ -299,6 +299,18 @@ export interface AttackSurfaceRole {
   privilegedRoutes: string[];
 }
 
+export interface TargetServiceIntegration {
+  id: string;
+  name: string;
+  provider?: string;
+  settingsRoute?: string;
+  keyField: string;
+  statusRoute?: string;
+  statusField?: string;
+  role?: string;
+  inferred?: boolean;
+}
+
 export interface AttackSurfaceMap {
   runId: string;
   targetBaseUrl: string;
@@ -647,12 +659,26 @@ export interface RoleCredentialInput {
   loginRoute?: string;
 }
 
+export interface TargetServiceKeyInput {
+  id: string;
+  name?: string;
+  provider?: string;
+  apiKey: string;
+  settingsRoute?: string;
+  keyField: string;
+  statusRoute?: string;
+  statusField?: string;
+  role?: string;
+  onlyIfUnconfigured?: boolean;
+}
+
 export interface RunStartOptions {
   projectId?: string;
   label?: string;
   targetUrl: string;
   manifestYaml?: string;
   roleCredentials?: RoleCredentialInput[];
+  serviceKeys?: TargetServiceKeyInput[];
   dryRun?: boolean;
   loadRps?: number;
   loadDurationSec?: number;

@@ -415,7 +415,8 @@ export class RunOrchestrator {
         run.attackSurface,
         parsedManifest,
         emit,
-        options.roleCredentials
+        options.roleCredentials,
+        options.serviceKeys
       );
       if (sessionCtx.authSession) ctx.authSession = sessionCtx.authSession;
       if (sessionCtx.adminSession) ctx.adminSession = sessionCtx.adminSession;

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import type { AetherDesktopAPI } from '../electron/preload';
 import { isAgentReadyWithGateway, isGatewayEntryReady } from '../shared/gateway';
-import { parseManifestRolesFromYaml } from '../shared/manifestRoles';
+import { parseManifestIntegrationsFromYaml, parseManifestRolesFromYaml } from '../shared/manifestRoles';
 import {
   AppSettings,
   AttackSurfaceRole,
@@ -13,6 +13,8 @@ import {
   SimulationPreset,
   SimulationSample,
   TargetProject,
+  TargetServiceIntegration,
+  TargetServiceKeyInput,
   TestCase,
   TestCaseType,
 } from '../shared/types';
@@ -182,9 +184,18 @@ tech_stack:
   frontend: <framework>
   database: <db_or_storage>
 
+external_integrations: # optional: external AI/SaaS API keys configured in target settings
+  - name: AI Copilot
+    provider: groq # groq | openai | anthropic | gemini | custom
+    settings_route: PATCH /api/admin/settings
+    key_field: groqApiKey
+    status_route: GET /api/admin/settings
+    status_field: groqConfigured
+    role: admin
+
 Requirements:
 1. Include EVERY route (API, SSR/HTML pages, webhooks, exports, admin/debug endpoints), its real body_fields/query_params, and exact middleware attached as written in code.
-2. Document ALL distinct product features, multi-step workflows, client-controlled fields, and business invariants so security agents can test business logic and role boundaries (never include hardcoded secrets).
+2. Document ALL distinct product features, multi-step workflows, external API integrations, client-controlled fields, and business invariants so security agents can test business logic and role boundaries (never include hardcoded secrets).
 3. Update \`.gitignore\` to ignore \`security_audit.breaker\` (and optionally \`*.breaker\`) so local audit manifests stay untracked.`;
 
 export function App() {
@@ -248,6 +259,10 @@ export function App() {
     Record<string, { identifier: string; password: string; loginRoute?: string }>
   >({});
   const [showCustomRoleLogin, setShowCustomRoleLogin] = useState(false);
+  const [serviceKeysById, setServiceKeysById] = useState<
+    Record<string, { apiKey: string; keyField: string; settingsRoute?: string; role?: string; onlyIfUnconfigured?: boolean }>
+  >({});
+  const [showCustomServiceKey, setShowCustomServiceKey] = useState(false);
   const [rolePromptModal, setRolePromptModal] = useState<{
     override?: {
       projectId?: string;
@@ -258,6 +273,7 @@ export function App() {
       loadDurationSec?: number;
     };
     roles: AttackSurfaceRole[];
+    integrations: TargetServiceIntegration[];
   } | null>(null);
 
   const configureSectionRef = useRef<HTMLDivElement>(null);
@@ -519,13 +535,17 @@ export function App() {
     if (running) return;
     const effectiveManifest = (override ? override.manifestYaml : manifestYaml)?.trim() || '';
     const effectiveRoles = parseManifestRolesFromYaml(effectiveManifest);
-    if (!skipRolePrompt && !dryRunOverride && effectiveRoles.length > 0) {
+    const effectiveIntegrations = parseManifestIntegrationsFromYaml(effectiveManifest);
+    if (!skipRolePrompt && !dryRunOverride && (effectiveRoles.length > 0 || effectiveIntegrations.length > 0)) {
       const missingAnyRoleCreds = effectiveRoles.some((r) => {
         const cur = roleCredentialsByRole[r.name];
         return !cur?.identifier?.trim() || !cur?.password;
       });
-      if (missingAnyRoleCreds) {
-        setRolePromptModal({ override, roles: effectiveRoles });
+      const missingAnyServiceKeys = effectiveIntegrations.some(
+        (svc) => !serviceKeysById[svc.id]?.apiKey?.trim()
+      );
+      if (missingAnyRoleCreds || missingAnyServiceKeys) {
+        setRolePromptModal({ override, roles: effectiveRoles, integrations: effectiveIntegrations });
         return;
       }
     }
@@ -557,6 +577,41 @@ export function App() {
       }
     }
 
+    const activeServiceKeys: TargetServiceKeyInput[] = [];
+    for (const svc of effectiveIntegrations) {
+      const cur = serviceKeysById[svc.id];
+      if (cur?.apiKey?.trim()) {
+        activeServiceKeys.push({
+          id: svc.id,
+          name: svc.name,
+          ...(svc.provider ? { provider: svc.provider } : {}),
+          apiKey: cur.apiKey.trim(),
+          keyField: cur.keyField?.trim() || svc.keyField,
+          ...(cur.settingsRoute?.trim() || svc.settingsRoute
+            ? { settingsRoute: cur.settingsRoute?.trim() || svc.settingsRoute }
+            : {}),
+          ...(svc.statusRoute ? { statusRoute: svc.statusRoute } : {}),
+          ...(svc.statusField ? { statusField: svc.statusField } : {}),
+          ...(cur.role?.trim() || svc.role ? { role: cur.role?.trim() || svc.role } : {}),
+          onlyIfUnconfigured: cur.onlyIfUnconfigured !== false,
+        });
+      }
+    }
+    if (effectiveIntegrations.length === 0) {
+      for (const [id, cur] of Object.entries(serviceKeysById)) {
+        if (cur?.apiKey?.trim() && cur?.keyField?.trim()) {
+          activeServiceKeys.push({
+            id,
+            apiKey: cur.apiKey.trim(),
+            keyField: cur.keyField.trim(),
+            ...(cur.settingsRoute?.trim() ? { settingsRoute: cur.settingsRoute.trim() } : {}),
+            ...(cur.role?.trim() ? { role: cur.role.trim() } : {}),
+            onlyIfUnconfigured: cur.onlyIfUnconfigured !== false,
+          });
+        }
+      }
+    }
+
     const projectId = override?.projectId ?? activeProject?.id ?? null;
     setRolePromptModal(null);
     setErrorMsg(null);
@@ -575,6 +630,7 @@ export function App() {
         targetUrl: (override?.targetUrl ?? targetUrl).trim(),
         manifestYaml: effectiveManifest || undefined,
         ...(activeRoleCreds.length > 0 ? { roleCredentials: activeRoleCreds } : {}),
+        ...(activeServiceKeys.length > 0 ? { serviceKeys: activeServiceKeys } : {}),
         dryRun: dryRunOverride,
         browserTestingOptIn: browserTesting,
         browserInternalsOptIn: browserInternals,
@@ -835,6 +891,145 @@ export function App() {
     () => parseManifestRolesFromYaml(manifestYaml),
     [manifestYaml]
   );
+
+  const detectedManifestIntegrations = useMemo(
+    () => parseManifestIntegrationsFromYaml(manifestYaml),
+    [manifestYaml]
+  );
+
+  const gatewayPoolKeyOptions = useMemo(
+    () => (settings?.gateway?.pool ?? []).filter((e) => e.enabled && Boolean(e.apiKey?.trim())),
+    [settings]
+  );
+
+  const renderServiceKeyCards = (integrations: TargetServiceIntegration[], allowFieldEdit: boolean) =>
+    integrations.map((svc) => {
+      const cur = serviceKeysById[svc.id] ?? {
+        apiKey: '',
+        keyField: svc.keyField,
+        settingsRoute: svc.settingsRoute ?? '',
+        role: svc.role ?? 'admin',
+        onlyIfUnconfigured: true,
+      };
+      const sortedGatewayOpts = [...gatewayPoolKeyOptions].sort((a, b) => {
+        const aMatch = svc.provider && a.provider.toLowerCase() === svc.provider.toLowerCase() ? 0 : 1;
+        const bMatch = svc.provider && b.provider.toLowerCase() === svc.provider.toLowerCase() ? 0 : 1;
+        return aMatch - bMatch || a.priority - b.priority;
+      });
+      const selectedGatewayId =
+        sortedGatewayOpts.find((g) => cur.apiKey.trim() && g.apiKey.trim() === cur.apiKey.trim())?.id ?? '';
+
+      return (
+        <div
+          key={svc.id}
+          style={{
+            padding: '10px 12px',
+            marginBottom: 8,
+            border: '1px solid var(--border-subtle)',
+            borderRadius: 10,
+            background: 'var(--bg-elevated)',
+          }}
+        >
+          <div className="row between wrap gap-xs mb-xs">
+            <div className="row gap-xs">
+              <span className="pill pill-accent">{svc.name}</span>
+              {svc.provider && <span className="pill mono">{svc.provider}</span>}
+            </div>
+            <span className="tiny muted mono">
+              {svc.settingsRoute || 'Auto settings route'} · field: {cur.keyField}
+              {svc.role ? ` · role: ${svc.role}` : ''}
+            </span>
+          </div>
+          <div className="row wrap gap-xs">
+            <input
+              type="password"
+              style={{ flex: '1 1 210px' }}
+              value={cur.apiKey}
+              onChange={(e) =>
+                setServiceKeysById((prev) => ({
+                  ...prev,
+                  [svc.id]: { ...cur, apiKey: e.target.value },
+                }))
+              }
+              placeholder="Target API key (optional — leave blank if target already set)"
+              aria-label={`${svc.name} API key`}
+            />
+            {sortedGatewayOpts.length > 0 && (
+              <select
+                style={{ flex: '0 1 250px' }}
+                value={selectedGatewayId}
+                aria-label={`Use Gateway Pool key for ${svc.name}`}
+                onChange={(e) => {
+                  const chosen = sortedGatewayOpts.find((g) => g.id === e.target.value);
+                  if (!chosen) return;
+                  setServiceKeysById((prev) => ({
+                    ...prev,
+                    [svc.id]: { ...cur, apiKey: chosen.apiKey },
+                  }));
+                }}
+              >
+                <option value="">Use Gateway Pool key...</option>
+                {sortedGatewayOpts.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    #{g.priority} · {g.label} ({g.provider} · {g.model})
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          {allowFieldEdit && (
+            <div className="row wrap gap-xs mt-xs">
+              <input
+                type="text"
+                style={{ flex: '1 1 150px' }}
+                value={cur.keyField}
+                onChange={(e) =>
+                  setServiceKeysById((prev) => ({
+                    ...prev,
+                    [svc.id]: { ...cur, keyField: e.target.value },
+                  }))
+                }
+                placeholder="Body key field (e.g. groqApiKey)"
+                aria-label="Target service key field"
+              />
+              <input
+                type="text"
+                style={{ flex: '1 1 200px' }}
+                value={cur.settingsRoute ?? ''}
+                onChange={(e) =>
+                  setServiceKeysById((prev) => ({
+                    ...prev,
+                    [svc.id]: { ...cur, settingsRoute: e.target.value },
+                  }))
+                }
+                placeholder="Settings route (e.g. PATCH /api/admin/settings)"
+                aria-label="Target settings route"
+              />
+            </div>
+          )}
+          <div className="row between wrap gap-xs mt-xs">
+            <label className="row gap-xs tiny muted" style={{ cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={cur.onlyIfUnconfigured !== false}
+                onChange={(e) =>
+                  setServiceKeysById((prev) => ({
+                    ...prev,
+                    [svc.id]: { ...cur, onlyIfUnconfigured: e.target.checked },
+                  }))
+                }
+              />
+              <span>Preserve if target already configured</span>
+            </label>
+            {sortedGatewayOpts.length > 0 && (
+              <span className="tiny muted">
+                Tip: Pick a secondary Gateway key so target AI bursts do not throttle agents.
+              </span>
+            )}
+          </div>
+        </div>
+      );
+    });
 
   const configuredRoleCount = useMemo(() => {
     const names = detectedManifestRoles.length > 0 ? detectedManifestRoles.map((r) => r.name) : Object.keys(roleCredentialsByRole);
@@ -1551,6 +1746,46 @@ export function App() {
                                       </button>
                                     );
                                   })}
+
+                                  <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
+                                    <div className="row between wrap gap-xs mb-sm">
+                                      <div>
+                                        <strong>Target Service API Keys (External AI / API Exploits)</strong>
+                                        <div className="muted tiny">
+                                          {detectedManifestIntegrations.length > 0
+                                            ? `Detected ${detectedManifestIntegrations.length} external API integration(s) — supply a key or pick one from your Gateway Pool to exercise live AI/API flows.`
+                                            : 'Optional: inject a test API key (e.g. Groq) into target settings before running if your target app is unconfigured.'}
+                                        </div>
+                                      </div>
+                                      {detectedManifestIntegrations.length === 0 && (
+                                        <button
+                                          type="button"
+                                          className="ghost-btn small"
+                                          onClick={() => setShowCustomServiceKey((v) => !v)}
+                                        >
+                                          <span>{showCustomServiceKey ? 'Hide API Key Input' : '+ Add Target API Key'}</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                    {renderServiceKeyCards(
+                                      detectedManifestIntegrations.length > 0
+                                        ? detectedManifestIntegrations
+                                        : showCustomServiceKey
+                                          ? [
+                                              {
+                                                id: 'custom_service',
+                                                name: 'Target Service API Key',
+                                                provider: 'groq',
+                                                keyField: 'groqApiKey',
+                                                settingsRoute: 'PATCH /api/admin/settings',
+                                                role: 'admin',
+                                                inferred: true,
+                                              },
+                                            ]
+                                          : [],
+                                      detectedManifestIntegrations.length === 0
+                                    )}
+                                  </div>
                                 </div>
                               </div>
                             </motion.div>
@@ -1649,6 +1884,46 @@ export function App() {
                                       </button>
                                     );
                                   })}
+
+                                  <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
+                                    <div className="row between wrap gap-xs mb-sm">
+                                      <div>
+                                        <strong>Target Service API Keys (External AI / API Exploits)</strong>
+                                        <div className="muted tiny">
+                                          {detectedManifestIntegrations.length > 0
+                                            ? `Detected ${detectedManifestIntegrations.length} external API integration(s) — supply a key or pick one from your Gateway Pool to exercise live AI/API flows.`
+                                            : 'Optional: inject a test API key (e.g. Groq) into target settings before running if your target app is unconfigured.'}
+                                        </div>
+                                      </div>
+                                      {detectedManifestIntegrations.length === 0 && (
+                                        <button
+                                          type="button"
+                                          className="ghost-btn small"
+                                          onClick={() => setShowCustomServiceKey((v) => !v)}
+                                        >
+                                          <span>{showCustomServiceKey ? 'Hide API Key Input' : '+ Add Target API Key'}</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                    {renderServiceKeyCards(
+                                      detectedManifestIntegrations.length > 0
+                                        ? detectedManifestIntegrations
+                                        : showCustomServiceKey
+                                          ? [
+                                              {
+                                                id: 'custom_service',
+                                                name: 'Target Service API Key',
+                                                provider: 'groq',
+                                                keyField: 'groqApiKey',
+                                                settingsRoute: 'PATCH /api/admin/settings',
+                                                role: 'admin',
+                                                inferred: true,
+                                              },
+                                            ]
+                                          : [],
+                                      detectedManifestIntegrations.length === 0
+                                    )}
+                                  </div>
                                 </div>
                               </div>
                             </motion.div>
@@ -1867,6 +2142,46 @@ export function App() {
                                       </div>
                                     );
                                   })}
+
+                                  <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
+                                    <div className="row between wrap gap-xs mb-sm">
+                                      <div>
+                                        <strong>Target Service API Keys (External AI / API Exploits)</strong>
+                                        <div className="muted tiny">
+                                          {detectedManifestIntegrations.length > 0
+                                            ? `Detected ${detectedManifestIntegrations.length} external API integration(s) — supply a key or pick one from your Gateway Pool to exercise live AI/API flows.`
+                                            : 'Optional: inject a test API key (e.g. Groq) into target settings before running if your target app is unconfigured.'}
+                                        </div>
+                                      </div>
+                                      {detectedManifestIntegrations.length === 0 && (
+                                        <button
+                                          type="button"
+                                          className="ghost-btn small"
+                                          onClick={() => setShowCustomServiceKey((v) => !v)}
+                                        >
+                                          <span>{showCustomServiceKey ? 'Hide API Key Input' : '+ Add Target API Key'}</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                    {renderServiceKeyCards(
+                                      detectedManifestIntegrations.length > 0
+                                        ? detectedManifestIntegrations
+                                        : showCustomServiceKey
+                                          ? [
+                                              {
+                                                id: 'custom_service',
+                                                name: 'Target Service API Key',
+                                                provider: 'groq',
+                                                keyField: 'groqApiKey',
+                                                settingsRoute: 'PATCH /api/admin/settings',
+                                                role: 'admin',
+                                                inferred: true,
+                                              },
+                                            ]
+                                          : [],
+                                      detectedManifestIntegrations.length === 0
+                                    )}
+                                  </div>
                                 </div>
                               </div>
                             </motion.div>
@@ -2768,16 +3083,28 @@ export function App() {
               <div className="panel-head">
                 <div className="row gap-xs">
                   <UsersIcon size={16} />
-                  <strong>Enter Login Credentials for .breaker Roles</strong>
+                  <strong>
+                    {rolePromptModal.integrations.length > 0 && rolePromptModal.roles.length > 0
+                      ? 'Enter .breaker Role Logins & Service API Keys'
+                      : rolePromptModal.integrations.length > 0
+                        ? 'Configure Target Service API Key (.breaker)'
+                        : 'Enter Login Credentials for .breaker Roles'}
+                  </strong>
                 </div>
                 <button type="button" className="ghost-btn small" onClick={() => setRolePromptModal(null)}>
                   Cancel
                 </button>
               </div>
               <p className="muted tiny mb-md">
-                VibeBreaker found {rolePromptModal.roles.length} role(s) in your manifest. Supply ID/email and password for each role so agents can test authenticated dashboards, admin settings, and cross-role privilege escalation (passwords stay strictly in memory).
+                {rolePromptModal.roles.length > 0
+                  ? `Detected ${rolePromptModal.roles.length} role(s)`
+                  : 'No roles required'}
+                {rolePromptModal.integrations.length > 0
+                  ? ` and ${rolePromptModal.integrations.length} external API integration(s)`
+                  : ''}{' '}
+                in your manifest. Credentials and target API keys stay strictly in memory—leave API keys blank if your target app already has them set.
               </p>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '46vh', overflowY: 'auto', marginBottom: 16 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '52vh', overflowY: 'auto', marginBottom: 16 }}>
                 {rolePromptModal.roles.map((role) => {
                   const cred = roleCredentialsByRole[role.name] ?? { identifier: '', password: '' };
                   return (
@@ -2828,6 +3155,11 @@ export function App() {
                     </div>
                   );
                 })}
+                {rolePromptModal.integrations.length > 0 && (
+                  <div style={{ marginTop: rolePromptModal.roles.length > 0 ? 6 : 0 }}>
+                    {renderServiceKeyCards(rolePromptModal.integrations, false)}
+                  </div>
+                )}
               </div>
               <div className="row between wrap gap-xs">
                 <button
@@ -2835,7 +3167,7 @@ export function App() {
                   className="ghost-btn"
                   onClick={() => void launchAudit(rolePromptModal.override, true)}
                 >
-                  Skip Missing &amp; Run Unauthenticated
+                  Skip Missing &amp; Launch
                 </button>
                 <button
                   type="button"
@@ -2843,7 +3175,7 @@ export function App() {
                   onClick={() => void launchAudit(rolePromptModal.override, true)}
                 >
                   <PlayTriangleIcon size={13} />
-                  <span>Save Roles &amp; Launch Audit</span>
+                  <span>Save &amp; Launch Audit</span>
                 </button>
               </div>
             </motion.div>

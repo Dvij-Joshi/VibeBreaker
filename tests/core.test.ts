@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { acquireRunSessionContext, analyzeResultsAndAdapt, compileFinalReport, consolidateFindings, designTestCases, normalizeRoutePath, parseManifestYaml, reconcileManifest, runLiveRecon } from '../src/core/agents.ts';
-import { parseManifestRolesFromYaml } from '../src/shared/manifestRoles.ts';
+import { parseManifestIntegrationsFromYaml, parseManifestRolesFromYaml } from '../src/shared/manifestRoles.ts';
 import { splitCaseOutcomes } from '../src/shared/caseOutcomes.ts';
 import { createDockerBrowserAdapter, filterBrowserActionsForScope } from '../src/core/browser-adapter.ts';
 import {
@@ -3845,7 +3845,7 @@ test('ApiExecutor prioritizes live hints, runs race burst first on single-use en
       dryRun: false,
       safety: settings.safety,
       signal: new AbortController().signal,
-      emit: () => {},
+      emit: () => { },
       saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
         store.saveArtifact(name, content, ext),
       guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(1200), new KillSwitch()),
@@ -4017,7 +4017,7 @@ test('ApiExecutor prioritizes live hints, runs race burst first on single-use en
       settings.safety,
       badChaosLlm,
       settings.agents.designer,
-      () => {}
+      () => { }
     );
     assert.ok(!designed.some((c) => c.type === 'chaos'));
   } finally {
@@ -4144,7 +4144,7 @@ roles:
       dryRun: false,
       safety: settings.safety,
       signal: new AbortController().signal,
-      emit: () => {},
+      emit: () => { },
       saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
         store.saveArtifact(name, content, ext),
       guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(1200), new KillSwitch()),
@@ -4257,7 +4257,7 @@ roles:
       null,
       new StubBrainLLM(),
       settings.agents.reporter,
-      () => {}
+      () => { }
     );
     const titles = report.rankedFindings.map((f) => f.title).join(' | ');
     assert.match(titles, /Vertical privilege escalation/i);
@@ -4336,7 +4336,7 @@ test('ApiExecutor protects API keys, sanitizes traversal query params, and tests
       dryRun: false,
       safety: settings.safety,
       signal: new AbortController().signal,
-      emit: () => {},
+      emit: () => { },
       saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
         store.saveArtifact(name, content, ext),
       guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(1200), new KillSwitch()),
@@ -4483,7 +4483,7 @@ routes:
     settings.safety,
     new StubBrainLLM(),
     settings.agents.designer,
-    () => {},
+    () => { },
     undefined,
     parsedManifest
   );
@@ -4517,4 +4517,175 @@ routes:
     contradictionFindings.some((f) => f.category === 'manifest_contradiction' && f.target === 'GET /api/kb/articles' && f.severity === 'high'),
     'Should detect manifest contradiction when an unobserved route is accessed unauthenticated during execution'
   );
+});
+
+test('parseManifestIntegrationsFromYaml parses explicit external_integrations and infers *ApiKey settings routes', () => {
+  const explicit = parseManifestIntegrationsFromYaml(`
+tech_stack:
+  ai_provider: "Groq Chat Completions"
+external_integrations:
+  - name: "Groq AI Copilot"
+    provider: "groq"
+    settings_route: "PATCH /api/admin/settings"
+    key_field: "groqApiKey"
+    status_route: "GET /api/admin/settings"
+    status_field: "groqConfigured"
+    role: "admin"
+`);
+  assert.equal(explicit.length, 1);
+  assert.equal(explicit[0].keyField, 'groqApiKey');
+  assert.equal(explicit[0].settingsRoute, 'PATCH /api/admin/settings');
+  assert.equal(explicit[0].statusField, 'groqConfigured');
+  assert.equal(explicit[0].inferred, false);
+
+  const inferred = parseManifestIntegrationsFromYaml(`
+roles:
+  - name: viewer
+    privilege_level: 1
+    privileged_routes: []
+  - name: admin
+    privilege_level: 10
+    privileged_routes: ["PATCH /api/admin/settings"]
+routes:
+  - method: GET
+    path: /api/admin/settings
+    middleware: [requireAuth, requireAdmin]
+  - method: PATCH
+    path: /api/admin/settings
+    middleware: [requireAuth, requireAdmin]
+    body_fields: [orgName, openaiApiKey]
+`);
+  assert.equal(inferred.length, 1);
+  assert.equal(inferred[0].keyField, 'openaiApiKey');
+  assert.equal(inferred[0].provider, 'openai');
+  assert.equal(inferred[0].settingsRoute, 'PATCH /api/admin/settings');
+  assert.equal(inferred[0].statusRoute, 'GET /api/admin/settings');
+  assert.equal(inferred[0].role, 'admin');
+  assert.equal(inferred[0].inferred, true);
+});
+
+test('acquireRunSessionContext preserves configured keys, seeds unconfigured keys via admin, and redacts prefixed API keys', async () => {
+  let groqConfigured = true;
+  let storedKey = 'gsk_existing_real_key_12345';
+  let patchCalls = 0;
+
+  const srv = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    let raw = '';
+    req.on('data', (c) => {
+      raw += c;
+    });
+    req.on('end', () => {
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      if (req.method === 'POST' && reqUrl.pathname === '/api/auth/login') {
+        if (body.email === 'admin@test.local' && body.password === 'admin-pass') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ token: 'admin_token_xyz' }));
+          return;
+        }
+        res.writeHead(401).end(JSON.stringify({ error: 'Invalid' }));
+        return;
+      }
+      if (reqUrl.pathname === '/api/admin/settings') {
+        if (req.headers.authorization !== 'Bearer admin_token_xyz') {
+          res.writeHead(403).end(JSON.stringify({ error: 'Admin required' }));
+          return;
+        }
+        if (req.method === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ groqConfigured }));
+          return;
+        }
+        if (req.method === 'PATCH') {
+          patchCalls += 1;
+          storedKey = String(body.groqApiKey ?? '');
+          groqConfigured = Boolean(storedKey);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, groqConfigured }));
+          return;
+        }
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-svckey-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+    const events: Array<{ message: string }> = [];
+    const baseCtx = {
+      runId: 'run_svckey',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety: settings.safety,
+      signal: new AbortController().signal,
+      emit: () => {},
+      saveArtifact: (name: string, content: string | Buffer, ext?: string) =>
+        store.saveArtifact(name, content, ext),
+      guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(1200), new KillSwitch()),
+    };
+    const manifest = parseManifestYaml(`
+roles:
+  - name: admin
+    privilege_level: 10
+    sample_login_route: POST /api/auth/login
+    privileged_routes: [GET /api/admin/settings, PATCH /api/admin/settings]
+routes:
+  - method: PATCH
+    path: /api/admin/settings
+    body_fields: [groqApiKey]
+`);
+    const emptySurface: import('../src/shared/types.js').AttackSurfaceMap = {
+      runId: 'run_svckey',
+      targetBaseUrl: baseUrl,
+      version: 1,
+      createdAt: new Date().toISOString(),
+      routes: [],
+      forms: [],
+      authBoundaries: [],
+      dbModels: [],
+      techStack: {},
+    };
+    const roleCreds = [{ roleName: 'admin', identifier: 'admin@test.local', password: 'admin-pass' }];
+    const serviceKeys = [
+      {
+        id: 'groqApiKey',
+        name: 'Groq AI Copilot',
+        provider: 'groq',
+        apiKey: 'gsk_test_provisioned_secret_987654',
+        settingsRoute: 'PATCH /api/admin/settings',
+        keyField: 'groqApiKey',
+        statusRoute: 'GET /api/admin/settings',
+        statusField: 'groqConfigured',
+        role: 'admin',
+        onlyIfUnconfigured: true,
+      },
+    ];
+
+    // 1. Preserve pre-configured target key
+    await acquireRunSessionContext(baseCtx, emptySurface, manifest, (ev) => events.push(ev), roleCreds, serviceKeys);
+    assert.equal(patchCalls, 0);
+    assert.equal(storedKey, 'gsk_existing_real_key_12345');
+
+    // 2. Seed unconfigured target cleanly
+    groqConfigured = false;
+    storedKey = '';
+    await acquireRunSessionContext(baseCtx, emptySurface, manifest, (ev) => events.push(ev), roleCreds, serviceKeys);
+    assert.equal(patchCalls, 1);
+    assert.equal(storedKey, 'gsk_test_provisioned_secret_987654');
+    assert.ok(events.every((e) => !e.message.includes('gsk_test_provisioned_secret_987654')));
+
+    // 3. Prefixed API key fields redacted in logs/artifacts
+    assert.equal(redactValue({ groqApiKey: 'custom-secret-val' }).groqApiKey, '[REDACTED:SECRET]');
+    assert.match(redactString('{"groqApiKey":"custom-secret-val"}'), /\[REDACTED:SECRET\]/);
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -157,7 +157,7 @@ export function createGuardedFetch(
 }
 
 const SENSITIVE_KEY_RE =
-  /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|session[_-]?id|jwt|private[_-]?key)$/i;
+  /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|[a-z0-9_-]*api[_-]?key|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|session[_-]?id|jwt|private[_-]?key)$/i;
 
 export function redactString(input: string): string {
   return input
@@ -165,7 +165,7 @@ export function redactString(input: string): string {
     .replace(/Bearer\s+[A-Za-z0-9._\-+/=]{8,}/gi, 'Bearer [REDACTED:TOKEN]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED:JWT]')
     .replace(/\b(sk-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{16,})\b/g, '[REDACTED:API_KEY]')
-    .replace(/("(?:password|passwd|secret|token|apiKey|api_key|access_token)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED:SECRET]"')
+    .replace(/("(?:password|passwd|secret|token|[a-z0-9_-]*apiKey|[a-z0-9_-]*api_key|access_token)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED:SECRET]"')
     .replace(/(\b(?:session|token|auth|sid|jwt)=)([^;\s&]+)/gi, '$1[REDACTED:COOKIE]');
 }
 
