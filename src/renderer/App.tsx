@@ -222,6 +222,7 @@ export function App() {
   const [monitorCleared, setMonitorCleared] = useState(false);
   const [monitorRun, setMonitorRun] = useState<{
     projectId: string | null;
+    targetUrl?: string;
     status: RunRecord['status'];
     startedAt?: number;
     error?: string;
@@ -621,6 +622,22 @@ export function App() {
     }
 
     const projectId = override?.projectId ?? activeProject?.id ?? null;
+    const effectiveRunUrl = (override?.targetUrl ?? targetUrl).trim();
+    if (
+      !override &&
+      activeProject &&
+      effectiveRunUrl &&
+      (effectiveRunUrl !== activeProject.targetUrl || effectiveManifest !== (activeProject.manifestYaml ?? ''))
+    ) {
+      void api
+        .saveProject({
+          ...activeProject,
+          targetUrl: effectiveRunUrl,
+          manifestYaml: effectiveManifest,
+        })
+        .then(setProjects)
+        .catch(() => {});
+    }
     setRolePromptModal(null);
     setErrorMsg(null);
     setMonitorCleared(false);
@@ -629,13 +646,13 @@ export function App() {
     setPendingApproval(null);
     setApprovalFeedback('');
     setElapsedMs(0);
-    setMonitorRun({ projectId, status: 'running', startedAt: Date.now() });
+    setMonitorRun({ projectId, targetUrl: effectiveRunUrl, status: 'running', startedAt: Date.now() });
     setTab('monitor');
     try {
       const completed = await api.startRun({
         projectId: projectId ?? undefined,
         label: (override ? override.label : auditLabel)?.trim() || undefined,
-        targetUrl: (override?.targetUrl ?? targetUrl).trim(),
+        targetUrl: effectiveRunUrl,
         manifestYaml: effectiveManifest || undefined,
         ...(activeRoleCreds.length > 0 ? { roleCredentials: activeRoleCreds } : {}),
         ...(activeServiceKeys.length > 0 ? { serviceKeys: activeServiceKeys } : {}),
@@ -653,7 +670,12 @@ export function App() {
         requireApproval,
       });
       setPendingApproval(null);
-      setMonitorRun({ projectId, status: completed.status, error: completed.error });
+      setMonitorRun({
+        projectId,
+        targetUrl: completed.targetUrl,
+        status: completed.status,
+        error: completed.error,
+      });
       try {
         await refreshData(completed.id);
       } catch (err) {
@@ -665,6 +687,7 @@ export function App() {
       setPendingApproval(null);
       setMonitorRun({
         projectId,
+        targetUrl: effectiveRunUrl,
         status: 'failed',
         error: err instanceof Error ? err.message : String(err),
       });
@@ -750,7 +773,21 @@ export function App() {
       setManifestName(picked.fileName);
       setManifestYaml(picked.content);
       const meta = parseManifestProjectMetaFromYaml(picked.content);
+      const nextUrl = meta.targetUrl ?? targetUrl;
       if (meta.targetUrl) setTargetUrl(meta.targetUrl);
+      if (
+        activeProject &&
+        (nextUrl !== activeProject.targetUrl || picked.content !== (activeProject.manifestYaml ?? ''))
+      ) {
+        void api
+          .saveProject({
+            ...activeProject,
+            targetUrl: nextUrl,
+            manifestYaml: picked.content,
+          })
+          .then(setProjects)
+          .catch(() => {});
+      }
       setOpenManifestAccordion(true);
     }
   };
@@ -1107,7 +1144,9 @@ export function App() {
               <span className="label">Active Target</span>
               <span className="value">{activeProject.name}</span>
               <span className="muted mono" style={{ fontSize: 11 }}>
-                {activeProject.targetUrl}
+                {(tab === 'monitor'
+                  ? monitoredRun?.targetUrl || targetUrl.trim()
+                  : targetUrl.trim()) || activeProject.targetUrl}
               </span>
             </div>
           )}
@@ -2961,7 +3000,9 @@ export function App() {
                           <div className="browser-wireframe-standby">
                             <div className="bw-topbar">
                               <span className="mono tiny muted">○ ○ ○</span>
-                              <span className="mono tiny">{activeProject?.targetUrl || 'http://127.0.0.1:4020'}</span>
+                              <span className="mono tiny">
+                                {monitoredRun?.targetUrl || targetUrl.trim() || activeProject?.targetUrl || 'target'}
+                              </span>
                               <span className="pill sun-pill">ISOLATED CHROMIUM</span>
                             </div>
                             <div className="bw-canvas">

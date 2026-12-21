@@ -40,6 +40,12 @@ export function BrowserDiagnostics({
   const [simRunning, setSimRunning] = useState(false);
   const [simReport, setSimReport] = useState<SimulationReport | null>(null);
   const [simError, setSimError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!defaultTargetUrl?.trim()) return;
+    setLhUrl(defaultTargetUrl);
+    setSimUrl(defaultTargetUrl);
+  }, [defaultTargetUrl]);
   const [stackStatus, setStackStatus] = useState<{
     browserReady: boolean;
     locustReady: boolean;
