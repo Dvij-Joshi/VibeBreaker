@@ -17,8 +17,106 @@ import {
   GatewayTestResult,
   GatewayUsageEvent,
   ModelListResult,
+  ProviderRateLimitSnapshot,
   ProviderType,
 } from '../shared/types.js';
+
+function parseOptionalInt(val: string | null): number | undefined {
+  if (!val || !val.trim()) return undefined;
+  const n = Number(val.trim());
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+}
+
+function parseResetAtMs(raw: string | null, now: number): { text?: string; at?: number } {
+  if (!raw || !raw.trim()) return {};
+  const text = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}T/.test(text)) {
+    const isoAt = Date.parse(text);
+    if (Number.isFinite(isoAt)) return { text, at: isoAt };
+  }
+  const unitRe = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)(?![a-zA-Z])/gi;
+  let totalMs = 0;
+  let matched = false;
+  for (const m of text.matchAll(unitRe)) {
+    matched = true;
+    const val = Number(m[1]);
+    const unit = m[2].toLowerCase();
+    if (!Number.isFinite(val)) continue;
+    if (unit === 'ms') totalMs += val;
+    else if (unit === 's') totalMs += val * 1000;
+    else if (unit === 'm') totalMs += val * 60_000;
+    else if (unit === 'h') totalMs += val * 3_600_000;
+    else if (unit === 'd') totalMs += val * 86_400_000;
+  }
+  if (matched && totalMs > 0) {
+    return { text, at: now + Math.round(totalMs) };
+  }
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const secs = Number(text);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return { text: `${secs}s`, at: now + Math.round(secs * 1000) };
+    }
+  }
+  const isoAt = Date.parse(text);
+  if (Number.isFinite(isoAt)) {
+    return { text, at: isoAt };
+  }
+  return { text };
+}
+
+/**
+ * Extracts live provider quota headers (Groq, OpenAI-compatible `x-ratelimit-*`, Anthropic `anthropic-ratelimit-*`).
+ */
+export function parseRateLimitHeaders(
+  headers: Headers,
+  now = Date.now()
+): ProviderRateLimitSnapshot | undefined {
+  const limitRequests = parseOptionalInt(
+    headers.get('x-ratelimit-limit-requests') ?? headers.get('anthropic-ratelimit-requests-limit')
+  );
+  const remainingRequests = parseOptionalInt(
+    headers.get('x-ratelimit-remaining-requests') ?? headers.get('anthropic-ratelimit-requests-remaining')
+  );
+  const resetReq = parseResetAtMs(
+    headers.get('x-ratelimit-reset-requests') ?? headers.get('anthropic-ratelimit-requests-reset'),
+    now
+  );
+
+  const limitTokens = parseOptionalInt(
+    headers.get('x-ratelimit-limit-tokens') ?? headers.get('anthropic-ratelimit-tokens-limit')
+  );
+  const remainingTokens = parseOptionalInt(
+    headers.get('x-ratelimit-remaining-tokens') ?? headers.get('anthropic-ratelimit-tokens-remaining')
+  );
+  const resetTok = parseResetAtMs(
+    headers.get('x-ratelimit-reset-tokens') ?? headers.get('anthropic-ratelimit-tokens-reset'),
+    now
+  );
+  const retryAfterSeconds = parseOptionalInt(headers.get('retry-after'));
+
+  if (
+    limitRequests === undefined &&
+    remainingRequests === undefined &&
+    limitTokens === undefined &&
+    remainingTokens === undefined &&
+    retryAfterSeconds === undefined
+  ) {
+    return undefined;
+  }
+
+  return {
+    ...(limitRequests !== undefined ? { limitRequests } : {}),
+    ...(remainingRequests !== undefined ? { remainingRequests } : {}),
+    ...(resetReq.text ? { resetRequestsText: resetReq.text } : {}),
+    ...(resetReq.at !== undefined ? { resetRequestsAt: resetReq.at } : {}),
+    ...(limitTokens !== undefined ? { limitTokens } : {}),
+    ...(remainingTokens !== undefined ? { remainingTokens } : {}),
+    ...(resetTok.text ? { resetTokensText: resetTok.text } : {}),
+    ...(resetTok.at !== undefined ? { resetTokensAt: resetTok.at } : {}),
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    capturedAt: new Date(now).toISOString(),
+  };
+}
 
 export class MissingAgentConfigError extends Error {
   constructor(public readonly role: AgentRole, reason: string) {
@@ -683,6 +781,10 @@ export class HttpLLMClient implements LLMClient {
         throw err;
       }
       metrics.httpStatus = response.status;
+      const rateLimits = parseRateLimitHeaders(response.headers);
+      if (rateLimits) {
+        this.recordEntryHealth(cand.entryId, { rateLimits });
+      }
       const body = await response.clone().json().catch(() => null);
       const usage = body?.usage;
       const promptTok = Number(usage?.prompt_tokens ?? usage?.input_tokens);
@@ -966,47 +1068,64 @@ export class HttpLLMClient implements LLMClient {
 
   async testPoolEntry(entry: GatewayPoolEntry): Promise<GatewayTestResult> {
     const started = Date.now();
+    let capturedLimits: ProviderRateLimitSnapshot | undefined;
+    const captureFetch: typeof fetch = async (url, init) => {
+      const response = await this.fetchImpl(url, init);
+      const parsedLimits = parseRateLimitHeaders(response.headers);
+      if (parsedLimits) {
+        capturedLimits = parsedLimits;
+        this.recordEntryHealth(entry.id, { rateLimits: parsedLimits });
+      }
+      return response;
+    };
     try {
+      const reasoning = isReasoningModel(entry.model);
       const cfg: AgentLLMConfig = {
         provider: entry.provider,
         baseUrl: entry.baseUrl,
         apiKey: entry.apiKey,
         model: entry.model,
         temperature: entry.temperature,
-        maxTokens: Math.max(entry.maxTokens || 0, 512),
+        maxTokens: reasoning
+          ? Math.max(entry.maxTokens || 0, 2048)
+          : Math.max(entry.maxTokens || 0, 512),
       };
       const valid = validateAgentConfig('recon', cfg);
       const driver = PROVIDER_DRIVERS[valid.provider];
       const reply = await driver(
         { ...valid, temperature: 0 },
         [{ role: 'user', content: 'Reply with OK.' }],
-        this.fetchImpl,
+        captureFetch,
         AbortSignal.timeout(15_000),
-        { skipReasoningEffort: !isReasoningModel(valid.model) }
+        { skipReasoningEffort: !reasoning }
       );
       this.recordEntryHealth(entry.id, {
         status: 'ready',
         cooldownUntil: undefined,
         lastError: undefined,
         lastUsedAt: new Date().toISOString(),
+        ...(capturedLimits ? { rateLimits: capturedLimits } : {}),
       });
       return {
         entryId: entry.id,
         ok: true,
         latencyMs: Date.now() - started,
         message: `Connected (${valid.provider}/${valid.model}): "${reply.trim().slice(0, 40)}"`,
+        ...(capturedLimits ? { rateLimits: capturedLimits } : {}),
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.recordEntryHealth(entry.id, {
         status: err instanceof HttpProviderError && (err.statusCode === 401 || err.statusCode === 403) ? 'auth_failed' : 'error',
         lastError: msg,
+        ...(capturedLimits ? { rateLimits: capturedLimits } : {}),
       });
       return {
         entryId: entry.id,
         ok: false,
         latencyMs: Date.now() - started,
         message: msg,
+        ...(capturedLimits ? { rateLimits: capturedLimits } : {}),
       };
     }
   }

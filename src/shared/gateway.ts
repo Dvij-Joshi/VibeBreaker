@@ -9,6 +9,7 @@ import {
   GatewayRoleBreakdown,
   GatewayUsageEvent,
   LLMGatewayConfig,
+  ProviderRateLimitSnapshot,
   VirtualAgentRoute,
 } from './types.js';
 
@@ -432,4 +433,95 @@ export function formatGatewayUsageCsv(events: GatewayUsageEvent[]): string {
       .join(',')
   );
   return [headers.join(','), ...rows].join('\n');
+}
+
+export interface ResolvedQuotaAxis {
+  remaining: number;
+  limit?: number;
+  pctRemaining?: number;
+  resetLabel?: string;
+  wasReset: boolean;
+}
+
+export interface ResolvedRateLimitStatus {
+  requests?: ResolvedQuotaAxis;
+  tokens?: ResolvedQuotaAxis;
+  ageSec: number;
+  capturedAt: string;
+}
+
+export function formatResetCountdownMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  const totalSec = Math.ceil(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
+
+function resolveQuotaAxis(
+  remaining: number | undefined,
+  limit: number | undefined,
+  resetAt: number | undefined,
+  resetText: string | undefined,
+  now: number
+): ResolvedQuotaAxis | undefined {
+  if (remaining === undefined && limit === undefined) return undefined;
+  const hasResetPassed = typeof resetAt === 'number' && Number.isFinite(resetAt) && now >= resetAt;
+  const effectiveRemaining = hasResetPassed && limit !== undefined ? limit : remaining;
+  if (effectiveRemaining === undefined) return undefined;
+  const pctRemaining =
+    limit && limit > 0
+      ? Math.max(0, Math.min(100, Math.round((effectiveRemaining / limit) * 100)))
+      : undefined;
+  const resetLabel = hasResetPassed
+    ? 'Refilled'
+    : typeof resetAt === 'number' && Number.isFinite(resetAt)
+      ? `Resets ${formatResetCountdownMs(resetAt - now)}`
+      : resetText
+        ? `Resets ${resetText}`
+        : undefined;
+  return {
+    remaining: effectiveRemaining,
+    limit,
+    pctRemaining,
+    resetLabel,
+    wasReset: hasResetPassed,
+  };
+}
+
+/**
+ * Resolves live provider rate-limit headers into current effective remaining counts and reset timers.
+ */
+export function resolveLiveRateLimitStatus(
+  rl?: ProviderRateLimitSnapshot,
+  now = Date.now()
+): ResolvedRateLimitStatus | null {
+  if (!rl) return null;
+  const requests = resolveQuotaAxis(
+    rl.remainingRequests,
+    rl.limitRequests,
+    rl.resetRequestsAt,
+    rl.resetRequestsText,
+    now
+  );
+  const tokens = resolveQuotaAxis(
+    rl.remainingTokens,
+    rl.limitTokens,
+    rl.resetTokensAt,
+    rl.resetTokensText,
+    now
+  );
+  if (!requests && !tokens) return null;
+  const parsedCaptured = Date.parse(rl.capturedAt);
+  const ageSec = Number.isFinite(parsedCaptured) ? Math.max(0, Math.round((now - parsedCaptured) / 1000)) : 0;
+  return {
+    ...(requests ? { requests } : {}),
+    ...(tokens ? { tokens } : {}),
+    ageSec,
+    capturedAt: rl.capturedAt,
+  };
 }

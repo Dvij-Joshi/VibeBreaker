@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react';
 import {
   aggregateGatewayAnalytics,
   formatGatewayUsageCsv,
+  resolveLiveRateLimitStatus,
 } from '../shared/gateway';
 import {
   AgentRole,
@@ -162,9 +163,10 @@ export function GatewayAnalyticsPanel({
           const rpmCap = h?.windowRpmCap ?? e.rpmLimit;
           const tokUsed = h?.windowTokensUsed ?? 0;
           const reqUsed = h?.windowRequestsUsed ?? 0;
-          return { entry: e, health: h, tpmCap, rpmCap, tokUsed, reqUsed };
+          const liveQuota = resolveLiveRateLimitStatus(h?.rateLimits);
+          return { entry: e, health: h, tpmCap, rpmCap, tokUsed, reqUsed, liveQuota };
         })
-        .filter((r) => Boolean(r.tpmCap || r.rpmCap || (r.health && r.health.requestsServed > 0))),
+        .filter((r) => Boolean(r.liveQuota || r.tpmCap || r.rpmCap || (r.health && r.health.requestsServed > 0))),
     [pool, healthMap]
   );
 
@@ -355,15 +357,15 @@ export function GatewayAnalyticsPanel({
         </div>
       </div>
 
-      {/* Live 60s Rate-Limit Headroom */}
+      {/* Live Provider Quota & 60s Rate-Limit Headroom */}
       {headroomRows.length > 0 && (
         <div className="panel">
           <div className="panel-head wrap">
-            <span>Live 60-Second Rate-Limit Headroom</span>
-            <span className="muted tiny">Rolling minute budget per active API bucket</span>
+            <span>Live Provider Quotas &amp; 60s Rate-Limit Headroom</span>
+            <span className="muted tiny">Live remaining headers (x-ratelimit-*) plus local rolling minute budget</span>
           </div>
           <div className="grid-2">
-            {headroomRows.map(({ entry, health, tpmCap, rpmCap, tokUsed, reqUsed }) => {
+            {headroomRows.map(({ entry, health, tpmCap, rpmCap, tokUsed, reqUsed, liveQuota }) => {
               const tpmPct = tpmCap ? Math.min(100, Math.round((tokUsed / tpmCap) * 100)) : 0;
               const rpmPct = rpmCap ? Math.min(100, Math.round((reqUsed / rpmCap) * 100)) : 0;
               const coolingSecs =
@@ -377,13 +379,69 @@ export function GatewayAnalyticsPanel({
                   <div className="row between gap-xs" style={{ marginBottom: 6 }}>
                     <strong>{entry.label}</strong>
                     <span className={`pill ${coolingSecs > 0 ? 'pill-warn' : 'pill-ok'}`}>
-                      {coolingSecs > 0 ? `Cooldown ${coolingSecs}s` : 'Active Window'}
+                      {coolingSecs > 0 ? `Cooldown ${coolingSecs}s` : liveQuota ? `Live (${liveQuota.ageSec}s)` : 'Active Window'}
                     </span>
                   </div>
+                  {liveQuota?.requests && (
+                    <div style={{ marginBottom: 6 }}>
+                      <div className="row between tiny muted" style={{ marginBottom: 3 }}>
+                        <span>Provider Requests Left</span>
+                        <span className="mono">
+                          <strong>{liveQuota.requests.remaining.toLocaleString()}</strong>
+                          {liveQuota.requests.limit !== undefined ? ` / ${liveQuota.requests.limit.toLocaleString()}` : ''}
+                          {liveQuota.requests.resetLabel ? ` · ${liveQuota.requests.resetLabel}` : ''}
+                        </span>
+                      </div>
+                      {liveQuota.requests.pctRemaining !== undefined && (
+                        <div style={{ height: 6, background: 'var(--border)', borderRadius: 4, overflow: 'hidden' }}>
+                          <div
+                            style={{
+                              width: `${liveQuota.requests.pctRemaining}%`,
+                              height: '100%',
+                              background:
+                                liveQuota.requests.pctRemaining <= 15
+                                  ? 'var(--danger)'
+                                  : liveQuota.requests.pctRemaining <= 35
+                                    ? 'var(--warn)'
+                                    : 'var(--ok)',
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {liveQuota?.tokens && (
+                    <div style={{ marginBottom: 6 }}>
+                      <div className="row between tiny muted" style={{ marginBottom: 3 }}>
+                        <span>Provider Tokens Left</span>
+                        <span className="mono">
+                          <strong>{liveQuota.tokens.remaining.toLocaleString()}</strong>
+                          {liveQuota.tokens.limit !== undefined ? ` / ${liveQuota.tokens.limit.toLocaleString()}` : ''}
+                          {liveQuota.tokens.resetLabel ? ` · ${liveQuota.tokens.resetLabel}` : ''}
+                        </span>
+                      </div>
+                      {liveQuota.tokens.pctRemaining !== undefined && (
+                        <div style={{ height: 6, background: 'var(--border)', borderRadius: 4, overflow: 'hidden' }}>
+                          <div
+                            style={{
+                              width: `${liveQuota.tokens.pctRemaining}%`,
+                              height: '100%',
+                              background:
+                                liveQuota.tokens.pctRemaining <= 15
+                                  ? 'var(--danger)'
+                                  : liveQuota.tokens.pctRemaining <= 35
+                                    ? 'var(--warn)'
+                                    : 'var(--ok)',
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {tpmCap && (
                     <div style={{ marginBottom: 6 }}>
                       <div className="row between tiny muted" style={{ marginBottom: 3 }}>
-                        <span>TPM Window</span>
+                        <span>Local TPM Window</span>
                         <span className="mono">
                           {tokUsed.toLocaleString()} / {tpmCap.toLocaleString()} ({tpmPct}%)
                         </span>
@@ -396,7 +454,7 @@ export function GatewayAnalyticsPanel({
                   {rpmCap && (
                     <div>
                       <div className="row between tiny muted" style={{ marginBottom: 3 }}>
-                        <span>RPM Window</span>
+                        <span>Local RPM Window</span>
                         <span className="mono">
                           {reqUsed} / {rpmCap} ({rpmPct}%)
                         </span>

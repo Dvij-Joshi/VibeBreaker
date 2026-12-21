@@ -7,6 +7,7 @@ import {
   isGatewayEntryReady,
   isReasoningModel,
   resolveAgentPoolCandidates,
+  resolveLiveRateLimitStatus,
   VIRTUAL_AGENT_KEYS,
 } from '../shared/gateway';
 import {
@@ -154,6 +155,7 @@ export function GatewayView({
   const [usageEvents, setUsageEvents] = useState<GatewayUsageEvent[]>([]);
   const [testResults, setTestResults] = useState<Record<string, GatewayTestResult>>({});
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [checkingLimits, setCheckingLimits] = useState(false);
   const [loadingModelsId, setLoadingModelsId] = useState<string | null>(null);
   const [modelOptions, setModelOptions] = useState<Record<string, string[]>>({});
   const [manualModelIds, setManualModelIds] = useState<Record<string, boolean>>({});
@@ -310,6 +312,30 @@ export function GatewayView({
     }
   };
 
+  const handleCheckAllLimits = async () => {
+    const targets = sortedPool.filter((e) => e.enabled !== false && isGatewayEntryReady(e));
+    if (targets.length === 0) {
+      setStatusMsg('Add and enable at least one API key first to check live limits.');
+      return;
+    }
+    setCheckingLimits(true);
+    setStatusMsg(null);
+    let okCount = 0;
+    try {
+      for (const entry of targets) {
+        setTestingId(entry.id);
+        const res = await onTestEntry(entry);
+        setTestResults((prev) => ({ ...prev, [entry.id]: res }));
+        if (res.ok) okCount += 1;
+      }
+      await refreshTelemetry();
+      setStatusMsg(`Checked live provider limits across ${targets.length} key(s) (${okCount} ready).`);
+    } finally {
+      setTestingId(null);
+      setCheckingLimits(false);
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setStatusMsg(null);
@@ -418,6 +444,22 @@ export function GatewayView({
             </span>
           </span>
           <div className="row wrap gap-xs">
+            {sortedPool.some((e) => e.enabled !== false && isGatewayEntryReady(e)) && (
+              <button
+                type="button"
+                className="ghost-btn small"
+                onClick={() => void handleCheckAllLimits()}
+                disabled={checkingLimits || testingId !== null}
+                title="Ping each enabled API key to read live remaining requests and tokens"
+              >
+                <RefreshIcon size={12} />
+                <SwapButtonLabel
+                  active={checkingLimits}
+                  idleLabel="Check Limits"
+                  activeLabel="Checking..."
+                />
+              </button>
+            )}
             {PROVIDER_PRESETS.map((preset) => (
               <button
                 key={preset.id}
@@ -468,11 +510,30 @@ export function GatewayView({
                       <div className="agent-role-sub mono">
                         {entry.provider} · {entry.model || 'no model'}
                       </div>
-                      {health && health.requestsServed > 0 && (
-                        <div className="muted tiny">
-                          {health.requestsServed.toLocaleString()} {health.requestsServed === 1 ? 'req' : 'reqs'} · {health.tokensServed.toLocaleString()} tok
-                        </div>
-                      )}
+                      {(() => {
+                        const q = resolveLiveRateLimitStatus(test?.rateLimits ?? health?.rateLimits);
+                        if (q) {
+                          const reqText = q.requests
+                            ? `Req ${q.requests.remaining.toLocaleString()}${q.requests.limit !== undefined ? `/${q.requests.limit.toLocaleString()}` : ''}`
+                            : null;
+                          const tokText = q.tokens
+                            ? `Tok ${q.tokens.remaining.toLocaleString()}${q.tokens.limit !== undefined ? `/${q.tokens.limit.toLocaleString()}` : ''}`
+                            : null;
+                          return (
+                            <div className="tiny mono muted" style={{ marginTop: 2 }}>
+                              {[reqText, tokText].filter(Boolean).join(' · ')}
+                            </div>
+                          );
+                        }
+                        if (health && health.requestsServed > 0) {
+                          return (
+                            <div className="muted tiny">
+                              {health.requestsServed.toLocaleString()} {health.requestsServed === 1 ? 'req' : 'reqs'} · {health.tokensServed.toLocaleString()} tok
+                            </div>
+                          );
+                        }
+                        return null;
+                      })()}
                     </div>
                   </button>
                 );
@@ -550,6 +611,70 @@ export function GatewayView({
                       {testResults[selectedEntry.id].message}
                     </div>
                   )}
+
+                  {(() => {
+                    const liveQuota = resolveLiveRateLimitStatus(
+                      testResults[selectedEntry.id]?.rateLimits ?? healthMap[selectedEntry.id]?.rateLimits
+                    );
+                    if (!liveQuota) {
+                      return isGatewayEntryReady(selectedEntry) ? (
+                        <div className="muted tiny" style={{ marginBottom: 12 }}>
+                          Click <strong>Test API</strong> or <strong>Check Limits</strong> to fetch live remaining requests &amp; tokens from this provider.
+                        </div>
+                      ) : null;
+                    }
+                    const renderBar = (
+                      label: string,
+                      axis?: NonNullable<ReturnType<typeof resolveLiveRateLimitStatus>>['requests']
+                    ) => {
+                      if (!axis) return null;
+                      const pct = axis.pctRemaining ?? 100;
+                      const fillColor =
+                        pct <= 15 ? 'var(--danger)' : pct <= 35 ? 'var(--warn)' : 'var(--safe)';
+                      return (
+                        <div style={{ flex: '1 1 200px' }}>
+                          <div className="row between tiny" style={{ marginBottom: 4 }}>
+                            <span className="muted">{label}</span>
+                            <span className="mono">
+                              <strong>{axis.remaining.toLocaleString()}</strong>
+                              {axis.limit !== undefined ? ` / ${axis.limit.toLocaleString()} left` : ' left'}
+                              {axis.resetLabel ? ` · ${axis.resetLabel}` : ''}
+                            </span>
+                          </div>
+                          {axis.pctRemaining !== undefined && (
+                            <div style={{ height: 5, background: 'var(--sheet)', borderRadius: 999, overflow: 'hidden' }}>
+                              <motion.div
+                                initial={false}
+                                animate={{ width: `${pct}%` }}
+                                transition={SPRING_SNAPPY}
+                                style={{ height: '100%', background: fillColor, borderRadius: 999 }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    };
+                    return (
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          marginBottom: 12,
+                          border: '1px solid var(--border-subtle)',
+                          borderRadius: 'var(--control-radius)',
+                          background: 'var(--sea-2)',
+                        }}
+                      >
+                        <div className="row between tiny" style={{ marginBottom: 8 }}>
+                          <strong style={{ fontSize: 12.5 }}>Live Provider Quota Remaining</strong>
+                          <span className="muted mono">Updated {liveQuota.ageSec}s ago</span>
+                        </div>
+                        <div className="row wrap" style={{ gap: 14 }}>
+                          {renderBar('Requests remaining', liveQuota.requests)}
+                          {renderBar('Tokens remaining', liveQuota.tokens)}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {healthMap[selectedEntry.id]?.lastError && !testResults[selectedEntry.id] && (
                     <div className="alert-warn" style={{ marginBottom: 12 }}>

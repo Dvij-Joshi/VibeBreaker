@@ -47,6 +47,19 @@ export interface LLMGatewayConfig {
   virtualRoutes: Record<AgentRole, VirtualAgentRoute>;
 }
 
+export interface ProviderRateLimitSnapshot {
+  limitRequests?: number;
+  remainingRequests?: number;
+  resetRequestsText?: string;
+  resetRequestsAt?: number;
+  limitTokens?: number;
+  remainingTokens?: number;
+  resetTokensText?: string;
+  resetTokensAt?: number;
+  retryAfterSeconds?: number;
+  capturedAt: string;
+}
+
 export interface GatewayEntryHealth {
   entryId: string;
   status: 'ready' | 'cooldown' | 'auth_failed' | 'error';
@@ -57,6 +70,7 @@ export interface GatewayEntryHealth {
   windowTokensUsed?: number;
   windowRpmCap?: number;
   windowTpmCap?: number;
+  rateLimits?: ProviderRateLimitSnapshot;
   lastError?: string;
   lastUsedAt?: string;
 }
@@ -147,6 +161,7 @@ export interface GatewayTestResult {
   ok: boolean;
   latencyMs: number;
   message: string;
+  rateLimits?: ProviderRateLimitSnapshot;
 }
 
 export interface ModelListResult {

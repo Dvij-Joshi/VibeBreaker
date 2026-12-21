@@ -33,13 +33,22 @@ import {
   simulationReportToFindings,
 } from '../src/core/population.ts';
 import { parseDockerStatsMemMb, parsePrometheusMetricsText } from '../src/core/telemetry.ts';
-import { assertAgentsConfigured, callAgentJson, extractJson, HttpLLMClient, LLMClient, MissingAgentConfigError } from '../src/core/llm.ts';
+import {
+  assertAgentsConfigured,
+  callAgentJson,
+  extractJson,
+  HttpLLMClient,
+  LLMClient,
+  MissingAgentConfigError,
+  parseRateLimitHeaders,
+} from '../src/core/llm.ts';
 import {
   aggregateGatewayAnalytics,
   formatGatewayUsageCsv,
   isReasoningModel,
   resolveAgentPoolCandidates,
   resolveEffectiveAgentConfig,
+  resolveLiveRateLimitStatus,
 } from '../src/shared/gateway.ts';
 import { RunOrchestrator } from '../src/core/orchestrator.ts';
 import {
@@ -5653,4 +5662,89 @@ routes:
     srv.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Live provider rate-limit header parsing, reset countdowns, and gateway health updates work across Groq and Anthropic', async () => {
+  const fixedNow = 1_797_800_000_000;
+  const groqHeaders = new Headers({
+    'x-ratelimit-limit-requests': '14400',
+    'x-ratelimit-remaining-requests': '14380',
+    'x-ratelimit-reset-requests': '2m30s',
+    'x-ratelimit-limit-tokens': '8000',
+    'x-ratelimit-remaining-tokens': '6200',
+    'x-ratelimit-reset-tokens': '7.5s',
+  });
+  const snap = parseRateLimitHeaders(groqHeaders, fixedNow);
+  assert.ok(snap);
+  assert.equal(snap.limitRequests, 14400);
+  assert.equal(snap.remainingRequests, 14380);
+  assert.equal(snap.resetRequestsAt, fixedNow + 150_000);
+  assert.equal(snap.limitTokens, 8000);
+  assert.equal(snap.remainingTokens, 6200);
+  assert.equal(snap.resetTokensAt, fixedNow + 7500);
+
+  const liveBefore = resolveLiveRateLimitStatus(snap, fixedNow + 2000);
+  assert.ok(liveBefore?.requests && liveBefore.tokens);
+  assert.equal(liveBefore.requests.remaining, 14380);
+  assert.equal(liveBefore.tokens.remaining, 6200);
+  assert.equal(liveBefore.tokens.wasReset, false);
+  assert.equal(liveBefore.tokens.pctRemaining, 78);
+
+  const liveAfterTokReset = resolveLiveRateLimitStatus(snap, fixedNow + 9000);
+  assert.ok(liveAfterTokReset?.tokens && liveAfterTokReset.requests);
+  assert.equal(liveAfterTokReset.tokens.wasReset, true);
+  assert.equal(liveAfterTokReset.tokens.remaining, 8000);
+  assert.equal(liveAfterTokReset.tokens.resetLabel, 'Refilled');
+  assert.equal(liveAfterTokReset.requests.wasReset, false);
+
+  const anthSnap = parseRateLimitHeaders(
+    new Headers({
+      'anthropic-ratelimit-requests-limit': '100',
+      'anthropic-ratelimit-requests-remaining': '94',
+      'anthropic-ratelimit-requests-reset': new Date(fixedNow + 45_000).toISOString(),
+    }),
+    fixedNow
+  );
+  assert.ok(anthSnap);
+  assert.equal(anthSnap.limitRequests, 100);
+  assert.equal(anthSnap.remainingRequests, 94);
+  assert.equal(anthSnap.resetRequestsAt, fixedNow + 45_000);
+
+  const mockFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [{ message: { content: 'OK' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+      }),
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-ratelimit-limit-requests': '14400',
+          'x-ratelimit-remaining-requests': '14399',
+          'x-ratelimit-reset-requests': '6s',
+          'x-ratelimit-limit-tokens': '8000',
+          'x-ratelimit-remaining-tokens': '7988',
+          'x-ratelimit-reset-tokens': '1.2s',
+        },
+      }
+    );
+  const client = new HttpLLMClient(mockFetch);
+  const testRes = await client.testPoolEntry({
+    id: 'gw_groq_1',
+    label: 'Groq #1',
+    provider: 'groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    apiKey: 'gsk_test_12345',
+    model: 'openai/gpt-oss-120b',
+    temperature: 0.2,
+    maxTokens: 4096,
+    enabled: true,
+    priority: 1,
+  });
+  assert.equal(testRes.ok, true);
+  assert.equal(testRes.rateLimits?.remainingRequests, 14399);
+  assert.equal(testRes.rateLimits?.remainingTokens, 7988);
+  const statusList = client.getGatewayStatus();
+  assert.equal(statusList[0]?.rateLimits?.remainingTokens, 7988);
 });
