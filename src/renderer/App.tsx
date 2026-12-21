@@ -412,11 +412,9 @@ export function App() {
 
   const reportRun = useMemo(
     () =>
-      (selectedRunId && selectedRunId !== '__new__'
-        ? projectRuns.find((r) => r.id === selectedRunId)
-        : null) ??
-      projectRuns[0] ??
-      null,
+      selectedRunId && selectedRunId !== '__new__'
+        ? projectRuns.find((r) => r.id === selectedRunId) ?? null
+        : null,
     [projectRuns, selectedRunId]
   );
 

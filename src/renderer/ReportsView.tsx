@@ -320,10 +320,14 @@ export function ReportsView({
             aria-label="Select audit run report"
             title={reportRun ? formatRunName(reportRun) : undefined}
             value={reportRun?.id ?? ''}
-            onChange={(e) => onSelectRun(e.target.value)}
+            onChange={(e) => onSelectRun(e.target.value || '__new__')}
             disabled={projectRuns.length === 0}
           >
-            {projectRuns.length === 0 && <option value="">No audit runs yet</option>}
+            <option value="">
+              {projectRuns.length === 0
+                ? 'No audit runs yet'
+                : `No report yet · Select previous (${projectRuns.length})`}
+            </option>
             {projectRuns.map((r) => (
               <option key={r.id} value={r.id}>
                 {formatRunName(r)}
@@ -376,8 +380,12 @@ export function ReportsView({
       {!reportRun ? (
         <div className="panel empty-workbench">
           <ReportShieldIcon size={28} />
-          <h3>No reports yet</h3>
-          <p className="muted">Findings and evidence will appear here after your first audit.</p>
+          <h3>No report yet</h3>
+          <p className="muted">
+            {projectRuns.length > 0
+              ? `Findings and evidence from your next audit will appear here, or pick one of ${projectRuns.length} previous ${projectRuns.length === 1 ? 'report' : 'reports'} from the dropdown above.`
+              : 'Findings and evidence will appear here after your first audit.'}
+          </p>
           <button type="button" className="btn" onClick={onConfigure}>Configure audit</button>
         </div>
       ) : (
