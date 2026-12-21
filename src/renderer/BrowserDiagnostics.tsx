@@ -7,6 +7,7 @@ import type {
   SimulationReport,
 } from '../shared/types';
 import { ActivityIcon, MonitorIcon, ZapIcon } from './Icons';
+import { SwapButtonLabel } from './MotionPrimitives';
 import { LIGHTHOUSE_PRESET_COPY, SIMULATION_PRESET_COPY } from './presetCopy';
 import { SimulationReportPanel } from './SimulationReportPanel';
 import { StorefrontCheck } from './StorefrontCheck';
@@ -113,11 +114,8 @@ export function BrowserDiagnostics({
     <div className="page-stage">
       <header className="page-header">
         <div>
-          <span className="hero-eyebrow">Chromium Runner Health</span>
-          <h1 className="page-title">Browser Diagnostics</h1>
-          <p className="page-subtitle">
-            Run the bundled storefront check in Docker and watch headless Chromium verify DOM, CSS, and console telemetry.
-          </p>
+          <h1 className="page-title">Browser diagnostics</h1>
+          <p className="page-subtitle">Check the bundled storefront in Docker using Chromium.</p>
         </div>
         <span className={`pill ${adapter === 'ok' ? 'sev-low' : adapter === 'checking' ? '' : 'sev-medium'}`}>
           <MonitorIcon size={13} />
@@ -207,7 +205,11 @@ export function BrowserDiagnostics({
             }}
           >
             <ZapIcon size={14} />
-            <span>{lhRunning ? 'Running Lighthouse…' : 'Run Lighthouse Audit'}</span>
+            <SwapButtonLabel
+              active={lhRunning}
+              idleLabel="Run Lighthouse Audit"
+              activeLabel="Running Lighthouse…"
+            />
           </button>
         </div>
 
@@ -253,7 +255,10 @@ export function BrowserDiagnostics({
                       <small>/100</small>
                     </div>
                     <div className="lh-score-bar">
-                      <div className={`lh-score-fill lh-fill-${tone}`} style={{ width: `${item.val}%` }} />
+                      <div
+                        className={`lh-score-fill lh-fill-${tone}`}
+                        style={{ transform: `scaleX(${Math.max(0, Math.min(100, item.val)) / 100})` }}
+                      />
                     </div>
                   </div>
                 );
@@ -286,7 +291,7 @@ export function BrowserDiagnostics({
             <div className="row between gap-sm wrap" style={{ marginTop: 12 }}>
               <span className="muted tiny">
                 Audited <code className="mono">{lhReport.url}</code> ({lhReport.preset}) ·{' '}
-                {lhReport.issues.length} audit findings below score 90
+                {lhReport.issues.length.toLocaleString()} audit {lhReport.issues.length === 1 ? 'finding' : 'findings'} below score 90
               </span>
               {lhReport.htmlArtifactKey && onInspectArtifact && (
                 <button
@@ -396,7 +401,11 @@ export function BrowserDiagnostics({
             }}
           >
             <ActivityIcon size={14} />
-            <span>{simRunning ? 'Simulating Traffic…' : 'Run Population Simulation'}</span>
+            <SwapButtonLabel
+              active={simRunning}
+              idleLabel="Run Population Simulation"
+              activeLabel="Simulating Traffic…"
+            />
           </button>
         </div>
 

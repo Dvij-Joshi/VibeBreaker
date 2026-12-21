@@ -1,5 +1,4 @@
 import { useMemo, useState } from 'react';
-import { motion } from 'motion/react';
 import {
   aggregateGatewayAnalytics,
   formatGatewayUsageCsv,
@@ -17,7 +16,7 @@ import {
   TrashIcon,
   ZapIcon,
 } from './Icons';
-import { SPRING_SNAPPY } from './MotionPrimitives';
+import { HoldConfirmButton, Tooltip } from './MotionPrimitives';
 
 type TimeWindow = '1h' | '24h' | 'all';
 
@@ -177,7 +176,7 @@ export function GatewayAnalyticsPanel({
               [
                 { id: '1h', label: 'Last 1h' },
                 { id: '24h', label: 'Last 24h' },
-                { id: 'all', label: `All (${usage.length})` },
+                { id: 'all', label: `All (${usage.length.toLocaleString()})` },
               ] as const
             ).map((opt) => {
               const active = windowFilter === opt.id;
@@ -188,13 +187,6 @@ export function GatewayAnalyticsPanel({
                   className={`seg-btn ${active ? 'is-selected' : ''}`}
                   onClick={() => setWindowFilter(opt.id)}
                 >
-                  {active && (
-                    <motion.span
-                      layoutId="gwTimeFilterPill"
-                      className="seg-indicator seg-dark"
-                      transition={SPRING_SNAPPY}
-                    />
-                  )}
                   <span className="seg-text">{opt.label}</span>
                 </button>
               );
@@ -266,15 +258,16 @@ export function GatewayAnalyticsPanel({
             <DownloadIcon size={13} />
             <span>JSON</span>
           </button>
-          <button
-            type="button"
-            className="ghost-btn small"
-            disabled={usage.length === 0 || clearing}
-            onClick={() => void handleClear()}
-          >
-            <TrashIcon size={13} />
-            <span>{clearing ? 'Clearing...' : 'Clear Log'}</span>
-          </button>
+          <Tooltip label="Hold to clear usage log">
+            <HoldConfirmButton
+              className="ghost-btn small danger-text"
+              disabled={usage.length === 0 || clearing}
+              onConfirm={() => void handleClear()}
+              label={clearing ? 'Clearing...' : 'Clear Log'}
+              holdingLabel="Hold…"
+              icon={<TrashIcon size={13} />}
+            />
+          </Tooltip>
         </div>
       </div>
 
@@ -296,9 +289,9 @@ export function GatewayAnalyticsPanel({
             <span className="stat-label">Requests &amp; Failovers</span>
           </div>
           <div className="stat-num">
-            {summary.okCalls}/{summary.totalCalls}
+            {summary.okCalls.toLocaleString()}/{summary.totalCalls.toLocaleString()}
           </div>
-          <div className="muted tiny">{summary.failoverRescues} rescued by backup keys</div>
+          <div className="muted tiny">{summary.failoverRescues.toLocaleString()} rescued by backup keys</div>
         </div>
 
         <div className="stat-cell">
@@ -306,10 +299,10 @@ export function GatewayAnalyticsPanel({
             <span className="stat-label">429s &amp; Token Cutoffs</span>
           </div>
           <div className={`stat-num ${summary.rateLimitHits + summary.lengthCutoffs > 0 ? 'stat-danger' : ''}`}>
-            {summary.rateLimitHits + summary.lengthCutoffs}
+            {(summary.rateLimitHits + summary.lengthCutoffs).toLocaleString()}
           </div>
           <div className="muted tiny">
-            {summary.rateLimitHits} rate limits · {summary.lengthCutoffs} length cutoffs
+            {summary.rateLimitHits.toLocaleString()} rate limits · {summary.lengthCutoffs.toLocaleString()} length cutoffs
           </div>
         </div>
 
@@ -317,8 +310,8 @@ export function GatewayAnalyticsPanel({
           <div className="stat-top">
             <span className="stat-label">Avg / p95 Latency</span>
           </div>
-          <div className="stat-num">{summary.avgLatencyMs}ms</div>
-          <div className="muted tiny">p95: {summary.p95LatencyMs}ms</div>
+          <div className="stat-num">{summary.avgLatencyMs.toLocaleString()}ms</div>
+          <div className="muted tiny">p95: {summary.p95LatencyMs.toLocaleString()}ms</div>
         </div>
       </div>
 
@@ -439,7 +432,9 @@ export function GatewayAnalyticsPanel({
                     <div className="row between tiny" style={{ marginBottom: 3 }}>
                       <span>
                         <strong className="mono">{row.virtualKey}</strong>{' '}
-                        <span className="muted">({row.calls} calls)</span>
+                        <span className="muted">
+                          ({row.calls.toLocaleString()} {row.calls === 1 ? 'call' : 'calls'})
+                        </span>
                       </span>
                       <span className="mono">
                         {row.totalTokens.toLocaleString()} tok ({row.tokenSharePct}%)
@@ -482,8 +477,8 @@ export function GatewayAnalyticsPanel({
                 {summary.byRole.map((row) => (
                   <tr key={row.role}>
                     <td className="mono">{row.virtualKey}</td>
-                    <td>{row.calls}</td>
-                    <td>{row.failoverCalls}</td>
+                    <td>{row.calls.toLocaleString()}</td>
+                    <td>{row.failoverCalls.toLocaleString()}</td>
                     <td className="mono">{row.promptTokens.toLocaleString()}</td>
                     <td className="mono">{row.completionTokens.toLocaleString()}</td>
                     <td className="mono">{row.reasoningTokens.toLocaleString()}</td>
@@ -491,7 +486,7 @@ export function GatewayAnalyticsPanel({
                       <strong>{row.totalTokens.toLocaleString()}</strong>
                     </td>
                     <td>{row.tokenSharePct}%</td>
-                    <td className="mono">{row.avgLatencyMs}ms</td>
+                    <td className="mono">{row.avgLatencyMs.toLocaleString()}ms</td>
                   </tr>
                 ))}
               </tbody>
@@ -582,14 +577,14 @@ export function GatewayAnalyticsPanel({
                     <strong>{ep.label}</strong>
                   </td>
                   <td className="mono">{ep.model}</td>
-                  <td>{ep.calls}</td>
+                  <td>{ep.calls.toLocaleString()}</td>
                   <td>{ep.calls ? Math.round((ep.okCalls / ep.calls) * 100) : 0}%</td>
-                  <td>{ep.failoverRescues}</td>
-                  <td>{ep.rateLimitedCount}</td>
-                  <td>{ep.lengthCutoffCount}</td>
+                  <td>{ep.failoverRescues.toLocaleString()}</td>
+                  <td>{ep.rateLimitedCount.toLocaleString()}</td>
+                  <td>{ep.lengthCutoffCount.toLocaleString()}</td>
                   <td className="mono">{ep.totalTokens.toLocaleString()}</td>
                   <td>{ep.tokenSharePct}%</td>
-                  <td className="mono">{ep.avgLatencyMs}ms</td>
+                  <td className="mono">{ep.avgLatencyMs.toLocaleString()}ms</td>
                 </tr>
               ))}
             </tbody>
@@ -600,7 +595,7 @@ export function GatewayAnalyticsPanel({
       {/* Recent Gateway Call Ledger */}
       <div className="panel">
         <div className="panel-head wrap">
-          <span>Recent Gateway Call Trace ({latestNewestFirst.length} shown)</span>
+          <span>Recent Gateway Call Trace ({latestNewestFirst.length.toLocaleString()} shown)</span>
           <span className="muted tiny">Persisted locally across sessions (up to 500 recent calls)</span>
         </div>
         {latestNewestFirst.length === 0 ? (
@@ -632,9 +627,9 @@ export function GatewayAnalyticsPanel({
                     <td className="mono">{ev.failoverAttempt === 0 ? 'Primary' : `Fallback #${ev.failoverAttempt}`}</td>
                     <td className="mono">
                       {ev.promptTokens.toLocaleString()} / {ev.completionTokens.toLocaleString()}
-                      {ev.reasoningTokens > 0 ? ` (${ev.reasoningTokens}r)` : ''}
+                      {ev.reasoningTokens > 0 ? ` (${ev.reasoningTokens.toLocaleString()}r)` : ''}
                     </td>
-                    <td className="mono">{ev.latencyMs}ms</td>
+                    <td className="mono">{ev.latencyMs.toLocaleString()}ms</td>
                     <td>
                       <span className={badge.cls}>{badge.label}</span>
                     </td>

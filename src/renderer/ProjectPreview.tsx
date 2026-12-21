@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { GlobeIcon, RefreshIcon } from './Icons';
+import { SwapButtonLabel } from './MotionPrimitives';
 
 export function ProjectPreview({ name, targetUrl }: { name: string; targetUrl: string }) {
   const [attempt, setAttempt] = useState(0);
@@ -8,16 +9,23 @@ export function ProjectPreview({ name, targetUrl }: { name: string; targetUrl: s
   return (
     <section className="storefront-check preview-pane">
       <header>
-        <div>
+        <div style={{ minWidth: 0 }}>
           <h2 className="row" style={{ gap: 8 }}>
             <GlobeIcon size={17} />
-            {name} Preview
+            <span dir="auto">{name} Preview</span>
           </h2>
-          <div className="mono preview-url-sub">{targetUrl}</div>
+          <div className="mono preview-url-sub" title={targetUrl}>
+            {targetUrl}
+          </div>
         </div>
-        <button className="btn btn-primary" disabled={!valid} onClick={() => setAttempt((n) => n + 1)}>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={!valid}
+          onClick={() => setAttempt((n) => n + 1)}
+        >
           <RefreshIcon size={13} />
-          {attempt ? 'Reload page' : 'Preview page'}
+          <SwapButtonLabel active={attempt > 0} idleLabel="Preview page" activeLabel="Reload page" />
         </button>
       </header>
       <div className="check-screen">

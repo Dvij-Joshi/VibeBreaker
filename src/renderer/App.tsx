@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion, MotionConfig } from 'motion/react';
+import { motion, MotionConfig } from 'motion/react';
 import type { AetherDesktopAPI } from '../electron/preload';
 import { isAgentReadyWithGateway, isGatewayEntryReady } from '../shared/gateway';
 import {
@@ -58,11 +58,16 @@ import {
   UsersIcon,
   ZapIcon,
 } from './Icons';
-import { AnimatedNumber, SPRING_GENTLE, SPRING_SNAPPY } from './MotionPrimitives';
+import {
+  AnimatedNumber,
+  HoldConfirmButton,
+  ModalDialog,
+  SwapButtonLabel,
+  Tooltip,
+} from './MotionPrimitives';
 import { LIGHTHOUSE_PRESET_COPY, SIMULATION_PRESET_COPY } from './presetCopy';
 import { ReportsView } from './ReportsView';
 import { SettingsView } from './SettingsView';
-import { SplashIntro } from './SplashIntro';
 import { ThreeHeroScene } from './ThreeHeroScene';
 
 declare global {
@@ -85,12 +90,6 @@ const runStatusLabels = {
   killed: 'Aborted by Global Kill Switch',
   aborted: 'Audit aborted',
   interrupted: 'Audit interrupted',
-};
-
-const routeVariants = {
-  initial: { opacity: 0, y: 6 },
-  animate: { opacity: 1, y: 0, transition: { duration: 0.16, ease: [0.22, 1, 0.36, 1] as const } },
-  exit: { opacity: 0, y: -4, transition: { duration: 0.09, ease: [0.4, 0, 1, 1] as const } },
 };
 
 function NavIcon({ tab }: { tab: Tab }) {
@@ -246,6 +245,8 @@ export function App() {
   const [manifestName, setManifestName] = useState<string | null>(null);
   const [showIdePrompt, setShowIdePrompt] = useState(false);
   const [idePromptCopied, setIdePromptCopied] = useState(false);
+  const ideCopyTimerRef = useRef<number | null>(null);
+  const [frameLoadError, setFrameLoadError] = useState(false);
   const [dryRunOverride, setDryRunOverride] = useState(false);
   const [browserTesting, setBrowserTesting] = useState(false);
   const [browserInternals, setBrowserInternals] = useState(false);
@@ -422,6 +423,14 @@ export function App() {
   );
   const latestBrowserFrame =
     showingMonitorRun && !monitorCleared ? bufferedBrowserFrame : null;
+  useEffect(() => {
+    setFrameLoadError(false);
+  }, [latestBrowserFrame]);
+  useEffect(() => {
+    return () => {
+      if (ideCopyTimerRef.current !== null) window.clearTimeout(ideCopyTimerRef.current);
+    };
+  }, []);
   const latestSimSample = useMemo(
     () =>
       events.find((e) => e.data?.simulationSample)?.data?.simulationSample as
@@ -836,7 +845,8 @@ export function App() {
             ? simulationSectionRef
             : reviewSectionRef;
     window.requestAnimationFrame(() => {
-      targetRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      targetRef.current?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
     });
   };
 
@@ -1101,74 +1111,55 @@ export function App() {
   const runnerReadyState = dryRunOverride || !runnerTargetHost || runnerHostAllowlisted;
 
   const navItems: Array<{ id: Tab; label: string; badge?: number }> = [
-    { id: 'home', label: 'Home Projects', badge: projects.length },
-    { id: 'run', label: 'Audit Runner' },
-    { id: 'monitor', label: 'Live Monitor', badge: running ? events.length : undefined },
-    { id: 'diagnostics', label: 'Browser Diagnostics' },
-    { id: 'reports', label: 'Findings & Reports', badge: reportRun?.findings.length || undefined },
-    { id: 'gateway', label: 'LLM Gateway', badge: readyGatewayCount || undefined },
+    { id: 'home', label: 'Projects', badge: projects.length },
+    { id: 'run', label: 'Audit runner' },
+    { id: 'monitor', label: 'Live monitor', badge: running ? events.length : undefined },
+    { id: 'diagnostics', label: 'Browser diagnostics' },
+    { id: 'reports', label: 'Reports', badge: reportRun?.findings.length || undefined },
+    { id: 'gateway', label: 'LLM gateway', badge: readyGatewayCount || undefined },
     { id: 'settings', label: 'Settings' },
   ];
 
   return (
     <MotionConfig reducedMotion="user">
     <div className="app-shell" data-auditing={running}>
-      <SplashIntro />
-
       <aside className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''}`}>
         <div className="sidebar-top">
           <div className="brand-row">
             <div className="brand">
               <div className={`brand-mark ${running ? 'is-scanning' : ''}`}>
-                <BrandShieldLogo size={22} />
+                <BrandShieldLogo size={30} />
               </div>
               {!sidebarCollapsed && (
                 <div className="brand-text">
                   <span className="brand-name">VibeBreaker</span>
-                  <span className="brand-sub">Chaos &amp; Security</span>
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              className="icon-btn"
-              title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              onClick={() => setSidebarCollapsed((c) => !c)}
-            >
-              {sidebarCollapsed ? <ChevronRightIcon size={15} /> : <ChevronLeftIcon size={15} />}
-            </button>
+            <Tooltip label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                onClick={() => setSidebarCollapsed((c) => !c)}
+              >
+                {sidebarCollapsed ? <ChevronRightIcon size={15} /> : <ChevronLeftIcon size={15} />}
+              </button>
+            </Tooltip>
           </div>
-
-          {!sidebarCollapsed && activeProject && (
-            <div className="active-project-chip">
-              <span className="label">Active Target</span>
-              <span className="value">{activeProject.name}</span>
-              <span className="muted mono" style={{ fontSize: 11 }}>
-                {(tab === 'monitor'
-                  ? monitoredRun?.targetUrl || targetUrl.trim()
-                  : targetUrl.trim()) || activeProject.targetUrl}
-              </span>
-            </div>
-          )}
 
           <nav className="nav-rail" aria-label="Workspace navigation">
             {navItems.map((item) => {
               const isActive = tab === item.id;
-              return (
+              const btn = (
                 <button
                   key={item.id}
                   type="button"
                   className={`nav-item ${isActive ? 'active' : ''}`}
-                  title={item.label}
+                  aria-current={isActive ? 'page' : undefined}
+                  aria-label={item.label}
                   onClick={() => setTab(item.id)}
                 >
-                  {isActive && (
-                    <motion.span
-                      layoutId="sidebarActivePill"
-                      className="nav-active-pill"
-                      transition={SPRING_SNAPPY}
-                    />
-                  )}
                   <span className="nav-item-left">
                     <NavIcon tab={item.id} />
                     {!sidebarCollapsed && <span>{item.label}</span>}
@@ -1178,38 +1169,54 @@ export function App() {
                   )}
                 </button>
               );
+              return sidebarCollapsed ? (
+                <Tooltip key={item.id} label={item.label}>
+                  {btn}
+                </Tooltip>
+              ) : (
+                btn
+              );
             })}
           </nav>
         </div>
 
         <div className="sidebar-bottom">
+          {!sidebarCollapsed && activeProject && (
+            <div className="active-project-chip">
+              <span className="label">Active project</span>
+              <span className="value" title={activeProject.name}>{activeProject.name}</span>
+              <span className="muted mono active-project-url">
+                {(tab === 'monitor' && monitoredRun?.targetUrl) || targetUrl.trim() || activeProject.targetUrl}
+              </span>
+            </div>
+          )}
           {!sidebarCollapsed && (
             <div className="status-summary-row">
               <span className={`pill ${running ? 'pill-accent' : ''}`}>
                 <span
                   className="dot"
-                  style={{ background: running ? 'var(--sun)' : 'var(--dust)' }}
+                  style={{ background: running ? 'var(--sun)' : '#989994' }}
                 />
                 {monitorRun?.status === 'awaiting_approval'
-                  ? 'REVIEW'
+                  ? 'Awaiting review'
                   : running
-                    ? 'AUDITING'
-                    : 'IDLE'}
+                    ? 'Running'
+                    : 'Idle'}
               </span>
-              {dryRunOverride && <span className="pill sev-medium">DRY RUN</span>}
+              {dryRunOverride && <span className="pill sev-medium">Dry run</span>}
             </div>
           )}
 
-          <button
+          {running && <button
             type="button"
             className="kill-btn"
             onClick={handleKillSwitch}
             disabled={!running}
-            title="Global Kill Switch (NFR-2)"
+            title="Global kill switch" aria-label="Stop all audits"
           >
             <StopOctagonIcon size={15} />
-            {!sidebarCollapsed && <span>GLOBAL KILL SWITCH</span>}
-          </button>
+            {!sidebarCollapsed && <span>Stop all audits</span>}
+          </button>}
         </div>
       </aside>
 
@@ -1221,20 +1228,11 @@ export function App() {
         )}
 
         <div className="pages-viewport">
-          <AnimatePresence mode="wait" initial={false}>
             {tab === 'home' && (
-              <motion.div
-                key="page-home"
-                className="page-pane"
-                variants={routeVariants}
-                initial="initial"
-                animate="animate"
-                exit="exit"
-              >
+              <div className="page-pane">
                 <HomeProjectsView
-                  active={true}
                   projects={projects}
-                  runs={projectRuns}
+                  runs={runs}
                   activeProjectId={activeProjectId}
                   running={running}
                   onSelectProject={(proj, goToRunner) => {
@@ -1280,31 +1278,21 @@ export function App() {
                     setProjects(updated);
                   }}
                   onPickManifest={() => api.pickManifestFile()}
-                  onInspectRun={(runId) => {
+                  onInspectRun={(project, runId) => {
+                    if (project.id !== activeProjectId) applyProjectToRunner(project);
                     setSelectedRunId(runId);
                     setTab('reports');
                   }}
                 />
-              </motion.div>
+              </div>
             )}
 
             {tab === 'run' && (
-              <motion.div
-                key="page-run"
-                className="page-pane"
-                variants={routeVariants}
-                initial="initial"
-                animate="animate"
-                exit="exit"
-              >
+              <div className="page-pane">
                 <section className="page-section">
                   <div className="page-head">
                     <div>
-                      <span className="eyebrow">EXPLOIT · TEST · ENGINE</span>
-                      <h1>Audit Runner</h1>
-                      <p className="muted">
-                        Independent live probing first, interactive DevTools exploration, and optional post-test manifest reconciliation.
-                      </p>
+                      <h1>Audit runner</h1>
                     </div>
                     <div className="row wrap gap-xs">
                       {projects.length > 0 && (
@@ -1319,7 +1307,7 @@ export function App() {
                         >
                           {projects.map((p) => (
                             <option key={p.id} value={p.id}>
-                              Project: {p.name}
+                              {p.name}
                             </option>
                           ))}
                         </select>
@@ -1330,8 +1318,7 @@ export function App() {
                         onClick={() => void launchAudit()}
                         disabled={running}
                       >
-                        <ZapIcon size={15} />
-                        <span>{running ? 'Audit Running...' : 'Launch Audit Run'}</span>
+                        <span>{running ? 'Running…' : 'Start audit'}</span>
                         <ArrowRightIcon size={14} />
                       </button>
                     </div>
@@ -1339,7 +1326,7 @@ export function App() {
 
                   <div className="runner-form-layout">
                     <div className="runner-form-column">
-                      {/* Top Stepper + 01. Mission Configuration */}
+                      {/* Top Stepper + Run settings */}
                       <div className="runner-stage-shell" ref={configureSectionRef}>
                         <nav className="runner-stepper" aria-label="Audit configuration steps">
                           {runnerSteps.map((step, idx) => {
@@ -1375,7 +1362,6 @@ export function App() {
                               </span>
                               <div>
                                 <h2>01. Mission Configuration</h2>
-                                <p>Define the audit scope, target, and run behavior.</p>
                               </div>
                             </div>
                             {runnerReadyState ? (
@@ -1388,11 +1374,11 @@ export function App() {
                                 type="button"
                                 className="runner-ready-pill is-warn"
                                 style={{ border: 'none', cursor: 'pointer' }}
-                                title="Click to add this target host:port to Settings Allowlist (NFR-1)"
+                                title="Add this host and port to the allowlist"
                                 onClick={() => void authorizeTargetHost(targetUrl)}
                               >
                                 <span className="runner-ready-dot" aria-hidden="true" />
-                                <span>Allowlist needed: {runnerTargetHost?.host} (Click to allow)</span>
+                                <span>Allow {runnerTargetHost?.host}</span>
                               </button>
                             )}
                           </div>
@@ -1400,12 +1386,9 @@ export function App() {
                           <div className="mission-fields-grid">
                             <div className="icon-field">
                               <label htmlFor="runner-audit-name">
-                                Audit Name <span className="field-req-hint">(optional)</span>
+                                Audit name <span className="field-req-hint">(optional)</span>
                               </label>
                               <div className="icon-field-row">
-                                <span className="field-icon-tile" aria-hidden="true">
-                                  <TagIcon size={15} />
-                                </span>
                                 <input
                                   id="runner-audit-name"
                                   type="text"
@@ -1419,12 +1402,9 @@ export function App() {
 
                             <div className="icon-field">
                               <label htmlFor="runner-target-url">
-                                Target Base URL (Allowlist Enforced) <span className="field-req-star">*</span>
+                                Target URL <span className="field-req-star">*</span>
                               </label>
                               <div className="icon-field-row">
-                                <span className="field-icon-tile" aria-hidden="true">
-                                  <LinkIcon size={15} />
-                                </span>
                                 <input
                                   id="runner-target-url"
                                   type="text"
@@ -1437,11 +1417,8 @@ export function App() {
                             </div>
 
                             <div className="icon-field">
-                              <label htmlFor="runner-load-rate">API Load Rate (req/sec)</label>
+                              <label htmlFor="runner-load-rate">Requests per second</label>
                               <div className="icon-field-row">
-                                <span className="field-icon-tile" aria-hidden="true">
-                                  <ZapIcon size={15} />
-                                </span>
                                 <div className="stepper-input-shell">
                                   <input
                                     id="runner-load-rate"
@@ -1474,11 +1451,8 @@ export function App() {
                             </div>
 
                             <div className="icon-field">
-                              <label htmlFor="runner-load-duration">Load Duration (seconds)</label>
+                              <label htmlFor="runner-load-duration">Duration (seconds)</label>
                               <div className="icon-field-row">
-                                <span className="field-icon-tile" aria-hidden="true">
-                                  <ClockIcon size={15} />
-                                </span>
                                 <div className="stepper-input-shell">
                                   <input
                                     id="runner-load-duration"
@@ -1524,8 +1498,7 @@ export function App() {
                               <LayersIcon size={17} />
                             </span>
                             <div>
-                              <h2>02. Checks &amp; Modules</h2>
-                              <p>Select the audit checks to run. Mix and match based on your goal.</p>
+                              <h2>Checks</h2>
                             </div>
                           </div>
 
@@ -1566,7 +1539,7 @@ export function App() {
                             <span className="check-module-body">
                               <span className="check-module-title">Dry-Run Mode</span>
                               <span className="check-module-desc">
-                                Look, don&apos;t touch. Maps the plan without poking your store — ideal when you&apos;re nervous about what Cursor deployed at 3 AM.
+                                Crawl the target and draft a plan without running the test cases.
                               </span>
                             </span>
                           </label>
@@ -1587,7 +1560,7 @@ export function App() {
                             <span className="check-module-body">
                               <span className="check-module-title">Skip Load &amp; 429 Burst</span>
                               <span className="check-module-desc">
-                                Skips autocannon rate-limit checks. Sure, maybe hackers and traffic spikes will politely queue one at a time.
+                                Skip load bursts and rate limit checks.
                               </span>
                             </span>
                           </label>
@@ -1608,7 +1581,7 @@ export function App() {
                             <span className="check-module-body">
                               <span className="check-module-title">Browser Security Probes</span>
                               <span className="check-module-desc">
-                                Fires up real Chromium to catch XSS, open redirects, and frontend bugs your &quot;works on my laptop&quot; vibe check missed.
+                                Check for XSS and open redirects in Chromium.
                               </span>
                             </span>
                           </label>
@@ -1629,7 +1602,7 @@ export function App() {
                             <span className="check-module-body">
                               <span className="check-module-title">DevTools Storage &amp; DOM</span>
                               <span className="check-module-desc">
-                                Tampers with cookies, localStorage, and hidden inputs — because storing <code>isAdmin = true</code> in the browser is bold comedy.
+                                Test how the app handles changes to cookies, local storage and hidden fields.
                               </span>
                             </span>
                           </label>
@@ -1650,7 +1623,7 @@ export function App() {
                             <span className="check-module-body">
                               <span className="check-module-title">Approve Plan First</span>
                               <span className="check-module-desc">
-                                Pauses before sending live exploit payloads so you can review or edit test cases first. Very responsible adult energy.
+                                Pause for review before executing the plan.
                               </span>
                             </span>
                           </label>
@@ -1671,7 +1644,7 @@ export function App() {
                             <span className="check-module-body">
                               <span className="check-module-title">Lighthouse Web &amp; SEO</span>
                               <span className="check-module-desc">
-                                Roasts why your hero takes 6s to paint, forgot a meta description, and ships unlabeled icon buttons to production.
+                                Measure page speed, accessibility and SEO.
                               </span>
                             </span>
                           </label>
@@ -1692,19 +1665,19 @@ export function App() {
                             <span className="check-module-body">
                               <span className="check-module-title-row">
                                 <span className="check-module-title">
-                                  AI Population &amp; Network Chaos Simulation (Locust + Toxiproxy)
+                                  Traffic and network simulation
                                 </span>
                                 <span className="pill">Docker</span>
                               </span>
                               <span className="check-module-desc">
-                                Unleashes simulated shoppers across Fiber Wi-Fi, 4G, Slow 3G, and flaky packet drops while Playwright double-clicks checkout to see if your database melts or double-charges.
+                                Simulate users on different connections with Locust and Toxiproxy.
                               </span>
                             </span>
                           </label>
                         </div>
                       </div>
 
-                      {/* 03. Population Simulation Config Accordion */}
+                      {/* Traffic simulation Accordion */}
                       <div className="runner-accordion-card" ref={simulationSectionRef}>
                         <button
                           type="button"
@@ -1734,20 +1707,13 @@ export function App() {
                           </div>
                         </button>
 
-                        <AnimatePresence initial={false}>
-                          {openSimAccordion && (
-                            <motion.div
-                              initial={{ opacity: 0, height: 0 }}
-                              animate={{ opacity: 1, height: 'auto' }}
-                              exit={{ opacity: 0, height: 0 }}
-                              transition={SPRING_GENTLE}
-                              style={{ overflow: 'hidden' }}
-                            >
+                        <div className="accordion-collapse" data-open={openSimAccordion ? 'true' : undefined}>
+                          <div className="accordion-collapse-inner">
                               <div className="runner-accordion-body">
                                 {!runSimulation && (
                                   <div className="alert-warn row between gap-sm wrap" style={{ marginBottom: 12 }}>
                                     <span>
-                                      AI Population Simulation is disabled in Step 02. Enable it to execute virtual user traffic and Slow-3G chaos checks.
+                                      Enable traffic and network simulation under Checks to customize the load.
                                     </span>
                                     <button
                                       type="button"
@@ -1851,9 +1817,8 @@ export function App() {
                                   </div>
                                 </div>
                               </div>
-                            </motion.div>
-                          )}
-                        </AnimatePresence>
+                          </div>
+                        </div>
                       </div>
 
                       {/* 04. Device & Network Throttling Accordion */}
@@ -1872,7 +1837,7 @@ export function App() {
                               <SmartphoneIcon size={17} />
                             </span>
                             <div>
-                              <h2>04. Device &amp; Network Throttling</h2>
+                              <h2>Device and network</h2>
                               <p>Simulate real-world devices and network conditions.</p>
                             </div>
                           </div>
@@ -1886,20 +1851,13 @@ export function App() {
                           </div>
                         </button>
 
-                        <AnimatePresence initial={false}>
-                          {openDeviceAccordion && (
-                            <motion.div
-                              initial={{ opacity: 0, height: 0 }}
-                              animate={{ opacity: 1, height: 'auto' }}
-                              exit={{ opacity: 0, height: 0 }}
-                              transition={SPRING_GENTLE}
-                              style={{ overflow: 'hidden' }}
-                            >
+                        <div className="accordion-collapse" data-open={openDeviceAccordion ? 'true' : undefined}>
+                          <div className="accordion-collapse-inner">
                               <div className="runner-accordion-body">
                                 {!runLighthouse && (
                                   <div className="alert-warn row between gap-sm wrap" style={{ marginBottom: 12 }}>
                                     <span>
-                                      Lighthouse Web &amp; SEO profiling is disabled in Step 02. Enable it to benchmark Core Web Vitals &amp; security headers.
+                                      Enable Lighthouse under Checks to customize the device and connection.
                                     </span>
                                     <button
                                       type="button"
@@ -1989,9 +1947,8 @@ export function App() {
                                   </div>
                                 </div>
                               </div>
-                            </motion.div>
-                          )}
-                        </AnimatePresence>
+                          </div>
+                        </div>
                       </div>
 
                       {/* Target Blueprint & Features (security_audit.breaker) Accordion */}
@@ -2028,15 +1985,8 @@ export function App() {
                           </div>
                         </button>
 
-                        <AnimatePresence initial={false}>
-                          {openManifestAccordion && (
-                            <motion.div
-                              initial={{ opacity: 0, height: 0 }}
-                              animate={{ opacity: 1, height: 'auto' }}
-                              exit={{ opacity: 0, height: 0 }}
-                              transition={SPRING_GENTLE}
-                              style={{ overflow: 'hidden' }}
-                            >
+                        <div className="accordion-collapse" data-open={openManifestAccordion ? 'true' : undefined}>
+                          <div className="accordion-collapse-inner">
                               <div className="runner-accordion-body">
                                 <div className="alert-warn row between gap-xs wrap" style={{ marginBottom: 12 }}>
                                   <span>
@@ -2053,19 +2003,34 @@ export function App() {
                                       className="ghost-btn small"
                                       onClick={() => {
                                         void navigator.clipboard.writeText(IDE_BREAKER_PROMPT);
+                                        if (ideCopyTimerRef.current !== null) {
+                                          window.clearTimeout(ideCopyTimerRef.current);
+                                        }
                                         setIdePromptCopied(true);
-                                        setTimeout(() => setIdePromptCopied(false), 2000);
+                                        ideCopyTimerRef.current = window.setTimeout(() => {
+                                          ideCopyTimerRef.current = null;
+                                          setIdePromptCopied(false);
+                                        }, 2000);
                                       }}
                                     >
-                                      {idePromptCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
-                                      <span>{idePromptCopied ? 'Copied!' : 'Copy IDE Prompt'}</span>
+                                      <SwapButtonLabel
+                                        active={idePromptCopied}
+                                        idleIcon={<CopyIcon size={13} />}
+                                        activeIcon={<CheckIcon size={13} />}
+                                        idleLabel="Copy IDE Prompt"
+                                        activeLabel="Copied!"
+                                      />
                                     </button>
                                     <button
                                       type="button"
                                       className="ghost-btn small"
                                       onClick={() => setShowIdePrompt((v) => !v)}
                                     >
-                                      <span>{showIdePrompt ? 'Hide Prompt' : 'View Prompt'}</span>
+                                      <SwapButtonLabel
+                                        active={showIdePrompt}
+                                        idleLabel="View Prompt"
+                                        activeLabel="Hide Prompt"
+                                      />
                                     </button>
                                     <button type="button" className="ghost-btn small" onClick={handlePickManifest}>
                                       <FileCodeIcon size={13} />
@@ -2086,24 +2051,16 @@ export function App() {
                                   </div>
                                 </div>
 
-                                <AnimatePresence initial={false}>
-                                  {showIdePrompt && (
-                                    <motion.div
-                                      initial={{ opacity: 0, height: 0 }}
-                                      animate={{ opacity: 1, height: 'auto' }}
-                                      exit={{ opacity: 0, height: 0 }}
-                                      transition={SPRING_GENTLE}
-                                      style={{ overflow: 'hidden' }}
-                                    >
+                                <div className="accordion-collapse" data-open={showIdePrompt ? 'true' : undefined}>
+                                  <div className="accordion-collapse-inner">
                                       <div className="ide-prompt-drawer">
                                         <div className="muted tiny mb-xs">
                                           Paste this into Cursor, Windsurf, Copilot, Claude Code, or Antigravity inside your target repo to generate <code>security_audit.breaker</code> and ignore it in Git:
                                         </div>
                                         <pre>{IDE_BREAKER_PROMPT}</pre>
                                       </div>
-                                    </motion.div>
-                                  )}
-                                </AnimatePresence>
+                                  </div>
+                                </div>
 
                                 <textarea
                                   rows={6}
@@ -2247,9 +2204,8 @@ export function App() {
                                   </div>
                                 </div>
                               </div>
-                            </motion.div>
-                          )}
-                        </AnimatePresence>
+                          </div>
+                        </div>
                       </div>
                     </div>
 
@@ -2262,8 +2218,7 @@ export function App() {
                               <ChecklistIcon size={17} />
                             </span>
                             <div>
-                              <h2>Audit Summary</h2>
-                              <p>A quick overview of what this run will do.</p>
+                              <h2>Run summary</h2>
                             </div>
                           </div>
                         </div>
@@ -2308,7 +2263,7 @@ export function App() {
                             </span>
                             <div className="summary-metric-body">
                               <div className="summary-metric-head">
-                                <span className="summary-metric-label">Modules Enabled</span>
+                                <span className="summary-metric-label">Checks</span>
                                 <span className="pill pill-accent">
                                   {enabledModuleChips.length} selected
                                 </span>
@@ -2339,11 +2294,11 @@ export function App() {
                               <UsersIcon size={15} />
                             </span>
                             <div className="summary-metric-body">
-                              <span className="summary-metric-label">Population Profile</span>
+                              <span className="summary-metric-label">Traffic profile</span>
                               <span className="summary-metric-value">
                                 {runSimulation
                                   ? SIMULATION_PRESET_COPY[simulationPreset].shortLabel
-                                  : 'Off — Simulation disabled'}
+                                  : 'Off'}
                               </span>
                             </div>
                           </div>
@@ -2353,11 +2308,11 @@ export function App() {
                               <SmartphoneIcon size={15} />
                             </span>
                             <div className="summary-metric-body">
-                              <span className="summary-metric-label">Device Profile</span>
+                              <span className="summary-metric-label">Device profile</span>
                               <span className="summary-metric-value">
                                 {runLighthouse
                                   ? LIGHTHOUSE_PRESET_COPY[lighthousePreset].shortLabel
-                                  : 'Off — Lighthouse disabled'}
+                                  : 'Off'}
                               </span>
                             </div>
                           </div>
@@ -2367,7 +2322,7 @@ export function App() {
                               <FileCodeIcon size={15} />
                             </span>
                             <div className="summary-metric-body">
-                              <span className="summary-metric-label">Target Blueprint</span>
+                              <span className="summary-metric-label">Manifest</span>
                               <span className="summary-metric-value">
                                 {manifestStats
                                   ? `${manifestName || 'Attached'} (${manifestStats.routes} routes · ${manifestStats.features} features · ${manifestStats.workflows} flows)`
@@ -2375,18 +2330,6 @@ export function App() {
                               </span>
                             </div>
                           </div>
-                        </div>
-
-                        <div className="summary-callout">
-                          <div className="summary-callout-title">
-                            <InfoCircleIcon size={15} />
-                            <span>What happens next?</span>
-                          </div>
-                          <p>
-                            {dryRunOverride
-                              ? "We'll crawl live endpoints, compare sibling routes, and draft the test plan without sending destructive payloads or modifying target state."
-                              : "We'll run the selected checks against your target, collect findings, and generate a unified report with screenshots, logs, and impact estimates."}
-                          </p>
                         </div>
 
                         {(!dryRunOverride && (!browserTesting || !browserInternals)) && (
@@ -2478,23 +2421,25 @@ export function App() {
                           >
                             New Audit
                           </button>
-                          <button
-                            type="button"
+                          <Tooltip label="Hold to delete selected run">
+                            <HoldConfirmButton
+                              className="ghost-btn small danger-text"
+                              disabled={!activeRun || running}
+                              onConfirm={() => {
+                                if (activeRun) void handleDeleteRun(activeRun.id);
+                              }}
+                              label="Delete"
+                              holdingLabel="Hold…"
+                              icon={<TrashIcon size={13} />}
+                            />
+                          </Tooltip>
+                          <HoldConfirmButton
                             className="ghost-btn small danger-text"
-                            disabled={!activeRun || running}
-                            onClick={() => activeRun && void handleDeleteRun(activeRun.id)}
-                            title="Delete Run"
-                          >
-                            <TrashIcon size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost-btn small"
                             disabled={running}
-                            onClick={() => void handleClearProjectRuns()}
-                          >
-                            Clear All
-                          </button>
+                            onConfirm={() => void handleClearProjectRuns()}
+                            label="Clear All"
+                            holdingLabel="Hold to Clear"
+                          />
                         </div>
                       </div>
 
@@ -2526,13 +2471,6 @@ export function App() {
                                     className={`seg-btn ${selected ? 'is-selected' : ''}`}
                                     onClick={() => setRunnerExploreTab(seg.id)}
                                   >
-                                    {selected && (
-                                      <motion.span
-                                        layoutId="runnerExplorerIndicator"
-                                        className="seg-indicator seg-dark"
-                                        transition={SPRING_SNAPPY}
-                                      />
-                                    )}
                                     <span className="seg-text">{seg.label}</span>
                                   </button>
                                 );
@@ -2556,16 +2494,8 @@ export function App() {
                             )}
                           </div>
 
-                          <AnimatePresence mode="wait" initial={false}>
                             {runnerExploreTab === 'surface' && activeRun.attackSurface && (
-                              <motion.div
-                                key="runner-surface"
-                                initial={{ opacity: 0, y: 4 }}
-                                animate={{ opacity: 1, y: 0 }}
-                                exit={{ opacity: 0, y: -4 }}
-                                transition={SPRING_GENTLE}
-                                className="clean-table-wrap"
-                              >
+                              <div className="clean-table-wrap">
                                 <table className="clean-table">
                                   <thead>
                                     <tr>
@@ -2594,18 +2524,11 @@ export function App() {
                                     ))}
                                   </tbody>
                                 </table>
-                              </motion.div>
+                              </div>
                             )}
 
                             {runnerExploreTab === 'queue' && (
-                              <motion.div
-                                key="runner-queue"
-                                initial={{ opacity: 0, y: 4 }}
-                                animate={{ opacity: 1, y: 0 }}
-                                exit={{ opacity: 0, y: -4 }}
-                                transition={SPRING_GENTLE}
-                                className="clean-table-wrap"
-                              >
+                              <div className="clean-table-wrap">
                                 <table className="clean-table">
                                   <thead>
                                     <tr>
@@ -2636,34 +2559,22 @@ export function App() {
                                     ))}
                                   </tbody>
                                 </table>
-                              </motion.div>
+                              </div>
                             )}
-                          </AnimatePresence>
                         </>
                       )}
                     </div>
                   )}
                 </section>
-              </motion.div>
+              </div>
             )}
 
             {tab === 'monitor' && (
-              <motion.div
-                key="page-monitor"
-                className="page-pane"
-                variants={routeVariants}
-                initial="initial"
-                animate="animate"
-                exit="exit"
-              >
+              <div className="page-pane">
                 <section className="page-section">
                   <div className="page-head">
                     <div>
-                      <span className="eyebrow">REAL-TIME AGENT &amp; BROWSER STREAM</span>
-                      <h1>Live Monitor</h1>
-                      <p className="muted">
-                        Follow live reasoning traces, DevTools actions, and Docker Chromium frames as audits execute.
-                      </p>
+                      <h1>Live monitor</h1>
                     </div>
                     <div className="row wrap gap-xs">
                       {projectRuns.length > 0 && !running && (
@@ -2689,7 +2600,9 @@ export function App() {
                           ))}
                         </select>
                       )}
-                      <span className="pill pill-accent">{events.length} telemetry events</span>
+                      <span className="pill pill-accent">
+                        {events.length} telemetry {events.length === 1 ? 'event' : 'events'}
+                      </span>
                       <button
                         type="button"
                         className="ghost-btn"
@@ -2757,13 +2670,8 @@ export function App() {
                     )}
                   </div>
 
-                  <AnimatePresence>
                     {pendingApproval && monitorStatus === 'awaiting_approval' && (
-                      <motion.section
-                        initial={{ opacity: 0, y: 8 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -6 }}
-                        transition={SPRING_SNAPPY}
+                      <section
                         className="panel approval-workbench"
                         aria-label="Test Plan Approval Gate"
                       >
@@ -2813,7 +2721,11 @@ export function App() {
                             onClick={() => void handleRevisePlan()}
                           >
                             <ZapIcon size={13} />
-                            <span>{revisingPlan ? 'Designer Revising...' : 'Ask Designer to Revise'}</span>
+                            <SwapButtonLabel
+                              active={revisingPlan}
+                              idleLabel="Ask Designer to Revise"
+                              activeLabel="Designer Revising..."
+                            />
                           </button>
                         </div>
 
@@ -2861,9 +2773,8 @@ export function App() {
                             </tbody>
                           </table>
                         </div>
-                      </motion.section>
+                      </section>
                     )}
-                  </AnimatePresence>
 
                   {monitorError && (
                     <div className="alert-error" role="alert">
@@ -2994,8 +2905,12 @@ export function App() {
                             {latestBrowserFrame ? 'LIVE DEVTOOLS FRAME' : 'STANDBY'}
                           </span>
                         </div>
-                        {latestBrowserFrame ? (
-                          <img src={latestBrowserFrame} alt="Latest live browser agent frame" />
+                        {latestBrowserFrame && !frameLoadError ? (
+                          <img
+                            src={latestBrowserFrame}
+                            alt="Latest live browser agent frame"
+                            onError={() => setFrameLoadError(true)}
+                          />
                         ) : (
                           <div className="browser-wireframe-standby">
                             <div className="bw-topbar">
@@ -3033,35 +2948,21 @@ export function App() {
                     </div>
                   </div>
                 </section>
-              </motion.div>
+              </div>
             )}
 
             {tab === 'diagnostics' && (
-              <motion.div
-                key="page-diagnostics"
-                className="page-pane"
-                variants={routeVariants}
-                initial="initial"
-                animate="animate"
-                exit="exit"
-              >
+              <div className="page-pane">
                 <BrowserDiagnostics
                   api={api}
                   defaultTargetUrl={targetUrl}
                   onInspectArtifact={(k) => void handleInspectArtifact(k)}
                 />
-              </motion.div>
+              </div>
             )}
 
             {tab === 'reports' && (
-              <motion.div
-                key="page-reports"
-                className="page-pane"
-                variants={routeVariants}
-                initial="initial"
-                animate="animate"
-                exit="exit"
-              >
+              <div className="page-pane">
                 <ReportsView
                   projectRuns={projectRuns}
                   reportRun={reportRun}
@@ -3073,18 +2974,11 @@ export function App() {
                   onExportReport={(runId, format) => api.exportReport(runId, format)}
                   onInspectArtifact={(k) => void handleInspectArtifact(k)}
                 />
-              </motion.div>
+              </div>
             )}
 
             {tab === 'gateway' && (
-              <motion.div
-                key="page-gateway"
-                className="page-pane"
-                variants={routeVariants}
-                initial="initial"
-                animate="animate"
-                exit="exit"
-              >
+              <div className="page-pane">
                 {settings && (
                   <GatewayView
                     settings={settings}
@@ -3099,18 +2993,11 @@ export function App() {
                     onClearUsage={() => api.clearGatewayUsage()}
                   />
                 )}
-              </motion.div>
+              </div>
             )}
 
             {tab === 'settings' && (
-              <motion.div
-                key="page-settings"
-                className="page-pane"
-                variants={routeVariants}
-                initial="initial"
-                animate="animate"
-                exit="exit"
-              >
+              <div className="page-pane">
                 {settings && (
                   <SettingsView
                     settings={settings}
@@ -3122,185 +3009,168 @@ export function App() {
                     onOpenGateway={() => setTab('gateway')}
                   />
                 )}
-              </motion.div>
+              </div>
             )}
-          </AnimatePresence>
         </div>
       </main>
 
-      <AnimatePresence>
+      <ModalDialog
+        open={Boolean(rolePromptModal)}
+        onClose={() => setRolePromptModal(null)}
+        wide
+        ariaLabel="Role credentials and target service API keys"
+      >
         {rolePromptModal && (
-          <motion.div
-            className="modal-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setRolePromptModal(null)}
-          >
-            <motion.div
-              className="modal modal-wide"
-              initial={{ opacity: 0, scale: 0.96, y: 12 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 8 }}
-              transition={SPRING_SNAPPY}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="panel-head">
-                <div className="row gap-xs">
-                  <UsersIcon size={16} />
-                  <strong>
-                    {rolePromptModal.integrations.length > 0 && rolePromptModal.roles.length > 0
-                      ? 'Enter .breaker Role Logins & Service API Keys'
-                      : rolePromptModal.integrations.length > 0
-                        ? 'Configure Target Service API Key (.breaker)'
-                        : 'Enter Login Credentials for .breaker Roles'}
-                  </strong>
-                </div>
-                <button type="button" className="ghost-btn small" onClick={() => setRolePromptModal(null)}>
-                  Cancel
-                </button>
+          <>
+            <div className="panel-head">
+              <div className="row gap-xs">
+                <UsersIcon size={16} />
+                <strong>
+                  {rolePromptModal.integrations.length > 0 && rolePromptModal.roles.length > 0
+                    ? 'Enter .breaker Role Logins & Service API Keys'
+                    : rolePromptModal.integrations.length > 0
+                      ? 'Configure Target Service API Key (.breaker)'
+                      : 'Enter Login Credentials for .breaker Roles'}
+                </strong>
               </div>
-              <p className="muted tiny mb-md">
-                {rolePromptModal.roles.length > 0
-                  ? `Detected ${rolePromptModal.roles.length} role(s)`
-                  : 'No roles required'}
-                {rolePromptModal.integrations.length > 0
-                  ? ` and ${rolePromptModal.integrations.length} external API integration(s)`
-                  : ''}{' '}
-                in your manifest. Credentials and target API keys stay strictly in memory—leave API keys blank if your target app already has them set.
-              </p>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '52vh', overflowY: 'auto', marginBottom: 16 }}>
-                {rolePromptModal.roles.map((role) => {
-                  const cred = roleCredentialsByRole[role.name] ?? { identifier: '', password: '' };
-                  return (
-                    <div
-                      key={role.name}
-                      style={{
-                        padding: '10px 12px',
-                        border: '1px solid var(--border-subtle)',
-                        borderRadius: 10,
-                        background: 'var(--bg-elevated)',
-                      }}
-                    >
-                      <div className="row between wrap gap-xs mb-xs">
-                        <div className="row gap-xs">
-                          <span className="pill pill-accent mono">{role.name}</span>
-                          <span className="tiny muted">Privilege Level {role.privilegeLevel}</span>
-                        </div>
-                        <span className="tiny muted mono">
-                          {role.loginRoute || 'Auto-detected login'} · {role.privilegedRoutes.length} privileged route(s)
-                        </span>
+              <button type="button" className="ghost-btn small" onClick={() => setRolePromptModal(null)}>
+                Cancel
+              </button>
+            </div>
+            <p className="muted tiny mb-md">
+              {rolePromptModal.roles.length > 0
+                ? `Detected ${rolePromptModal.roles.length} ${rolePromptModal.roles.length === 1 ? 'role' : 'roles'}`
+                : 'No roles required'}
+              {rolePromptModal.integrations.length > 0
+                ? ` and ${rolePromptModal.integrations.length} external API ${rolePromptModal.integrations.length === 1 ? 'integration' : 'integrations'}`
+                : ''}{' '}
+              in your manifest. Credentials and target API keys stay strictly in memory—leave API keys blank if your target app already has them set.
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '52vh', overflowY: 'auto', marginBottom: 16 }}>
+              {rolePromptModal.roles.map((role) => {
+                const cred = roleCredentialsByRole[role.name] ?? { identifier: '', password: '' };
+                return (
+                  <div
+                    key={role.name}
+                    style={{
+                      padding: '10px 12px',
+                      border: '1px solid var(--border-subtle)',
+                      borderRadius: 10,
+                      background: 'var(--bg-elevated)',
+                    }}
+                  >
+                    <div className="row between wrap gap-xs mb-xs">
+                      <div className="row gap-xs">
+                        <span className="pill pill-accent mono">{role.name}</span>
+                        <span className="tiny muted">Privilege Level {role.privilegeLevel}</span>
                       </div>
-                      <div className="row wrap gap-xs">
-                        <input
-                          type="text"
-                          style={{ flex: '1 1 200px' }}
-                          value={cred.identifier}
-                          onChange={(e) =>
-                            setRoleCredentialsByRole((prev) => ({
-                              ...prev,
-                              [role.name]: { ...cred, identifier: e.target.value },
-                            }))
-                          }
-                          placeholder={`${role.name} Email or ID`}
-                        />
-                        <input
-                          type="password"
-                          style={{ flex: '1 1 180px' }}
-                          value={cred.password}
-                          onChange={(e) =>
-                            setRoleCredentialsByRole((prev) => ({
-                              ...prev,
-                              [role.name]: { ...cred, password: e.target.value },
-                            }))
-                          }
-                          placeholder={`${role.name} Password`}
-                        />
-                      </div>
+                      <span className="tiny muted mono">
+                        {role.loginRoute || 'Auto-detected login'} · {role.privilegedRoutes.length} privileged{' '}
+                        {role.privilegedRoutes.length === 1 ? 'route' : 'routes'}
+                      </span>
                     </div>
-                  );
-                })}
-                {rolePromptModal.integrations.length > 0 && (
-                  <div style={{ marginTop: rolePromptModal.roles.length > 0 ? 6 : 0 }}>
-                    {renderServiceKeyCards(rolePromptModal.integrations, false)}
+                    <div className="row wrap gap-xs">
+                      <input
+                        type="text"
+                        style={{ flex: '1 1 200px' }}
+                        value={cred.identifier}
+                        onChange={(e) =>
+                          setRoleCredentialsByRole((prev) => ({
+                            ...prev,
+                            [role.name]: { ...cred, identifier: e.target.value },
+                          }))
+                        }
+                        placeholder={`${role.name} Email or ID`}
+                      />
+                      <input
+                        type="password"
+                        style={{ flex: '1 1 180px' }}
+                        value={cred.password}
+                        onChange={(e) =>
+                          setRoleCredentialsByRole((prev) => ({
+                            ...prev,
+                            [role.name]: { ...cred, password: e.target.value },
+                          }))
+                        }
+                        placeholder={`${role.name} Password`}
+                      />
+                    </div>
                   </div>
-                )}
-              </div>
-              <div className="row between wrap gap-xs">
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  onClick={() => void launchAudit(rolePromptModal.override, true)}
-                >
-                  Skip Missing &amp; Launch
-                </button>
-                <button
-                  type="button"
-                  className="primary-btn"
-                  onClick={() => void launchAudit(rolePromptModal.override, true)}
-                >
-                  <PlayTriangleIcon size={13} />
-                  <span>Save &amp; Launch Audit</span>
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-        {artifactModal && (
-          <motion.div
-            className="modal-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setArtifactModal(null)}
-          >
-            <motion.div
-              className={`modal ${artifactModal.key.endsWith('.html') ? 'modal-wide' : ''}`}
-              initial={{ opacity: 0, scale: 0.96, y: 12 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 8 }}
-              transition={SPRING_SNAPPY}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="panel-head">
-                <span className="mono">Artifact: {artifactModal.key}</span>
-                <div className="row gap-xs">
-                  {artifactModal.key.endsWith('.html') && (
-                    <button
-                      type="button"
-                      className="ghost-btn small"
-                      onClick={() => {
-                        const blob = new Blob([artifactModal.body], { type: 'text/html' });
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement('a');
-                        a.href = url;
-                        a.download = artifactModal.key;
-                        a.click();
-                        setTimeout(() => URL.revokeObjectURL(url), 1000);
-                      }}
-                    >
-                      Download .html
-                    </button>
-                  )}
-                  <button type="button" className="ghost-btn small" onClick={() => setArtifactModal(null)}>
-                    Close
-                  </button>
+                );
+              })}
+              {rolePromptModal.integrations.length > 0 && (
+                <div style={{ marginTop: rolePromptModal.roles.length > 0 ? 6 : 0 }}>
+                  {renderServiceKeyCards(rolePromptModal.integrations, false)}
                 </div>
-              </div>
-              {artifactModal.key.endsWith('.html') ? (
-                <iframe
-                  title={`Artifact ${artifactModal.key}`}
-                  srcDoc={artifactModal.body}
-                  sandbox="allow-scripts"
-                  className="artifact-html-frame"
-                />
-              ) : (
-                <pre>{artifactModal.body}</pre>
               )}
-            </motion.div>
-          </motion.div>
+            </div>
+            <div className="row between wrap gap-xs">
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => void launchAudit(rolePromptModal.override, true)}
+              >
+                Skip Missing &amp; Launch
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => void launchAudit(rolePromptModal.override, true)}
+              >
+                <PlayTriangleIcon size={13} />
+                <span>Save &amp; Launch Audit</span>
+              </button>
+            </div>
+          </>
         )}
-      </AnimatePresence>
+      </ModalDialog>
+
+      <ModalDialog
+        open={Boolean(artifactModal)}
+        onClose={() => setArtifactModal(null)}
+        wide={Boolean(artifactModal?.key.endsWith('.html'))}
+        ariaLabel={artifactModal ? `Artifact ${artifactModal.key}` : 'Artifact viewer'}
+      >
+        {artifactModal && (
+          <>
+            <div className="panel-head">
+              <span className="mono">Artifact: {artifactModal.key}</span>
+              <div className="row gap-xs">
+                {artifactModal.key.endsWith('.html') && (
+                  <button
+                    type="button"
+                    className="ghost-btn small"
+                    onClick={() => {
+                      const blob = new Blob([artifactModal.body], { type: 'text/html' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = artifactModal.key;
+                      a.click();
+                      setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    }}
+                  >
+                    Download .html
+                  </button>
+                )}
+                <button type="button" className="ghost-btn small" onClick={() => setArtifactModal(null)}>
+                  Close
+                </button>
+              </div>
+            </div>
+            {artifactModal.key.endsWith('.html') ? (
+              <iframe
+                title={`Artifact ${artifactModal.key}`}
+                srcDoc={artifactModal.body}
+                sandbox="allow-scripts"
+                className="artifact-html-frame"
+              />
+            ) : (
+              <pre>{artifactModal.body}</pre>
+            )}
+          </>
+        )}
+      </ModalDialog>
     </div>
     </MotionConfig>
   );

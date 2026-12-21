@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
 import {
   AGENT_ROLES,
   createDefaultGatewayConfig,
@@ -32,7 +31,7 @@ import {
   TrashIcon,
   ZapIcon,
 } from './Icons';
-import { SPRING_SNAPPY } from './MotionPrimitives';
+import { HoldConfirmButton, SwapButtonLabel, Tooltip } from './MotionPrimitives';
 
 const ROLE_LABELS: Record<AgentRole, string> = {
   recon: 'Recon Agent',
@@ -337,18 +336,15 @@ export function GatewayView({
     <div className="page-stage">
       <div className="page-header">
         <div>
-          <span className="hero-eyebrow">Virtual Keys &amp; Multi-Provider Failover</span>
-          <h1 className="page-title">LLM Gateway</h1>
-          <p className="page-subtitle">
-            Add multiple API keys once. Agents use auto-assigned virtual keys (<code>vb-*</code>) that rotate around rate limits and token caps with zero context loss.
-          </p>
+          <h1 className="page-title">LLM gateway</h1>
+          <p className="page-subtitle">Manage API keys, model routing and provider limits.</p>
         </div>
         <div className="row wrap gap-xs">
           <div className="segmented-pills" role="tablist" aria-label="Gateway workspace section">
             {(
               [
                 { id: 'pool', label: 'Pool & Virtual Keys', icon: <ServerIcon size={13} /> },
-                { id: 'analytics', label: `Usage & Analytics (${usageEvents.length})`, icon: <ActivityIcon size={13} /> },
+                { id: 'analytics', label: `Usage & Analytics (${usageEvents.length.toLocaleString()})`, icon: <ActivityIcon size={13} /> },
               ] as const
             ).map((tabOpt) => {
               const active = subTab === tabOpt.id;
@@ -361,13 +357,6 @@ export function GatewayView({
                   className={`seg-btn ${active ? 'is-selected' : ''}`}
                   onClick={() => setSubTab(tabOpt.id)}
                 >
-                  {active && (
-                    <motion.span
-                      layoutId="gatewaySubTabPill"
-                      className="seg-indicator seg-dark"
-                      transition={SPRING_SNAPPY}
-                    />
-                  )}
                   <span className="seg-text">
                     {tabOpt.icon}
                     {tabOpt.label}
@@ -379,7 +368,7 @@ export function GatewayView({
           {subTab === 'pool' && (
             <button type="button" className="primary-btn hero-cta" onClick={handleSave} disabled={saving}>
               <CheckIcon size={15} />
-              <span>{saving ? 'Saving...' : 'Save Gateway'}</span>
+              <SwapButtonLabel active={saving} idleLabel="Save Gateway" activeLabel="Saving..." />
             </button>
           )}
         </div>
@@ -448,13 +437,6 @@ export function GatewayView({
                     className={`agent-role-tile ${active ? 'is-selected' : ''}`}
                     onClick={() => setSelectedId(entry.id)}
                   >
-                    {active && (
-                      <motion.span
-                        layoutId="gatewayEntryActiveRing"
-                        className="agent-role-indicator"
-                        transition={SPRING_SNAPPY}
-                      />
-                    )}
                     <div className="agent-role-tile-inner">
                       <div className="row between gap-xs">
                         <strong className="agent-role-name">
@@ -467,7 +449,7 @@ export function GatewayView({
                       </div>
                       {health && health.requestsServed > 0 && (
                         <div className="muted tiny">
-                          {health.requestsServed} req · {health.tokensServed.toLocaleString()} tok
+                          {health.requestsServed.toLocaleString()} {health.requestsServed === 1 ? 'req' : 'reqs'} · {health.tokensServed.toLocaleString()} tok
                         </div>
                       )}
                     </div>
@@ -477,14 +459,7 @@ export function GatewayView({
             </div>
 
             {selectedEntry && (
-              <AnimatePresence mode="wait" initial={false}>
-                <motion.div
-                  key={selectedEntry.id}
-                  initial={{ opacity: 0, y: 4 }}
-                  animate={{ opacity: 1, y: 0, transition: { duration: 0.14 } }}
-                  exit={{ opacity: 0, y: -3, transition: { duration: 0.08 } }}
-                  className="agent-editor-panel"
-                >
+              <div className="agent-editor-panel">
                   <div className="row between wrap gap-xs mb-sm">
                     <div className="row wrap gap-xs">
                       <strong style={{ fontSize: 15 }}>{selectedEntry.label || 'Pool Entry'}</strong>
@@ -498,24 +473,28 @@ export function GatewayView({
                       </label>
                     </div>
                     <div className="row wrap gap-xs">
-                      <button
-                        type="button"
-                        className="ghost-btn small"
-                        onClick={() => moveEntry(selectedEntry.id, -1)}
-                        disabled={sortedPool[0]?.id === selectedEntry.id}
-                        title="Higher priority"
-                      >
-                        <ArrowUpIcon size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="ghost-btn small"
-                        onClick={() => moveEntry(selectedEntry.id, 1)}
-                        disabled={sortedPool[sortedPool.length - 1]?.id === selectedEntry.id}
-                        title="Lower priority"
-                      >
-                        <ArrowDownIcon size={13} />
-                      </button>
+                      <Tooltip label="Higher priority">
+                        <button
+                          type="button"
+                          className="ghost-btn small"
+                          onClick={() => moveEntry(selectedEntry.id, -1)}
+                          disabled={sortedPool[0]?.id === selectedEntry.id}
+                          aria-label="Higher priority"
+                        >
+                          <ArrowUpIcon size={13} />
+                        </button>
+                      </Tooltip>
+                      <Tooltip label="Lower priority">
+                        <button
+                          type="button"
+                          className="ghost-btn small"
+                          onClick={() => moveEntry(selectedEntry.id, 1)}
+                          disabled={sortedPool[sortedPool.length - 1]?.id === selectedEntry.id}
+                          aria-label="Lower priority"
+                        >
+                          <ArrowDownIcon size={13} />
+                        </button>
+                      </Tooltip>
                       <button
                         type="button"
                         className="primary-btn small"
@@ -523,16 +502,21 @@ export function GatewayView({
                         disabled={testingId === selectedEntry.id}
                       >
                         <ZapIcon size={13} />
-                        <span>{testingId === selectedEntry.id ? 'Testing...' : 'Test API'}</span>
+                        <SwapButtonLabel
+                          active={testingId === selectedEntry.id}
+                          idleLabel="Test API"
+                          activeLabel="Testing..."
+                        />
                       </button>
-                      <button
-                        type="button"
-                        className="ghost-btn small"
-                        onClick={() => removeEntry(selectedEntry.id)}
-                      >
-                        <TrashIcon size={13} />
-                        <span>Remove</span>
-                      </button>
+                      <Tooltip label="Hold to remove pool entry">
+                        <HoldConfirmButton
+                          className="ghost-btn small danger-text"
+                          onConfirm={() => removeEntry(selectedEntry.id)}
+                          label="Remove"
+                          holdingLabel="Hold…"
+                          icon={<TrashIcon size={13} />}
+                        />
+                      </Tooltip>
                     </div>
                   </div>
 
@@ -652,7 +636,11 @@ export function GatewayView({
                           disabled={loadingModelsId === selectedEntry.id || selectedEntry.provider === 'anthropic'}
                         >
                           <RefreshIcon size={13} />
-                          <span>{loadingModelsId === selectedEntry.id ? 'Loading...' : 'Load'}</span>
+                          <SwapButtonLabel
+                            active={loadingModelsId === selectedEntry.id}
+                            idleLabel="Load"
+                            activeLabel="Loading..."
+                          />
                         </button>
                       </div>
                     </div>
@@ -694,7 +682,7 @@ export function GatewayView({
                       <label>Base URL</label>
                       <div className="row gap-xs">
                         <input
-                          style={{ flex: 1 }}
+                          style={{ flex: 1, minWidth: 0 }}
                           type="text"
                           value={selectedEntry.baseUrl}
                           placeholder={PROVIDER_URL_HINTS[selectedEntry.provider]}
@@ -721,8 +709,7 @@ export function GatewayView({
                       />
                     </div>
                   </div>
-                </motion.div>
-              </AnimatePresence>
+                </div>
             )}
           </>
         )}

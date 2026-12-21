@@ -6,6 +6,7 @@ import {
   ChaosTargetSpec,
 } from '../shared/types';
 import { ArrowUpRightIcon, CheckIcon, PlusIcon, ServerIcon, TrashIcon } from './Icons';
+import { HoldConfirmButton, SwapButtonLabel, Tooltip } from './MotionPrimitives';
 
 const ALL_FAULTS: ChaosTargetSpec['allowedFaults'] = [
   'latency',
@@ -87,15 +88,12 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
     <div className="page-stage">
       <div className="page-header">
         <div>
-          <span className="hero-eyebrow">Safety &amp; Runtime Controls</span>
-          <h1 className="page-title">Settings &amp; Guardrails</h1>
-          <p className="page-subtitle">
-            Configure host allowlists, default Groq rate caps, Toxiproxy chaos permissions, and opt-in execution gates. Manage multi-key API pools and virtual agent routing in LLM Gateway.
-          </p>
+          <h1 className="page-title">Settings</h1>
+          <p className="page-subtitle">Manage allowed hosts, request limits and browser permissions.</p>
         </div>
-        <button className="btn btn-primary hero-cta" onClick={handleSave} disabled={saving}>
+        <button type="button" className="btn btn-primary hero-cta" onClick={handleSave} disabled={saving}>
           <CheckIcon size={15} />
-          {saving ? 'Saving...' : 'Save All Settings'}
+          <SwapButtonLabel active={saving} idleLabel="Save All Settings" activeLabel="Saving..." />
         </button>
       </div>
 
@@ -292,10 +290,15 @@ export function SettingsView({ settings, onSave, onOpenGateway }: Props) {
                       </div>
                     </td>
                     <td>
-                      <button className="btn" onClick={() => removeChaosTarget(idx)}>
-                        <TrashIcon size={13} />
-                        Remove
-                      </button>
+                      <Tooltip label="Hold to remove chaos target">
+                        <HoldConfirmButton
+                          className="btn danger-text"
+                          onConfirm={() => removeChaosTarget(idx)}
+                          label="Remove"
+                          holdingLabel="Hold…"
+                          icon={<TrashIcon size={13} />}
+                        />
+                      </Tooltip>
                     </td>
                   </tr>
                 ))}

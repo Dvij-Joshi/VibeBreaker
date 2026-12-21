@@ -1,12 +1,18 @@
 import { useEffect, useState } from 'react';
 import type { AetherDesktopAPI } from '../electron/preload';
 import { MonitorIcon, PlayTriangleIcon } from './Icons';
+import { SwapButtonLabel } from './MotionPrimitives';
 
 export function StorefrontCheck({ api }: { api: AetherDesktopAPI }) {
   const [result, setResult] = useState<Awaited<ReturnType<AetherDesktopAPI['storefrontCheck']>> | null>(null);
   const [setup, setSetup] = useState({ message: 'Checking Docker...', busy: true });
   const [offline, setOffline] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [frameError, setFrameError] = useState(false);
+
+  useEffect(() => {
+    setFrameError(false);
+  }, [result?.frame]);
 
   useEffect(() => {
     if (starting) return;
@@ -63,8 +69,12 @@ export function StorefrontCheck({ api }: { api: AetherDesktopAPI }) {
       </header>
 
       <div className="check-screen">
-        {result?.frame ? (
-          <img src={result.frame} alt="Chromium showing the reference storefront checkout form" />
+        {result?.frame && !frameError ? (
+          <img
+            src={result.frame}
+            alt="Chromium showing the reference storefront checkout form"
+            onError={() => setFrameError(true)}
+          />
         ) : (
           <div style={{ padding: 18 }}>
             {offline ? (
@@ -76,6 +86,7 @@ export function StorefrontCheck({ api }: { api: AetherDesktopAPI }) {
                 </p>
                 {!setup.busy && (
                   <button
+                    type="button"
                     className="btn"
                     style={{ marginTop: 10 }}
                     onClick={async () => {
@@ -87,6 +98,8 @@ export function StorefrontCheck({ api }: { api: AetherDesktopAPI }) {
                   </button>
                 )}
               </>
+            ) : frameError ? (
+              'Preview frame could not be decoded. Waiting for next frame…'
             ) : (
               'Chromium preview ready'
             )}
@@ -110,12 +123,17 @@ export function StorefrontCheck({ api }: { api: AetherDesktopAPI }) {
       <footer>
         <div aria-live="polite">{result?.step ?? 'Chromium Runner · Docker'}</div>
         <button
+          type="button"
           className="btn btn-primary"
           disabled={!result || starting || result.phase === 'running'}
           onClick={start}
         >
           <PlayTriangleIcon size={13} />
-          {result?.phase === 'running' ? 'Running...' : 'Run check'}
+          <SwapButtonLabel
+            active={starting || result?.phase === 'running'}
+            idleLabel="Run check"
+            activeLabel="Running..."
+          />
         </button>
       </footer>
     </section>

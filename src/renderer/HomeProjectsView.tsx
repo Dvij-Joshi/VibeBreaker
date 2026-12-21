@@ -1,5 +1,4 @@
 import { useMemo, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
 import {
   findProjectPortConflict,
   nextUniqueLocalUrl,
@@ -7,23 +6,24 @@ import {
 } from '../shared/manifestRoles';
 import { RunRecord, TargetProject } from '../shared/types';
 import {
-  AgentSymbol,
+  ActivityIcon,
   ArrowDownIcon,
+  ArrowRightIcon,
   ArrowUpIcon,
-  ArrowUpRightIcon,
+  ChevronRightIcon,
   FileCodeIcon,
   GridIcon,
   ListIcon,
   PinIcon,
+  PlayTriangleIcon,
   PlusIcon,
-  ReportShieldIcon,
   SearchIcon,
-  ZapIcon,
+  SettingsIcon,
+  TrashIcon,
 } from './Icons';
-import { AnimatedNumber, SPRING_GENTLE, SPRING_SNAPPY } from './MotionPrimitives';
+import { HoldConfirmButton, ModalDialog } from './MotionPrimitives';
 
 interface Props {
-  active?: boolean;
   projects: TargetProject[];
   runs: RunRecord[];
   activeProjectId: string | null;
@@ -34,24 +34,56 @@ interface Props {
   onDeleteProject: (projectId: string) => Promise<void>;
   onReorderProjects: (orderedIds: string[]) => Promise<void>;
   onPickManifest: () => Promise<{ fileName: string; content: string } | null>;
-  onInspectRun?: (runId: string) => void;
+  onInspectRun: (project: TargetProject, runId: string) => void;
 }
 
-const BLUEPRINT_AGENTS = [
-  { code: '01', name: 'Recon Agent', stage: 'DISCOVERY', desc: 'Maps live routes, forms, and HTTP 405 auth boundaries.' },
-  { code: '02', name: 'Case Designer', stage: 'PLANNING', desc: 'Builds falsifiable exploit probes across API, CDP, and Chaos.' },
-  { code: '03', name: 'Approval Gate', stage: 'HUMAN LOOP', desc: 'Pauses for plain-English edits before any live payload runs.' },
-  { code: '04', name: 'Swarm Executors', stage: 'EXECUTION', desc: 'Drives isolated Docker Chromium DevTools, HTTP, and Toxiproxy.' },
-  { code: '05', name: 'Analyst Agent', stage: 'TRIAGE', desc: 'Correlates failures and strips runner noise & false 429s.' },
-  { code: '06', name: 'Reporter Agent', stage: 'EVIDENCE', desc: 'Separates Backend, Browser, Frontend, and Manifest findings.' },
-];
+function normalizeUrl(url: string) {
+  return url.replace(/\/+$/, '').toLowerCase();
+}
 
-const SAFETY_CONTRACTS = [
-  ['01', 'Host Allowlist Enforced'],
-  ['02', 'Dry-Run & Approval Gate'],
-  ['03', 'Bounded 6s Chaos Ceiling'],
-  ['04', 'Zero Cloud Gateway Lock-in'],
-];
+function RunTime({ run }: { run: RunRecord }) {
+  const date = new Date(run.startedAt);
+  return (
+    <time dateTime={run.startedAt} title={date.toLocaleString()}>
+      {date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+    </time>
+  );
+}
+
+function RunResult({ run }: { run: RunRecord }) {
+  const count = run.findings.length;
+  const labels = { running: 'Running', awaiting_approval: 'In review', aborted: 'Stopped', failed: 'Failed' };
+  const urgent = run.findings.some((f) => f.severity === 'critical' || f.severity === 'high');
+  const status = run.status !== 'completed' ? run.status : run.dryRun ? 'dry' : urgent ? 'urgent' : count ? 'issues' : 'completed';
+  return (
+    <span className="audit-result" data-status={status}>
+      {run.status !== 'completed' ? labels[run.status] : run.dryRun ? 'Dry run' :
+        `${count.toLocaleString()} ${count === 1 ? 'finding' : 'findings'}`}
+    </span>
+  );
+}
+
+// Mirror a small pixel pattern so each project keeps its mark through renames and reordering.
+function ProjectMark({ id }: { id: string }) {
+  let hash = 0;
+  for (const char of id) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+  const colors = ['#986122', '#42796b', '#5c69a0', '#996075', '#4e708f', '#767341'];
+  return (
+    <svg className="project-mark" viewBox="0 0 32 32" aria-hidden="true" fill="currentColor"
+      style={{ color: colors[Math.abs(hash) % colors.length] }}>
+      <rect width="32" height="32" rx="8" opacity=".1" />
+      {Array.from({ length: 25 }, (_, i) => {
+        const x = i % 5;
+        const y = Math.floor(i / 5);
+        const bit = y * 3 + Math.min(x, 4 - x);
+        return (hash & (1 << (bit + 3))) || i === 12
+          ? <rect key={i} x={6 + x * 4} y={6 + y * 4} width="4" height="4" rx=".7" />
+          : null;
+      })}
+    </svg>
+  );
+}
+
 
 function emptyDraft(existingProjects: TargetProject[] = []): TargetProject {
   return {
@@ -83,21 +115,20 @@ export function HomeProjectsView({
   onInspectRun,
 }: Props) {
   const [search, setSearch] = useState('');
-  const [tagFilter, setTagFilter] = useState('all');
-  const [layout, setLayout] = useState<'grid' | 'list'>('grid');
+  const [tagFilter, setTagFilter] = useState('');
+  const [layout, setLayout] = useState<'grid' | 'list'>(() => localStorage.getItem('projectLayout') === 'grid' ? 'grid' : 'list');
   const [editing, setEditing] = useState<TargetProject | null>(null);
   const [authorizeHostOnSave, setAuthorizeHostOnSave] = useState(true);
-  const [dragId, setDragId] = useState<string | null>(null);
 
   const tags = useMemo(
-    () => ['all', ...Array.from(new Set(projects.map((p) => p.tag).filter(Boolean)))],
+    () => Array.from(new Set(projects.map((p) => p.tag).filter(Boolean))),
     [projects]
   );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return projects.filter((p) => {
-      if (tagFilter !== 'all' && p.tag !== tagFilter) return false;
+      if (tags.includes(tagFilter) && p.tag !== tagFilter) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -106,610 +137,389 @@ export function HomeProjectsView({
         p.tag.toLowerCase().includes(q)
       );
     });
-  }, [projects, search, tagFilter]);
+  }, [projects, search, tagFilter, tags]);
 
-  const highCriticalCount = useMemo(() => {
-    const latestByTarget = new Map<string, RunRecord>();
-    for (const r of runs) {
-      const key = r.targetUrl.replace(/\/+$/, '').toLowerCase();
-      if (!latestByTarget.has(key)) latestByTarget.set(key, r);
+  const selected = projects.find((p) => p.id === activeProjectId);
+  const history = useMemo(() => {
+    const byId = new Map(projects.map((p) => [p.id, p]));
+    const byUrl = new Map(projects.map((p) => [normalizeUrl(p.targetUrl), p]));
+    const latest = new Map<string, RunRecord>();
+    const recent: { project: TargetProject; run: RunRecord }[] = [];
+    for (const run of runs) {
+      const project = run.projectId ? byId.get(run.projectId) : byUrl.get(normalizeUrl(run.targetUrl));
+      if (!project) continue;
+      if (!latest.has(project.id)) latest.set(project.id, run);
+      if (recent.length < 5) recent.push({ project, run });
     }
-    let total = 0;
-    for (const r of latestByTarget.values()) {
-      total += r.findings.filter((f) => f.severity === 'critical' || f.severity === 'high').length;
-    }
-    return total;
-  }, [runs]);
+    return { latest, recent };
+  }, [projects, runs]);
 
-  const pinnedCount = useMemo(() => projects.filter((p) => p.pinned).length, [projects]);
-  const completedCount = useMemo(() => runs.filter((r) => r.status === 'completed').length, [runs]);
-
-  const moveByOffset = async (projectId: string, delta: -1 | 1) => {
+  const moveByOffset = async (index: number, delta: -1 | 1) => {
     const ids = projects.map((p) => p.id);
-    const idx = ids.indexOf(projectId);
-    const targetIdx = idx + delta;
-    if (idx < 0 || targetIdx < 0 || targetIdx >= ids.length) return;
-    [ids[idx], ids[targetIdx]] = [ids[targetIdx], ids[idx]];
+    const next = index + delta;
+    if (!ids[next] || projects[next].pinned !== projects[index].pinned) return;
+    [ids[index], ids[next]] = [ids[next], ids[index]];
     await onReorderProjects(ids);
   };
 
-  const handleDrop = async (targetId: string) => {
-    if (!dragId || dragId === targetId) return;
-    const ids = projects.map((p) => p.id);
-    const from = ids.indexOf(dragId);
-    const to = ids.indexOf(targetId);
-    if (from < 0 || to < 0) return;
-    ids.splice(from, 1);
-    ids.splice(to, 0, dragId);
-    setDragId(null);
-    await onReorderProjects(ids);
-  };
+  const addProject = (
+    <button type="button" className="btn btn-dark" onClick={() => {
+      setAuthorizeHostOnSave(true);
+      setEditing(emptyDraft(projects));
+    }}>
+      <PlusIcon size={15} /> New project
+    </button>
+  );
 
   return (
-    <div className="page-stage">
-      <div className="page-header">
-        <div>
-          <span className="hero-eyebrow">Workspace &amp; Attack Targets</span>
-          <h1 className="page-title">Target Projects</h1>
-          <p className="page-subtitle">
-            Select a target application to map routes, launch headless DevTools audits, or review findings.
-          </p>
-        </div>
-        <motion.button
-          whileTap={{ scale: 0.97 }}
-          className="btn btn-dark"
-          onClick={() => {
-            setAuthorizeHostOnSave(true);
-            setEditing(emptyDraft(projects));
-          }}
-        >
-          <PlusIcon size={15} />
-          New Project
-        </motion.button>
-      </div>
+    <div className="page-stage project-page">
+      <header className="page-header">
+        <h1 className="page-title">Projects</h1>
+        {projects.length > 0 && addProject}
+      </header>
 
-      <div className="stats-ribbon">
-        <div className="stat-cell stat-accent">
-          <div className="stat-top">
-            <span className="stat-label">Configured Projects</span>
-            <span className="pill sun-pill">{pinnedCount} pinned</span>
-          </div>
-          <div className="stat-num">
-            <AnimatedNumber value={projects.length} />
-          </div>
-        </div>
-
-        <div className="stat-cell">
-          <div className="stat-top">
-            <span className="stat-label">Audit Runs Recorded</span>
-            <span className="pill sev-low">{completedCount} done</span>
-          </div>
-          <div className="stat-num">
-            <AnimatedNumber value={runs.length} />
-          </div>
-        </div>
-
-        <div className="stat-cell">
-          <div className="stat-top">
-            <span className="stat-label">High &amp; Critical Alerts</span>
-            {highCriticalCount > 0 ? (
-              <span className="pill sev-high">Review</span>
-            ) : (
-              <span className="pill">Clean</span>
-            )}
-          </div>
-          <div className={`stat-num ${highCriticalCount > 0 ? 'stat-danger' : ''}`}>
-            <AnimatedNumber value={highCriticalCount} />
-          </div>
-        </div>
-      </div>
-
-      <div className="home-workbench-grid">
-        <div className="home-main-col">
-          <div className="panel toolbar-bar">
-        <div className="search-input-wrap">
-          <SearchIcon size={14} className="search-input-icon" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter targets by name, URL, or tag..."
-          />
-        </div>
-
-        <div className="segmented-pills" role="group" aria-label="Filter by tag">
-          {tags.map((t) => {
-            const isActive = tagFilter === t;
-            return (
-              <button
-                key={t}
-                type="button"
-                className={`seg-btn ${isActive ? 'is-selected' : ''}`}
-                onClick={() => setTagFilter(t)}
-              >
-                {isActive && (
-                  <motion.span
-                    layoutId="homeTagIndicator"
-                    className="seg-indicator seg-dark"
-                    transition={SPRING_SNAPPY}
-                  />
-                )}
-                <span className="seg-text">{t}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="segmented-pills" role="group" aria-label="View layout">
-          {(['grid', 'list'] as const).map((mode) => {
-            const isActive = layout === mode;
-            return (
-              <button
-                key={mode}
-                type="button"
-                className={`seg-btn ${isActive ? 'is-selected' : ''}`}
-                onClick={() => setLayout(mode)}
-              >
-                {isActive && (
-                  <motion.span
-                    layoutId="homeLayoutIndicator"
-                    className="seg-indicator seg-dark"
-                    transition={SPRING_SNAPPY}
-                  />
-                )}
-                <span className="seg-text">
-                  {mode === 'grid' ? <GridIcon size={13} /> : <ListIcon size={13} />}
-                  {mode === 'grid' ? 'Grid' : 'List'}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {filtered.length === 0 ? (
-        <div className="panel empty-state">
-          <ReportShieldIcon size={28} />
-          <h3>No matching target projects</h3>
-          <p className="muted">Click <strong>New Project</strong> above to configure an app target.</p>
-        </div>
+      {!projects.length ? (
+        <section className="project-welcome">
+          <svg width="148" height="106" viewBox="0 0 148 106" fill="none" aria-hidden="true">
+            <path d="M8 86h132M32 10v86m84-86v86" stroke="#dededb" strokeDasharray="3 4" />
+            <g stroke="#383937" strokeWidth="1.6" strokeLinejoin="round">
+              <path d="M32 80V30q0-5 5-5h22l8 8h44q5 0 5 5v42Z" fill="#FFD369" />
+              <rect x="45" y="24" width="61" height="50" rx="4" fill="#fff" transform="rotate(-8 45 24)" />
+              <path d="M54 33l32-4m-31 11 20-2" stroke="#babbb6" />
+              <path d="M32 80V49q0-5 5-5h74q5 0 5 5v31q0 6-6 6H38q-6 0-6-6Z" fill="#ffdb80" />
+              <path d="M68 58h-3v14h3m12-14h3v14h-3m-4-14-4 14" strokeWidth="2" />
+            </g>
+          </svg>
+          <h2>Add your first project</h2>
+          <p>Save an app’s URL and test settings to start an audit and track its results here.</p>
+          {addProject}
+        </section>
       ) : (
-        <motion.div layout className={layout === 'grid' ? 'projects-grid' : 'projects-list'}>
-          {filtered.map((proj) => {
-            const norm = proj.targetUrl.replace(/\/+$/, '').toLowerCase();
-            const projRuns = runs.filter((r) => r.targetUrl.replace(/\/+$/, '').toLowerCase() === norm);
-            const latest = projRuns[0];
-            const isSelected = activeProjectId === proj.id;
+        <>
+          <div className="project-toolbar">
+            <div className="search-input-wrap">
+              <SearchIcon size={15} className="search-input-icon" />
+              <input type="search" value={search} onChange={(e) => setSearch(e.target.value)}
+                aria-label="Search projects by name, URL, description or tag" placeholder="Search projects…" />
+            </div>
+            <select aria-label="Filter by tag" value={tagFilter} onChange={(e) => setTagFilter(e.target.value)}>
+              <option value="">All tags</option>
+              {tags.map((tag) => <option value={tag} key={tag}>{tag}</option>)}
+            </select>
+            <div className="segmented-pills" role="group" aria-label="Project layout">
+              {(['list', 'grid'] as const).map((mode) => (
+                <button key={mode} type="button" aria-label={mode === 'grid' ? 'Grid view' : 'List view'}
+                  title={mode === 'grid' ? 'Grid view' : 'List view'} aria-pressed={layout === mode}
+                  className={`seg-btn ${layout === mode ? 'is-selected' : ''}`}
+                  onClick={() => {
+                    setLayout(mode);
+                    localStorage.setItem('projectLayout', mode);
+                  }}>
+                  {mode === 'grid' ? <GridIcon /> : <ListIcon />}
+                </button>
+              ))}
+            </div>
+          </div>
 
-            return (
-              <motion.div
-                layout
-                key={proj.id}
-                transition={SPRING_GENTLE}
-                draggable
-                onDragStart={() => setDragId(proj.id)}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={() => void handleDrop(proj.id)}
-                className={`project-card ${isSelected ? 'active-selected' : ''}`}
-              >
-                <div className="project-meta">
-                  <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'nowrap' }}>
-                    <div className="row" style={{ gap: 6 }}>
-                      <span className="pill">{proj.tag || 'target'}</span>
-                      {proj.pinned && <span className="pill sun-pill">Pinned</span>}
-                      {latest ? (
-                        <span className={`pill ${latest.findings.length > 0 ? 'sev-high' : 'sev-low'}`}>
-                          <span
-                            className="dot"
-                            style={{
-                              background: latest.findings.length > 0 ? 'var(--danger)' : 'var(--safe)',
-                            }}
-                          />
-                          {latest.findings.length} {latest.findings.length === 1 ? 'finding' : 'findings'}
+          {!filtered.length ? (
+            <div className="empty-state">
+              <h3>No matching projects</h3>
+              <button className="btn" onClick={() => { setSearch(''); setTagFilter(''); }}>Clear filters</button>
+            </div>
+          ) : (
+            <section aria-label="Projects" className={`projects-${layout}`}>
+              {layout === 'list' && (
+                <div className="project-columns" aria-hidden="true">
+                  <span>Project</span><span>Tag</span><span>Last audit</span><span>Result</span>
+                </div>
+              )}
+              {filtered.map((proj) => {
+                const latest = history.latest.get(proj.id);
+                const index = projects.indexOf(proj);
+                const menuId = `project-actions-${index}`;
+                return (
+                  <article key={proj.id} className="project-card" data-selected={proj === selected}>
+                    <button className="project-identity" type="button" aria-pressed={proj === selected}
+                      aria-label={`Select ${proj.name}`} title={proj.description || proj.name}
+                      onClick={() => { if (proj !== selected) onSelectProject(proj); }}>
+                      <ProjectMark id={proj.id} />
+                      <span className="project-copy">
+                        <span className="row gap-xs">
+                          <strong dir="auto">{proj.name}</strong>
+                          {proj.pinned && <PinIcon size={13} filled aria-label="Pinned" aria-hidden={false} />}
                         </span>
-                      ) : (
-                        <span className="pill">Not run yet</span>
-                      )}
-                    </div>
-
-                    <div className="row" style={{ gap: 4, flexWrap: 'nowrap' }}>
-                      <button
-                        className="icon-btn"
-                        title={proj.pinned ? 'Unpin project' : 'Pin project'}
-                        onClick={() => void onSaveProject({ ...proj, pinned: !proj.pinned })}
-                      >
-                        <PinIcon size={13} filled={proj.pinned} />
-                      </button>
-                      <button
-                        className="icon-btn"
-                        title="Move up"
-                        onClick={() => void moveByOffset(proj.id, -1)}
-                      >
-                        <ArrowUpIcon size={13} />
-                      </button>
-                      <button
-                        className="icon-btn"
-                        title="Move down"
-                        onClick={() => void moveByOffset(proj.id, 1)}
-                      >
-                        <ArrowDownIcon size={13} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <h3 className="project-title">{proj.name}</h3>
-                  <div className="project-url">{proj.targetUrl}</div>
-                  {proj.description && (
-                    <div className="muted" style={{ fontSize: 12.5 }}>
-                      {proj.description}
-                    </div>
-                  )}
-                </div>
-
-                <div className="project-actions">
-                  <div className="row" style={{ gap: 6 }}>
-                    <motion.button
-                      whileTap={{ scale: 0.97 }}
-                      className="btn btn-dark"
-                      onClick={() => onSelectProject(proj, true)}
-                    >
-                      Configure Run
-                    </motion.button>
-                    <button
-                      className={isSelected ? 'btn active-soft-btn' : 'btn'}
-                      onClick={() => onSelectProject(proj)}
-                    >
-                      {isSelected ? 'Selected' : 'Select'}
+                        <span className="project-url mono" title={proj.targetUrl}>{proj.targetUrl}</span>
+                      </span>
                     </button>
-                    <button className="btn" onClick={() => { setAuthorizeHostOnSave(true); setEditing({ ...proj }); }}>
-                      Edit
-                    </button>
-                    <button
-                      className="btn"
-                      onClick={() => void onDeleteProject(proj.id)}
-                      title="Delete project"
-                    >
-                      Remove
-                    </button>
-                  </div>
+                    {layout === 'grid' && proj.description && <p dir="auto">{proj.description}</p>}
+                    <span className="project-tag" title={proj.tag}>{proj.tag || '—'}</span>
+                    <span className="project-date">{latest ? <RunTime run={latest} /> : 'Never'}</span>
+                    <span className="project-result">{latest ? <RunResult run={latest} /> : '—'}</span>
+                    <div className="project-actions">
+                      <button className="btn small" type="button" onClick={() => onSelectProject(proj, true)}>
+                        Configure <ArrowRightIcon size={14} />
+                      </button>
+                      <button type="button" className="icon-btn" aria-label={`Actions for ${proj.name}`} popoverTarget={menuId}>
+                        <svg width="18" height="16" fill="currentColor" aria-hidden="true">
+                          {[3, 9, 15].map((x) => <circle key={x} cx={x} cy="8" r="1.45" />)}
+                        </svg>
+                      </button>
+                      <div id={menuId} popover="auto" className="project-menu"
+                        onClick={(e) => {
+                          const action = (e.target as Element).closest('button');
+                          if (action && !action.classList.contains('hold-confirm-btn')) e.currentTarget.hidePopover();
+                        }}>
+                        <button disabled={running} onClick={() => onQuickRun(proj)}><PlayTriangleIcon />Run now</button>
+                        <button onClick={() => { setAuthorizeHostOnSave(true); setEditing({ ...proj }); }}>
+                          <SettingsIcon />Edit project
+                        </button>
+                        <button onClick={() => void onSaveProject({ ...proj, pinned: !proj.pinned })}>
+                          <PinIcon filled={proj.pinned} />{proj.pinned ? 'Unpin' : 'Pin to top'}
+                        </button>
+                        <button disabled={projects[index - 1]?.pinned !== proj.pinned} onClick={() => void moveByOffset(index, -1)}>
+                          <ArrowUpIcon />Move up
+                        </button>
+                        <button disabled={projects[index + 1]?.pinned !== proj.pinned} onClick={() => void moveByOffset(index, 1)}>
+                          <ArrowDownIcon />Move down
+                        </button>
+                        <hr />
+                        <HoldConfirmButton className="danger-text" label="Hold to remove" icon={<TrashIcon />}
+                          holdingLabel="Removing…" onConfirm={() => void onDeleteProject(proj.id)} />
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </section>
+          )}
 
-                  <motion.button
-                    whileHover={{ scale: 1.05 }}
-                    whileTap={{ scale: 0.94 }}
-                    className="icon-btn lime"
-                    title="Launch Audit Run"
-                    disabled={running}
-                    onClick={() => onQuickRun(proj)}
-                  >
-                    <ArrowUpRightIcon size={15} />
-                  </motion.button>
-                </div>
-              </motion.div>
-            );
-          })}
-        </motion.div>
+          <section className="recent-audits">
+            <h2>Recent audits</h2>
+            {history.recent.length ? history.recent.map(({ project, run }) => (
+              <button type="button" key={run.id} className="audit-row"
+                onClick={() => onInspectRun(project, run.id)} title={`Open report for ${project.name}`}>
+                <ActivityIcon size={16} />
+                <span className="audit-name">{run.label || project.name}</span>
+                <span className="audit-target">{run.label ? project.name : run.targetUrl}</span>
+                <RunResult run={run} />
+                <RunTime run={run} />
+                <ChevronRightIcon size={14} />
+              </button>
+            )) : (
+              <p className="audit-placeholder"><ActivityIcon />Your recent runs and reports will appear here.</p>
+            )}
+          </section>
+        </>
       )}
 
-          <section className="panel recent-ledger-panel" aria-label="Recent audit runs">
-            <div className="panel-head">
-              <div className="row gap-xs">
-                <span className="tiny-square" />
-                <span>Recent Audit Dossiers</span>
-              </div>
-              <span className="mono tiny muted">{runs.length} recorded</span>
-            </div>
 
-            {runs.length === 0 ? (
-              <div className="ledger-onboarding-grid">
-                <div className="ledger-step-cell">
-                  <span className="mono tiny muted">01 / ALLOWLIST</span>
-                  <strong>Verify target host &amp; models</strong>
-                  <p className="muted tiny">Check Settings allowlist &amp; per-agent BYOM credentials.</p>
-                </div>
-                <div className="ledger-step-cell">
-                  <span className="mono tiny muted">02 / PLAN GATE</span>
-                  <strong>Review generated attack plan</strong>
-                  <p className="muted tiny">Approve or refine Recon &amp; Designer cases before traffic runs.</p>
-                </div>
-                <div className="ledger-step-cell">
-                  <span className="mono tiny muted">03 / TRIAGE</span>
-                  <strong>Inspect layered evidence</strong>
-                  <p className="muted tiny">Review Backend, CDP DevTools, Frontend, and Manifest drift.</p>
-                </div>
-              </div>
-            ) : (
-              <div className="recent-runs-list">
-                {runs.slice(0, 5).map((run) => (
-                  <div key={run.id} className="recent-run-row">
-                    <div className="recent-run-meta">
-                      <span className={`pill ${run.findings.length > 0 ? 'sev-high' : 'sev-low'}`}>
-                        {run.findings.length} {run.findings.length === 1 ? 'finding' : 'findings'}
-                      </span>
-                      <span className="mono tiny">{run.targetUrl}</span>
-                      <span className="muted tiny">
-                        {run.label || (run.manifestProvided ? 'Manifest run' : 'Exploit-first run')} ·{' '}
-                        {new Date(run.startedAt).toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="row gap-xs">
-                      <span className="pill mono">{run.testCases.length} cases</span>
-                      {onInspectRun && (
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => onInspectRun(run.id)}
-                        >
-                          Open Report
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-
-        <aside className="home-blueprint-col">
-          <section className="panel blueprint-panel" aria-label="Six-agent architecture blueprint">
-            <div className="panel-head">
-              <div className="row gap-xs">
-                <span className="tiny-square" />
-                <span>The VibeBreaker System</span>
-              </div>
-              <span className="pill sun-pill">6 AGENTS</span>
-            </div>
-
-            <div className="blueprint-agent-list">
-              {BLUEPRINT_AGENTS.map((agent, idx) => (
-                <div key={agent.code} className="blueprint-agent-row">
-                  <div className="blueprint-symbol-box">
-                    <AgentSymbol index={idx} size={22} />
-                  </div>
-                  <div className="blueprint-agent-copy">
-                    <div className="row between gap-xs">
-                      <strong>{agent.name}</strong>
-                      <span className="mono tiny muted">{agent.code} / {agent.stage}</span>
-                    </div>
-                    <p className="muted tiny">{agent.desc}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <section className="panel contracts-panel" aria-label="Safety boundaries">
-            <div className="panel-head">
-              <span>Explicit Boundaries</span>
-              <span className="pill">ACTIVE</span>
-            </div>
-            <div className="contracts-list">
-              {SAFETY_CONTRACTS.map(([idx, label]) => (
-                <div key={idx} className="contract-row">
-                  <span className="mono tiny muted">{idx}</span>
-                  <span>{label}</span>
-                </div>
-              ))}
-            </div>
-          </section>
-        </aside>
-      </div>
-
-      <AnimatePresence>
+      <ModalDialog
+        open={Boolean(editing)}
+        onClose={() => setEditing(null)}
+        ariaLabel={editing && projects.some((p) => p.id === editing.id) ? 'Edit project' : 'New project'}
+      >
         {editing && (
-          <motion.div
-            key="proj-modal-backdrop"
-            className="modal-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-            onClick={() => setEditing(null)}
-          >
-            <motion.div
-              key="proj-modal-box"
-              className="modal"
-              initial={{ opacity: 0, scale: 0.96, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 8 }}
-              transition={SPRING_GENTLE}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="panel-head">
-                <span className="row" style={{ gap: 8 }}>
-                  <ZapIcon size={16} />
-                  {projects.some((p) => p.id === editing.id) ? 'Edit Project' : 'New Target Project'}
-                </span>
-                <button className="btn" onClick={() => setEditing(null)}>
-                  Close
-                </button>
-              </div>
+          <>
+            <div className="panel-head">
+              <span className="row" style={{ gap: 8 }}>
+                {projects.some((p) => p.id === editing.id) ? 'Edit project' : 'New project'}
+              </span>
+              <button type="button" className="btn" onClick={() => setEditing(null)}>
+                Close
+              </button>
+            </div>
 
-              <div className="grid-2">
-                <div className="field">
-                  <label>Project Name</label>
-                  <input
-                    type="text"
-                    value={editing.name}
-                    onChange={(e) => setEditing({ ...editing, name: e.target.value })}
-                    placeholder="My Local Web App"
-                  />
-                </div>
-                <div className="field">
-                  <label>Environment / Stack Tag</label>
-                  <input
-                    type="text"
-                    value={editing.tag}
-                    onChange={(e) => setEditing({ ...editing, tag: e.target.value })}
-                    placeholder="local-docker / staging / api"
-                  />
-                </div>
-              </div>
-
+            <div className="grid-2">
               <div className="field">
-                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                  <label>Target Base URL</label>
-                  {findProjectPortConflict(projects, editing.targetUrl, editing.id) && (
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ padding: '2px 8px', fontSize: 12 }}
-                      onClick={() =>
-                        setEditing({
-                          ...editing,
-                          targetUrl: nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id)),
-                        })
-                      }
-                    >
-                      Assign Unique Port
-                    </button>
-                  )}
-                </div>
+                <label htmlFor="project-name">Project name</label>
                 <input
                   type="text"
-                  value={editing.targetUrl}
-                  onChange={(e) => setEditing({ ...editing, targetUrl: e.target.value })}
-                  placeholder={nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id))}
+                  id="project-name"
+                value={editing.name}
+                  onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+                  placeholder="My Local Web App"
                 />
-                {(() => {
-                  const conflict = findProjectPortConflict(projects, editing.targetUrl, editing.id);
-                  if (!conflict) return null;
-                  return (
-                    <div className="tiny" style={{ color: 'var(--warn, #b45309)', marginTop: 4 }}>
-                      Port {conflict.port} is already used by "{conflict.project.name || conflict.project.targetUrl}". Give each running app a unique port or click Assign Unique Port.
-                    </div>
-                  );
-                })()}
               </div>
-
               <div className="field">
-                <label>Description</label>
+                <label htmlFor="project-tag">Tag</label>
                 <input
                   type="text"
-                  value={editing.description}
-                  onChange={(e) => setEditing({ ...editing, description: e.target.value })}
-                  placeholder="Short note about endpoints or purpose"
+                  id="project-tag"
+                value={editing.tag}
+                  onChange={(e) => setEditing({ ...editing, tag: e.target.value })}
+                  placeholder="local-docker / staging / api"
                 />
               </div>
+            </div>
 
-              <div className="grid-2">
-                <div className="field">
-                  <label>Default Load RPS</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={editing.defaultLoadRps ?? 60}
-                    onChange={(e) =>
-                      setEditing({ ...editing, defaultLoadRps: Math.max(1, Number(e.target.value) || 60) })
-                    }
-                  />
-                </div>
-                <div className="field">
-                  <label>Default Load Duration (sec)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={15}
-                    value={editing.defaultLoadDurationSec ?? 3}
-                    onChange={(e) =>
+            <div className="field">
+              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                <label htmlFor="project-targetUrl">Target URL</label>
+                {findProjectPortConflict(projects, editing.targetUrl, editing.id) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: '2px 8px', fontSize: 12 }}
+                    onClick={() =>
                       setEditing({
                         ...editing,
-                        defaultLoadDurationSec: Math.max(1, Number(e.target.value) || 3),
+                        targetUrl: nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id)),
                       })
                     }
-                  />
-                </div>
-              </div>
-
-              <div className="field">
-                <div className="row" style={{ justifyContent: 'space-between' }}>
-                  <label>Target Blueprint &amp; Features (`security_audit.breaker` — Optional)</label>
-                  <button
-                    className="btn"
-                    type="button"
-                    onClick={async () => {
-                      const picked = await onPickManifest();
-                      if (!picked) return;
-                      const meta = parseManifestProjectMetaFromYaml(picked.content);
-                      setEditing({
-                        ...editing,
-                        manifestYaml: picked.content,
-                        ...(meta.targetUrl ? { targetUrl: meta.targetUrl } : {}),
-                        ...(!editing.name.trim() && meta.appName ? { name: meta.appName } : {}),
-                      });
-                    }}
                   >
-                    <FileCodeIcon size={13} />
-                    Load .breaker File
+                    Assign Unique Port
                   </button>
-                </div>
-                <textarea
-                  rows={4}
-                  value={editing.manifestYaml ?? ''}
-                  onChange={(e) => {
-                    const yamlText = e.target.value;
-                    const meta = parseManifestProjectMetaFromYaml(yamlText);
-                    const autoDefault = nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id));
-                    const stillDefault = editing.targetUrl.trim() === autoDefault;
+                )}
+              </div>
+              <input
+                type="text"
+                id="project-targetUrl"
+                value={editing.targetUrl}
+                onChange={(e) => setEditing({ ...editing, targetUrl: e.target.value })}
+                placeholder={nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id))}
+              />
+              {(() => {
+                const conflict = findProjectPortConflict(projects, editing.targetUrl, editing.id);
+                if (!conflict) return null;
+                return (
+                  <div className="tiny" style={{ color: 'var(--warn)', marginTop: 4 }}>
+                    Port {conflict.port} is already used by &quot;{conflict.project.name || conflict.project.targetUrl}&quot;. Give each running app a unique port or click Assign Unique Port.
+                  </div>
+                );
+              })()}
+            </div>
+
+            <div className="field">
+              <label htmlFor="project-description">Description</label>
+              <input
+                type="text"
+                id="project-description"
+                value={editing.description}
+                onChange={(e) => setEditing({ ...editing, description: e.target.value })}
+                placeholder="Short note about endpoints or purpose"
+              />
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="project-defaultLoadRps">Requests per second</label>
+                <input
+                  type="number"
+                  min={1}
+                  id="project-defaultLoadRps"
+                value={editing.defaultLoadRps ?? 60}
+                  onChange={(e) =>
+                    setEditing({ ...editing, defaultLoadRps: Math.max(1, Number(e.target.value) || 60) })
+                  }
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="project-defaultLoadDurationSec">Duration (seconds)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={15}
+                  id="project-defaultLoadDurationSec"
+                value={editing.defaultLoadDurationSec ?? 3}
+                  onChange={(e) =>
                     setEditing({
                       ...editing,
-                      manifestYaml: yamlText,
-                      ...(meta.targetUrl && stillDefault ? { targetUrl: meta.targetUrl } : {}),
+                      defaultLoadDurationSec: Math.max(1, Number(e.target.value) || 3),
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="field">
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <label htmlFor="project-manifestYaml">Manifest (optional)</label>
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={async () => {
+                    const picked = await onPickManifest();
+                    if (!picked) return;
+                    const meta = parseManifestProjectMetaFromYaml(picked.content);
+                    setEditing({
+                      ...editing,
+                      manifestYaml: picked.content,
+                      ...(meta.targetUrl ? { targetUrl: meta.targetUrl } : {}),
                       ...(!editing.name.trim() && meta.appName ? { name: meta.appName } : {}),
                     });
                   }}
-                  placeholder="Optional YAML manifest..."
-                />
+                >
+                  <FileCodeIcon size={13} />
+                  Import .breaker
+                </button>
+              </div>
+              <textarea
+                rows={4}
+                id="project-manifestYaml"
+                value={editing.manifestYaml ?? ''}
+                onChange={(e) => {
+                  const yamlText = e.target.value;
+                  const meta = parseManifestProjectMetaFromYaml(yamlText);
+                  const autoDefault = nextUniqueLocalUrl(projects.filter((p) => p.id !== editing.id));
+                  const stillDefault = editing.targetUrl.trim() === autoDefault;
+                  setEditing({
+                    ...editing,
+                    manifestYaml: yamlText,
+                    ...(meta.targetUrl && stillDefault ? { targetUrl: meta.targetUrl } : {}),
+                    ...(!editing.name.trim() && meta.appName ? { name: meta.appName } : {}),
+                  });
+                }}
+                placeholder="Optional YAML manifest..."
+              />
+            </div>
+
+            <div className="row wrap" style={{ justifyContent: 'space-between', marginTop: 6, gap: 10 }}>
+              <div className="row wrap" style={{ gap: 14 }}>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={editing.pinned}
+                    onChange={(e) => setEditing({ ...editing, pinned: e.target.checked })}
+                  />
+                  Pin to top of workspace
+                </label>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={authorizeHostOnSave}
+                    onChange={(e) => setAuthorizeHostOnSave(e.target.checked)}
+                  />
+                  Add host to allowlist
+                </label>
               </div>
 
-              <div className="row" style={{ justifyContent: 'space-between', marginTop: 6 }}>
-                <div className="row wrap" style={{ gap: 14 }}>
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={editing.pinned}
-                      onChange={(e) => setEditing({ ...editing, pinned: e.target.checked })}
-                    />
-                    Pin to top of workspace
-                  </label>
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={authorizeHostOnSave}
-                      onChange={(e) => setAuthorizeHostOnSave(e.target.checked)}
-                    />
-                    Authorize host in Allowlist (NFR-1)
-                  </label>
-                </div>
-
-                <div className="row">
-                  <button className="btn" onClick={() => setEditing(null)}>
-                    Cancel
-                  </button>
-                  <motion.button
-                    whileTap={{ scale: 0.97 }}
-                    className="btn btn-primary"
-                    disabled={!editing.name.trim() || !editing.targetUrl.trim()}
-                    onClick={async () => {
-                      await onSaveProject(
-                        {
-                          ...editing,
-                          name: editing.name.trim(),
-                          targetUrl: editing.targetUrl.trim(),
-                        },
-                        authorizeHostOnSave
-                      );
-                      setEditing(null);
-                    }}
-                  >
-                    Save Project
-                  </motion.button>
-                </div>
+              <div className="row">
+                <button type="button" className="btn" onClick={() => setEditing(null)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!editing.name.trim() || !editing.targetUrl.trim()}
+                  onClick={async () => {
+                    await onSaveProject(
+                      {
+                        ...editing,
+                        name: editing.name.trim(),
+                        targetUrl: editing.targetUrl.trim(),
+                      },
+                      authorizeHostOnSave
+                    );
+                    setEditing(null);
+                  }}
+                >
+                  Save project
+                </button>
               </div>
-            </motion.div>
-          </motion.div>
+            </div>
+          </>
         )}
-      </AnimatePresence>
+      </ModalDialog>
     </div>
   );
 }

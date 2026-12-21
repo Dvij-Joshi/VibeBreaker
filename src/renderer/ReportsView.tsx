@@ -1,5 +1,4 @@
 import { useMemo, useState, type ReactNode } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
 import type {
   ExecutionResult,
   Finding,
@@ -21,7 +20,7 @@ import {
   TrashIcon,
   ZapIcon,
 } from './Icons';
-import { AnimatedNumber, SPRING_GENTLE, SPRING_SNAPPY } from './MotionPrimitives';
+import { AnimatedNumber, HoldConfirmButton, Tooltip } from './MotionPrimitives';
 import { SimulationReportPanel } from './SimulationReportPanel';
 
 interface Props {
@@ -287,11 +286,7 @@ export function ReportsView({
     <section className="page-section reports-page">
       <div className="page-head">
         <div>
-          <span className="eyebrow">SECURITY AUDIT DOSSIER</span>
-          <h1>Findings &amp; Reports</h1>
-          <p className="muted">
-            Verified target vulnerabilities separated cleanly from runner errors, safety skips, and manifest drift.
-          </p>
+          <h1 className="page-title">Reports</h1>
         </div>
 
         <div className="row wrap gap-xs">
@@ -312,24 +307,25 @@ export function ReportsView({
 
           {reportRun && (
             <>
-              <button
-                type="button"
-                className="ghost-btn danger-text"
-                onClick={() => onDeleteRun(reportRun.id)}
-                disabled={running && reportRun.status === 'running'}
-                title="Delete selected run"
-              >
-                <TrashIcon size={14} />
-                <span>Delete</span>
-              </button>
-              <button
-                type="button"
-                className="ghost-btn"
-                onClick={onClearAllRuns}
-                disabled={running || projectRuns.length === 0}
-              >
-                Clear All
-              </button>
+              <Tooltip label="Hold to delete selected run">
+                <HoldConfirmButton
+                  onConfirm={() => onDeleteRun(reportRun.id)}
+                  disabled={running && reportRun.status === 'running'}
+                  title="Hold to delete selected run"
+                  label="Delete"
+                  holdingLabel="Hold…"
+                  icon={<TrashIcon size={14} />}
+                />
+              </Tooltip>
+              <Tooltip label="Hold to clear all project runs">
+                <HoldConfirmButton
+                  onConfirm={onClearAllRuns}
+                  disabled={running || projectRuns.length === 0}
+                  title="Hold to clear all project runs"
+                  label="Clear All"
+                  holdingLabel="Hold…"
+                />
+              </Tooltip>
               <button
                 type="button"
                 className="ghost-btn"
@@ -356,7 +352,7 @@ export function ReportsView({
           <ReportShieldIcon size={28} />
           <h3>No completed report for this project</h3>
           <p className="muted">
-            Configure a run in Audit Runner and click Launch Audit Run to populate target exploits and evidence logs.
+            Start an audit in the audit runner to see findings and evidence here.
           </p>
         </div>
       ) : (
@@ -388,7 +384,7 @@ export function ReportsView({
             <div className="stat-cell">
               <div className="stat-top">
                 <span className="stat-label">Checks Executed</span>
-                <span className="pill">of {totalCases} planned</span>
+                <span className="pill">of {totalCases.toLocaleString()} planned</span>
               </div>
               <div className="stat-num">
                 <AnimatedNumber value={executedCases} />
@@ -399,7 +395,7 @@ export function ReportsView({
               <div className="stat-top">
                 <span className="stat-label">Runner / Agent Health</span>
                 <span className={`pill ${agentErrors.length > 0 ? 'pill-warn' : 'pill-ok'}`}>
-                  {skippedCases.length} skipped
+                  {skippedCases.length.toLocaleString()} skipped
                 </span>
               </div>
               <div className="stat-num">
@@ -441,7 +437,7 @@ export function ReportsView({
                 {(['critical', 'high', 'medium', 'low'] as FindingSeverity[]).map((sev) => (
                   <div key={sev} className="sev-chip-row">
                     <span className={`sev sev-${sev}`}>{sev}</span>
-                    <strong>{severityCounts[sev]}</strong>
+                    <strong>{severityCounts[sev].toLocaleString()}</strong>
                   </div>
                 ))}
               </div>
@@ -560,13 +556,15 @@ export function ReportsView({
                       <div className="row gap-xs">
                         <ZapIcon size={15} />
                         <span>Load &amp; Latency Telemetry</span>
-                        <span className="pill">{metrics.length} endpoints</span>
+                        <span className="pill">
+                          {metrics.length.toLocaleString()} {metrics.length === 1 ? 'endpoint' : 'endpoints'}
+                        </span>
                       </div>
                       <div className="segmented-pills" role="tablist" aria-label="Telemetry display mode">
                         {(
                           [
                             { id: 'charts', label: 'Charts' },
-                            { id: 'table', label: `Table (${metrics.length})` },
+                            { id: 'table', label: `Table (${metrics.length.toLocaleString()})` },
                           ] as const
                         ).map((opt) => {
                           const active = telemetryView === opt.id;
@@ -579,13 +577,6 @@ export function ReportsView({
                               className={`seg-btn ${active ? 'is-selected' : ''}`}
                               onClick={() => setTelemetryView(opt.id)}
                             >
-                              {active && (
-                                <motion.span
-                                  layoutId="telemetryViewPill"
-                                  className="seg-indicator seg-dark"
-                                  transition={SPRING_SNAPPY}
-                                />
-                              )}
                               <span className="seg-text">{opt.label}</span>
                             </button>
                           );
@@ -600,15 +591,15 @@ export function ReportsView({
                       </div>
                       <div className="lh-cwv-cell">
                         <small>Peak RPS</small>
-                        <strong className="mono">{peakRps > 0 ? peakRps : '—'}</strong>
+                        <strong className="mono">{peakRps > 0 ? peakRps.toLocaleString() : '—'}</strong>
                       </div>
                       <div className="lh-cwv-cell">
                         <small>HTTP 429s</small>
-                        <strong className="mono">{total429}</strong>
+                        <strong className="mono">{total429.toLocaleString()}</strong>
                       </div>
                       <div className="lh-cwv-cell">
                         <small>Failed Probes</small>
-                        <strong className="mono">{totalErr}</strong>
+                        <strong className="mono">{totalErr.toLocaleString()}</strong>
                       </div>
                     </div>
 
@@ -628,7 +619,9 @@ export function ReportsView({
                                   <div className="row between wrap gap-xs" style={{ marginBottom: 6 }}>
                                     <span className="mono tiny" style={{ fontWeight: 600 }}>{m.target}</span>
                                     <div className="row wrap gap-xs">
-                                      <span className="pill mono">{m.requests} reqs</span>
+                                      <span className="pill mono">
+                                        {m.requests.toLocaleString()} {m.requests === 1 ? 'req' : 'reqs'}
+                                      </span>
                                       {m.rps !== undefined && <span className="pill pill-ok mono">{m.rps} RPS</span>}
                                       {m.throughputKBps !== undefined && (
                                         <span className="pill mono">{m.throughputKBps} KB/s</span>
@@ -864,17 +857,10 @@ export function ReportsView({
                     className={`seg-btn ${selected ? 'is-selected' : ''}`}
                     onClick={() => setSelectedLayer(layer)}
                   >
-                    {selected && (
-                      <motion.span
-                        layoutId="reportLayerIndicator"
-                        className="seg-indicator seg-dark"
-                        transition={SPRING_SNAPPY}
-                      />
-                    )}
                     <span className="seg-text">
                       {layer !== 'all' && LAYER_META[layer].icon}
                       <span>{layer === 'all' ? 'All Layers' : LAYER_META[layer].shortLabel}</span>
-                      <span className="seg-count">{count}</span>
+                      <span className="seg-count">{count.toLocaleString()}</span>
                     </span>
                   </button>
                 );
@@ -901,16 +887,9 @@ export function ReportsView({
                     className={`seg-btn ${selected ? 'is-selected' : ''}`}
                     onClick={() => setSubView(tab.id)}
                   >
-                    {selected && (
-                      <motion.span
-                        layoutId="reportViewIndicator"
-                        className="seg-indicator seg-dark"
-                        transition={SPRING_SNAPPY}
-                      />
-                    )}
                     <span className="seg-text">
                       <span>{tab.label}</span>
-                      <span className="seg-count">{tab.count}</span>
+                      <span className="seg-count">{tab.count.toLocaleString()}</span>
                     </span>
                   </button>
                 );
@@ -918,16 +897,9 @@ export function ReportsView({
             </div>
           </div>
 
-          {/* Animated Sub-View Content */}
-          <AnimatePresence mode="wait" initial={false}>
-            {subView === 'inspector' && (
-              <motion.div
-                key="view-inspector"
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={SPRING_GENTLE}
-              >
+          {/* Sub-View Content */}
+          {subView === 'inspector' && (
+            <div>
                 {filteredFindings.length === 0 ? (
                   <div className="panel empty-workbench">
                     <ReportShieldIcon size={24} />
@@ -977,16 +949,8 @@ export function ReportsView({
 
                     {/* Right Detail Pane */}
                     <div className="panel detail-inspector-panel">
-                      <AnimatePresence mode="wait" initial={false}>
-                        {activeEntry && (
-                          <motion.div
-                            key={activeEntry.finding.id}
-                            initial={{ opacity: 0, x: 8 }}
-                            animate={{ opacity: 1, x: 0 }}
-                            exit={{ opacity: 0, x: -6 }}
-                            transition={SPRING_SNAPPY}
-                            className="detail-body"
-                          >
+                      {activeEntry && (
+                        <div className="detail-body">
                             {(() => {
                               const { finding, domain } = activeEntry;
                               const execResult = resultByTcId.get(finding.testCaseId);
@@ -1063,28 +1027,36 @@ export function ReportsView({
                                 </>
                               );
                             })()}
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
-              </motion.div>
+              </div>
             )}
 
             {subView === 'exploits' && (
-              <motion.div
-                key="view-exploits"
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={SPRING_GENTLE}
-                className="exploits-stack"
-              >
-                {LAYER_ORDER.filter((d) => selectedLayer === 'all' || selectedLayer === d).map((domain) => {
-                  const group = allAppFindings.filter((item) => item.domain === domain);
-                  if (group.length === 0) return null;
-                  return (
+              <div className="exploits-stack">
+                {(() => {
+                  const visibleDomains = LAYER_ORDER.filter(
+                    (d) =>
+                      (selectedLayer === 'all' || selectedLayer === d) &&
+                      allAppFindings.some((item) => item.domain === d),
+                  );
+                  if (visibleDomains.length === 0) {
+                    return (
+                      <div className="panel empty-workbench">
+                        <ReportShieldIcon size={24} />
+                        <h4>No vulnerabilities match the current layer filter</h4>
+                        <p className="muted">
+                          Switch back to All Layers or inspect Runner Health to see skipped or errored test cases.
+                        </p>
+                      </div>
+                    );
+                  }
+                  return visibleDomains.map((domain) => {
+                    const group = allAppFindings.filter((item) => item.domain === domain);
+                    return (
                     <div key={domain} className="panel">
                       <div className="panel-head">
                         <div className="row gap-xs">
@@ -1147,19 +1119,13 @@ export function ReportsView({
                       </div>
                     </div>
                   );
-                })}
-              </motion.div>
+                  });
+                })()}
+              </div>
             )}
 
             {subView === 'agent_health' && (
-              <motion.div
-                key="view-health"
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={SPRING_GENTLE}
-                className="health-grid"
-              >
+              <div className="health-grid">
                 <div className="panel">
                   <div className="panel-head">
                     <div className="row gap-xs">
@@ -1167,7 +1133,7 @@ export function ReportsView({
                       <span>Runner &amp; Browser Executor Errors</span>
                     </div>
                     <span className={`pill ${agentErrors.length > 0 ? 'pill-warn' : 'pill-ok'}`}>
-                      {agentErrors.length} errors
+                      {agentErrors.length.toLocaleString()} {agentErrors.length === 1 ? 'error' : 'errors'}
                     </span>
                   </div>
                   <p className="muted tiny mb-sm">
@@ -1197,7 +1163,7 @@ export function ReportsView({
                       <ZapIcon size={15} />
                       <span>Safety-Gate Skipped Cases</span>
                     </div>
-                    <span className="pill">{skippedCases.length} skipped</span>
+                    <span className="pill">{skippedCases.length.toLocaleString()} skipped</span>
                   </div>
                   <p className="muted tiny mb-sm">
                     Cases intentionally held back before network execution (for example, chaos targets outside{' '}
@@ -1221,9 +1187,8 @@ export function ReportsView({
                     </div>
                   )}
                 </div>
-              </motion.div>
+              </div>
             )}
-          </AnimatePresence>
         </>
       )}
     </section>

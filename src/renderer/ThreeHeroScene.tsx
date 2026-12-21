@@ -18,18 +18,20 @@ export function ThreeHeroScene({
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const stateRef = useRef({ active, auditing, alertCount });
+  const reduceMotionRef = useRef(false);
   const loopControlRef = useRef<{ kick?: () => void }>({});
   stateRef.current = { active, auditing, alertCount };
 
   useEffect(() => {
-    if (active) loopControlRef.current.kick?.();
-  }, [active]);
+    loopControlRef.current.kick?.();
+  }, [active, auditing, alertCount]);
 
   useEffect(() => {
     const host = containerRef.current;
     if (!host) return;
 
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    reduceMotionRef.current = motionQuery.matches;
     let renderer: THREE.WebGLRenderer | null = null;
     try {
       renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, powerPreference: 'high-performance' });
@@ -136,6 +138,7 @@ export function ThreeHeroScene({
       camera.position.z = aspect < 1 ? baseCamZ / aspect : baseCamZ;
       camera.updateProjectionMatrix();
       renderer?.setSize(w, h, false);
+      renderer?.render(scene, camera);
     };
     resize();
 
@@ -143,8 +146,11 @@ export function ThreeHeroScene({
     ro.observe(host);
 
     const pointer = { x: 0, y: 0, tx: 0, ty: 0 };
+    const shouldAnimate = () =>
+      stateRef.current.active && stateRef.current.auditing && !reduceMotionRef.current;
+
     const onMove = (e: PointerEvent) => {
-      if (!stateRef.current.active) return;
+      if (!shouldAnimate()) return;
       const rect = host.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       pointer.tx = ((e.clientX - rect.left) / rect.width - 0.5) * 0.55;
@@ -158,40 +164,52 @@ export function ThreeHeroScene({
     let pulseScale = 1;
     let disposed = false;
 
+    const applyVisualState = (animateMotion: boolean) => {
+      const { auditing: isAuditing, alertCount: alerts } = stateRef.current;
+      outerMat.opacity = isAuditing ? 0.72 : 0.48;
+      ptsMat.color.setHex(alerts > 0 && isAuditing ? 0xff7b6b : 0xf5cb5c);
+      if (!animateMotion) {
+        pulseScale = 1;
+        coreGroup.scale.setScalar(1);
+      }
+    };
+
     const renderFrame = (now: number) => {
       if (disposed) return;
       const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
       last = now;
 
-      const { active: isVisible, auditing: isAuditing, alertCount: alerts } = stateRef.current;
-      const speed = isAuditing ? 2.6 : 1;
-      elapsed += dt * speed;
+      const animateMotion = shouldAnimate();
+      const { auditing: isAuditing } = stateRef.current;
+      if (animateMotion) {
+        const speed = isAuditing ? 2.6 : 1;
+        elapsed += dt * speed;
 
-      pointer.x += (pointer.tx - pointer.x) * 0.08;
-      pointer.y += (pointer.ty - pointer.y) * 0.08;
+        pointer.x += (pointer.tx - pointer.x) * 0.08;
+        pointer.y += (pointer.ty - pointer.y) * 0.08;
 
-      root.rotation.y = elapsed * 0.28 + pointer.x;
-      root.rotation.x = Math.sin(elapsed * 0.45) * 0.14 + pointer.y;
+        root.rotation.y = elapsed * 0.28 + pointer.x;
+        root.rotation.x = Math.sin(elapsed * 0.45) * 0.14 + pointer.y;
 
-      outerMesh.rotation.z = -elapsed * 0.16;
-      coreGroup.rotation.y = -elapsed * 0.65;
-      coreGroup.rotation.x = elapsed * 0.35;
+        outerMesh.rotation.z = -elapsed * 0.16;
+        coreGroup.rotation.y = -elapsed * 0.65;
+        coreGroup.rotation.x = elapsed * 0.35;
 
-      const targetPulse = isAuditing
-        ? 1 + Math.sin(elapsed * 4.5) * 0.08
-        : 1 + Math.sin(elapsed * 1.4) * 0.025;
-      pulseScale += (targetPulse - pulseScale) * 0.15;
-      coreGroup.scale.setScalar(pulseScale);
+        const targetPulse = isAuditing
+          ? 1 + Math.sin(elapsed * 4.5) * 0.08
+          : 1 + Math.sin(elapsed * 1.4) * 0.025;
+        pulseScale += (targetPulse - pulseScale) * 0.15;
+        coreGroup.scale.setScalar(pulseScale);
 
-      ringA.rotation.z = elapsed * 0.9;
-      ringB.rotation.y = -elapsed * 0.52;
-      points.rotation.y = elapsed * 0.22;
+        ringA.rotation.z = elapsed * 0.9;
+        ringB.rotation.y = -elapsed * 0.52;
+        points.rotation.y = elapsed * 0.22;
+      }
 
-      outerMat.opacity = isAuditing ? 0.72 : 0.48;
-      ptsMat.color.setHex(alerts > 0 && isAuditing ? 0xff7b6b : 0xf5cb5c);
-
+      applyVisualState(animateMotion);
       renderer?.render(scene, camera);
-      if (!reduceMotion && isVisible) {
+
+      if (animateMotion) {
         raf = requestAnimationFrame(renderFrame);
       } else {
         raf = 0;
@@ -199,17 +217,34 @@ export function ThreeHeroScene({
     };
 
     loopControlRef.current.kick = () => {
-      if (!raf && !disposed) {
-        last = performance.now();
-        raf = requestAnimationFrame(renderFrame);
+      if (disposed) return;
+      if (shouldAnimate()) {
+        if (!raf) {
+          last = performance.now();
+          raf = requestAnimationFrame(renderFrame);
+        }
+      } else {
+        if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+        applyVisualState(false);
+        renderer?.render(scene, camera);
       }
     };
+
+    const onMotionChange = (event: MediaQueryListEvent) => {
+      reduceMotionRef.current = event.matches;
+      loopControlRef.current.kick?.();
+    };
+    motionQuery.addEventListener('change', onMotionChange);
 
     renderFrame(last);
 
     return () => {
       disposed = true;
       cancelAnimationFrame(raf);
+      motionQuery.removeEventListener('change', onMotionChange);
       window.removeEventListener('pointermove', onMove);
       ro.disconnect();
       outerGeo.dispose();

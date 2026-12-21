@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import type { MonitorEvent } from '../shared/types';
 import { ActivityIcon, CheckIcon, CpuIcon, PinIcon } from './Icons';
-import { SPRING_SNAPPY } from './MotionPrimitives';
 
 type AgentNodeId =
   | 'recon'
@@ -327,13 +326,6 @@ export function AgentFlow({
         }}
         className={`wf-node wf-state-${node.state} ${isFocused ? 'is-focused' : ''} ${compact ? 'is-compact' : ''}`}
       >
-        {isFocused && (
-          <motion.span
-            layoutId="wfNodeFocusRing"
-            className="wf-node-focus-ring"
-            transition={SPRING_SNAPPY}
-          />
-        )}
         <div className="wf-node-inner">
           <div className="row between gap-xs">
             <strong className="wf-node-title">{node.spec.graphTitle}</strong>
@@ -351,7 +343,7 @@ export function AgentFlow({
           </div>
           <div className="wf-node-sub">
             {node.items.length > 0
-              ? `${node.items.length} step${node.items.length === 1 ? '' : 's'}${node.findingsCount > 0 ? ` · ${node.findingsCount} hit` : ''}`
+              ? `${node.items.length.toLocaleString()} step${node.items.length === 1 ? '' : 's'}${node.findingsCount > 0 ? ` · ${node.findingsCount.toLocaleString()} ${node.findingsCount === 1 ? 'hit' : 'hits'}` : ''}`
               : node.spec.shortRole}
           </div>
         </div>
@@ -385,8 +377,8 @@ export function AgentFlow({
 
         <div className="row gap-xs wrap">
           <span className="mono tiny muted">
-            {totalRequests} model req · {totalTokens.toLocaleString()} tok
-            {meteredResponses > 0 ? ` (${meteredResponses} metered)` : ''}
+            {totalRequests.toLocaleString()} {totalRequests === 1 ? 'model req' : 'model reqs'} · {totalTokens.toLocaleString()} tok
+            {meteredResponses > 0 ? ` (${meteredResponses.toLocaleString()} metered)` : ''}
           </span>
           {pinnedNode && (
             <button
@@ -479,77 +471,73 @@ export function AgentFlow({
 
       {/* Single Expanded Inspector for the Focused Agent Node */}
       <div className="wf-stage-inspector">
-        <motion.div
-          key={focusedNode.spec.id}
-          initial={{ opacity: 0, y: 4 }}
-          animate={{ opacity: 1, y: 0, transition: { duration: 0.14 } }}
-        >
-            <div className="wf-stage-head">
-              <div className="row gap-xs wrap">
-                <CpuIcon size={15} />
-                <strong>{focusedNode.spec.title}</strong>
-                <span className="muted tiny">— {focusedNode.spec.shortRole}</span>
-                <span className={`wf-state-chip wf-chip-${focusedNode.state}`}>
-                  {statePillText(focusedNode.state)}
-                </span>
-              </div>
+        <div className="wf-stage-head">
+          <div className="row gap-xs wrap">
+            <CpuIcon size={15} />
+            <strong>{focusedNode.spec.title}</strong>
+            <span className="muted tiny">— {focusedNode.spec.shortRole}</span>
+            <span className={`wf-state-chip wf-chip-${focusedNode.state}`}>
+              {statePillText(focusedNode.state)}
+            </span>
+          </div>
 
-              <div className="row gap-xs">
-                {focusedNode.tokens > 0 && (
-                  <span className="pill">{focusedNode.tokens.toLocaleString()} tok</span>
-                )}
-                {focusedNode.findingsCount > 0 && (
-                  <span className="pill pill-warn">{focusedNode.findingsCount} hits</span>
-                )}
-                <span className="pill">
-                  <PinIcon size={11} />
-                  <span>{pinnedNode ? 'Pinned node' : 'Live pointer'}</span>
-                </span>
-              </div>
-            </div>
-
-            {focusedNode.currentWork && (focusedNode.state === 'working' || focusedNode.state === 'waiting') && (
-              <div className="wf-active-pointer-banner">
-                <span className="wf-active-tag">CURRENT ACTION</span>
-                <span>{focusedNode.currentWork}</span>
-              </div>
+          <div className="row gap-xs">
+            {focusedNode.tokens > 0 && (
+              <span className="pill">{focusedNode.tokens.toLocaleString()} tok</span>
             )}
-
-            {focusedNode.items.length === 0 ? (
-              <div className="empty-inline">
-                {flowEvents.length === 0
-                  ? 'Launch an audit or select a completed run above to watch agents traverse this workflow graph.'
-                  : `${focusedNode.spec.title} has not executed yet in this run.`}
-              </div>
-            ) : (
-              <div className="wf-consolidated-list">
-                {focusedNode.items.map((item) => {
-                  const isOpen = expandedItemId === item.id;
-                  return (
-                    <div key={item.id} className={`wf-log-item tone-${item.tone}`}>
-                      <button
-                        type="button"
-                        className="wf-log-row-btn"
-                        onClick={() => setExpandedItemId(isOpen ? null : item.id)}
-                      >
-                        <span className="mono tiny muted">{formatClock(item.timestamp)}</span>
-                        <span className={`pill ${item.tone === 'crit' ? 'pill-crit' : item.tone === 'warn' ? 'pill-warn' : item.tone === 'ok' ? 'pill-ok' : item.tone === 'accent' ? 'pill-accent' : ''}`}>
-                          {item.statusTag}
-                        </span>
-                        <strong className="mono tiny">{item.title}</strong>
-                        <span className="wf-log-summary">{item.detail}</span>
-                      </button>
-                      {isOpen && item.data && Object.keys(item.data).length > 0 && (
-                        <pre className="flow-json-pre mono" style={{ marginTop: 6 }}>
-                          {JSON.stringify(item.data, null, 2).slice(0, 1200)}
-                        </pre>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+            {focusedNode.findingsCount > 0 && (
+              <span className="pill pill-warn">
+                {focusedNode.findingsCount.toLocaleString()} {focusedNode.findingsCount === 1 ? 'hit' : 'hits'}
+              </span>
             )}
-          </motion.div>
+            <span className="pill">
+              <PinIcon size={11} />
+              <span>{pinnedNode ? 'Pinned node' : 'Live pointer'}</span>
+            </span>
+          </div>
+        </div>
+
+        {focusedNode.currentWork && (focusedNode.state === 'working' || focusedNode.state === 'waiting') && (
+          <div className="wf-active-pointer-banner">
+            <span className="wf-active-tag">CURRENT ACTION</span>
+            <span>{focusedNode.currentWork}</span>
+          </div>
+        )}
+
+        {focusedNode.items.length === 0 ? (
+          <div className="empty-inline">
+            {flowEvents.length === 0
+              ? 'Launch an audit or select a completed run above to watch agents traverse this workflow graph.'
+              : `${focusedNode.spec.title} has not executed yet in this run.`}
+          </div>
+        ) : (
+          <div className="wf-consolidated-list">
+            {focusedNode.items.map((item) => {
+              const isOpen = expandedItemId === item.id;
+              return (
+                <div key={item.id} className={`wf-log-item tone-${item.tone}`}>
+                  <button
+                    type="button"
+                    className="wf-log-row-btn"
+                    onClick={() => setExpandedItemId(isOpen ? null : item.id)}
+                  >
+                    <span className="mono tiny muted">{formatClock(item.timestamp)}</span>
+                    <span className={`pill ${item.tone === 'crit' ? 'pill-crit' : item.tone === 'warn' ? 'pill-warn' : item.tone === 'ok' ? 'pill-ok' : item.tone === 'accent' ? 'pill-accent' : ''}`}>
+                      {item.statusTag}
+                    </span>
+                    <strong className="mono tiny">{item.title}</strong>
+                    <span className="wf-log-summary">{item.detail}</span>
+                  </button>
+                  {isOpen && item.data && Object.keys(item.data).length > 0 && (
+                    <pre className="flow-json-pre mono" style={{ marginTop: 6 }}>
+                      {JSON.stringify(item.data, null, 2).slice(0, 1200)}
+                    </pre>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
