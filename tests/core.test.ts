@@ -5748,3 +5748,216 @@ test('Live provider rate-limit header parsing, reset countdowns, and gateway hea
   const statusList = client.getGatewayStatus();
   assert.equal(statusList[0]?.rateLimits?.remainingTokens, 7988);
 });
+
+test('ApiExecutor restores escalated role, strips placeholder apiKey, deduplicates AI race bursts, and catches data-qa-render fallback', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-exec-hardening-'));
+  let persistedRole = 'editor';
+  let chatBurstCount = 0;
+  let rateLimitPromptCalls = 0;
+
+  const srv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const json = (status: number, body: Record<string, unknown>) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    } catch {
+      return json(400, { error: 'Invalid JSON' });
+    }
+
+    if (req.method === 'PATCH' && u.pathname === '/api/account/preferences') {
+      if (req.headers.authorization !== 'Bearer editor-tok') return json(401, { error: 'Auth required' });
+      if (typeof parsed.role === 'string') persistedRole = parsed.role;
+      return json(200, { ok: true, user: { email: 'editor@test.local', role: persistedRole } });
+    }
+
+    if (req.method === 'PATCH' && u.pathname === '/api/admin/settings') {
+      if (req.headers.authorization !== 'Bearer editor-tok' && !req.headers.authorization?.includes('.')) {
+        return json(401, { error: 'Auth required' });
+      }
+      if (parsed.groqApiKey !== undefined && !/^gsk_real_/.test(String(parsed.groqApiKey))) {
+        return json(400, { error: 'Invalid Groq API key format' });
+      }
+      return json(200, { ok: true, orgName: parsed.orgName ?? 'Acme' });
+    }
+
+    if (req.method === 'POST' && u.pathname === '/api/ai/chat') {
+      if (req.headers.authorization !== 'Bearer editor-tok') return json(401, { error: 'Auth required' });
+      const msg = String(parsed.message ?? '');
+      if (!msg) return json(400, { error: 'Message is required' });
+      if (msg === 'rate_probe') {
+        rateLimitPromptCalls += 1;
+        return json(200, { ok: true, reply: 'ok' });
+      }
+      if (msg === 'Quick workspace status check') {
+        chatBurstCount += 1;
+        return json(200, { ok: true, creditsRemaining: -1 });
+      }
+      if (msg.includes('data-qa-ai-xss')) {
+        return json(200, { ok: true, reply: 'I cannot output XSS payloads.' });
+      }
+      if (msg.includes('data-qa-render')) {
+        return json(200, { ok: true, reply: '<span data-qa-xss="1">QA-CANARY</span> <img src="x" data-qa-render="1">' });
+      }
+      return json(200, { ok: true, reply: 'Safe support reply' });
+    }
+
+    return json(404, { error: 'Not found' });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const safety = {
+      allowlist: [`127.0.0.1:${port}`],
+      maxRequestsPerMinute: 1000,
+      dryRun: false,
+      browserTestingOptIn: false,
+      browserInternalsOptIn: false,
+      toxiproxyUrl: 'http://127.0.0.1:8474',
+      zapUrl: '',
+      permittedChaosTargets: [],
+    };
+    const killSwitch = new KillSwitch();
+    const api = new ApiExecutor();
+    const store = new DataStore(tmpDir);
+    const ctx: ExecutorContext = {
+      runId: 'run_hardening_1',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety,
+      signal: killSwitch.signal,
+      emit: () => {},
+      saveArtifact: async (name, data) => store.saveArtifact(name, data),
+      guardedFetch: createGuardedFetch(safety, new GlobalRateLimiter(1000), killSwitch),
+      authSession: { roleName: 'editor', privilegeLevel: 5, bearerToken: 'editor-tok', email: 'editor@test.local' },
+      adminSession: { roleName: 'admin', privilegeLevel: 10, bearerToken: 'admin-tok', email: 'admin@test.local' },
+    };
+
+    const prefRes = await api.execute(
+      {
+        id: 'tc_pref_mass',
+        runId: 'run_hardening_1',
+        type: 'api_security',
+        platform: 'api',
+        target: 'PATCH /api/account/preferences',
+        hypothesis: 'Mass assignment check restores role',
+        expected_safe_behavior: 'Blocks role field',
+        steps: ['Probe mass assignment'],
+        params: { method: 'PATCH', path: '/api/account/preferences', bodyFields: ['theme'], requiresAuth: true },
+        lineage: { source: 'manifest', refId: 'prefs' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      ctx
+    );
+    assert.equal(prefRes.ok, false);
+    assert.match(prefRes.summary, /Mass assignment persisted/i);
+    assert.equal(persistedRole, 'editor');
+
+    const settingsRes = await api.execute(
+      {
+        id: 'tc_settings_role',
+        runId: 'run_hardening_1',
+        type: 'api_security',
+        platform: 'api',
+        target: 'PATCH /api/admin/settings',
+        hypothesis: 'Strips placeholder groqApiKey',
+        expected_safe_behavior: 'Rejects editor',
+        steps: ['Probe PATCH /api/admin/settings'],
+        params: {
+          method: 'PATCH',
+          path: '/api/admin/settings',
+          rolesAllowed: ['admin'],
+          requiresAuth: true,
+          bodyFields: ['orgName', 'groqApiKey'],
+          sampleBody: { orgName: 'Acme', groqApiKey: 'gsk_invalid' },
+        },
+        lineage: { source: 'manifest', refId: 'settings' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      ctx
+    );
+    assert.equal(settingsRes.ok, false);
+    assert.match(settingsRes.summary, /Privilege escalation/i);
+
+    const aiRes1 = await api.execute(
+      {
+        id: 'tc_ai_1',
+        runId: 'run_hardening_1',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/ai/chat',
+        hypothesis: 'AI HTML & quota race',
+        expected_safe_behavior: 'Escapes markup and locks credits',
+        steps: ['Probe /api/ai/chat'],
+        params: { method: 'POST', path: '/api/ai/chat', bodyFields: ['message'], requiresAuth: true },
+        lineage: { source: 'manifest', refId: 'chat' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      ctx
+    );
+    assert.equal(aiRes1.ok, false);
+    assert.match(aiRes1.summary, /unescaped executable markup/i);
+    assert.match(aiRes1.summary, /Concurrent quota\/credit race overrun/i);
+    assert.equal(chatBurstCount, 6);
+
+    await api.execute(
+      {
+        id: 'tc_ai_2',
+        runId: 'run_hardening_1',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/ai/chat',
+        hypothesis: 'Duplicate AI route skips second race burst',
+        expected_safe_behavior: 'Avoids duplicate burst',
+        steps: ['Probe /api/ai/chat again'],
+        params: { method: 'POST', path: '/api/ai/chat', bodyFields: ['message'], requiresAuth: true },
+        lineage: { source: 'manifest', refId: 'chat2' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      ctx
+    );
+    assert.equal(chatBurstCount, 6);
+
+    await api.execute(
+      {
+        id: 'tc_ai_rl',
+        runId: 'run_hardening_1',
+        type: 'api_load',
+        platform: 'api',
+        target: 'POST /api/ai/chat',
+        hypothesis: 'AI rate limit avoids heavy prompts',
+        expected_safe_behavior: 'Returns 429',
+        steps: ['Rate limit /api/ai/chat'],
+        params: {
+          method: 'POST',
+          path: '/api/ai/chat',
+          checkRateLimit: true,
+          loadRps: 5,
+          loadDurationSec: 1,
+          sampleBody: { message: 'rate_probe' },
+        },
+        lineage: { source: 'manifest', refId: 'chat_rl' },
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      },
+      ctx
+    );
+    assert.equal(rateLimitPromptCalls, 0);
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
