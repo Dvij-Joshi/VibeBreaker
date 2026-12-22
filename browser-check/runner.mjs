@@ -967,6 +967,73 @@ async function runAuditJob(jobId, payload) {
         notes.push(headerMsg);
         pushLog('info', 'Inspected response headers', headerMsg);
       }
+    } else if (testCase.category === 'functional' || testCase.params?.checkMode === 'functional') {
+      // Playwright Functional User-Journey Verification: real navigation, forms, runtime errors, and mobile/desktop overflow
+      await signInBrowserSession();
+      const desktopHealth = await page.evaluate(() => {
+        const text = (document.body?.innerText || '').trim();
+        const overflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+        const navHrefs = [...new Set([...document.querySelectorAll('a[href]')].map((a) => a.getAttribute('href') || '').filter((h) => h.startsWith('/') && !h.startsWith('//')))].slice(0, 3);
+        const headingCount = document.querySelectorAll('h1, h2, main, form, button').length;
+        return { textLen: text.length, textHead: text.slice(0, 120), overflowPx, navHrefs, headingCount };
+      });
+      await capture(`Verified landing layout on ${targetUrl}`);
+
+      if (desktopHealth.textLen < 12 || desktopHealth.headingCount === 0) {
+        const msg = `Functional user journey rendered empty or broken page shell on ${targetUrl}`;
+        findings.push(msg);
+        pushLog('error', 'Broken rendered UI', msg);
+      }
+      if (/cannot get \/|application error|internal server error/i.test(desktopHealth.textHead)) {
+        const msg = `Functional user journey encountered server error page on ${targetUrl}: ${desktopHealth.textHead}`;
+        findings.push(msg);
+        pushLog('error', 'Error page rendered', msg);
+      }
+
+      // Exercise primary non-destructive search/filter form with clean input
+      const benignForm = page.locator('form:not(:has(input[type="password"]))').first();
+      if ((await benignForm.count()) > 0) {
+        const txtInput = benignForm.locator('input[type="search"], input[type="text"], input:not([type])').first();
+        if ((await txtInput.count()) > 0) {
+          await txtInput.fill('status check').catch(() => {});
+          const submitBtn = benignForm.locator('button[type="submit"]').first();
+          if ((await submitBtn.count()) > 0 && !/checkout|delete|logout/i.test((await benignForm.getAttribute('action').catch(() => '')) || '')) {
+            await submitBtn.click().catch(() => {});
+            await page.waitForTimeout(250);
+          }
+        }
+      }
+
+      // Visit primary same-origin navigation links cleanly
+      for (const href of desktopHealth.navHrefs) {
+        if (/logout|signout/i.test(href)) continue;
+        const navTarget = new URL(href, targetBaseUrl).toString();
+        const navRes = await page.goto(navTarget, { waitUntil: 'domcontentloaded' }).catch(() => null);
+        await page.waitForTimeout(180);
+        if (navRes && navRes.status() >= 500) {
+          const msg = `Functional navigation to ${href} returned HTTP ${navRes.status()}`;
+          findings.push(msg);
+          pushLog('error', 'Functional navigation 5xx', msg);
+        }
+      }
+
+      // Check mobile viewport layout stability cleanly
+      await page.setViewportSize({ width: 390, height: 844 }).catch(() => {});
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
+      await page.waitForTimeout(150);
+      const mobileOverflow = await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth)).catch(() => 0);
+      await capture('Checked mobile functional viewport');
+      await page.setViewportSize({ width: 1280, height: 800 }).catch(() => {});
+
+      if (pageErrors.length > 0) {
+        const msg = `Uncaught pageerror during functional user journey on ${targetUrl}: ${pageErrors[0]}`;
+        findings.push(msg);
+        pushLog('error', 'Uncaught frontend runtime error', msg);
+      }
+
+      const fnNote = `Verified functional journey on ${targetUrl} (+${desktopHealth.navHrefs.length} nav links, desktop overflow ${desktopHealth.overflowPx}px, mobile overflow ${mobileOverflow}px)`;
+      notes.push(fnNote);
+      pushLog('info', 'Functional journey passed', fnNote);
     } else {
       // ui_security: inspect search escaping AND non-search UI form HTML injection
       const canary = '<b>QA-CANARY</b>';

@@ -220,10 +220,22 @@ export type TestCaseStatus =
   | 'skipped'
   | 'aborted';
 
+export type TestCaseCategory = 'functional' | 'security' | 'ai_safety' | 'resilience';
+
+export interface ProjectBrief {
+  appName?: string;
+  summary: string;
+  primaryUseCases: string[];
+  criticalAssets: string[];
+  aiBehaviorRules: string[];
+}
+
 export interface TestCase {
   id: string;
   runId: string;
   type: TestCaseType;
+  category?: TestCaseCategory;
+  coverageTag?: string;
   platform: 'api' | 'web' | 'infra' | string; // Open string for extensibility (NFR-12)
   target: string;
   dedupeKey?: string;
@@ -236,6 +248,8 @@ export interface TestCase {
     queryParam?: string;
     bodyFields?: string[];
     sampleBody?: Record<string, unknown>;
+    checkMode?: 'functional' | 'security' | 'ai_safety';
+    functionalSteps?: string[];
     requiresAuth?: boolean;
     sessionRole?: string;
     featureName?: string;
@@ -337,6 +351,8 @@ export interface AttackSurfaceMap {
   authBoundaries: string[];
   dbModels: AttackSurfaceDbModel[];
   techStack: Record<string, string>;
+  projectBrief?: ProjectBrief;
+  externalIntegrations?: TargetServiceIntegration[];
   features?: AttackSurfaceFeature[];
   workflows?: AttackSurfaceWorkflow[];
   roles?: AttackSurfaceRole[];
@@ -394,7 +410,9 @@ export type FindingCategory =
   | 'resilience'
   | 'manifest_contradiction'
   | 'validation'
-  | 'auth';
+  | 'auth'
+  | 'functional'
+  | 'ai_safety';
 
 export interface Finding {
   id: string;

@@ -145,7 +145,10 @@ export function createDockerBrowserAdapter(
           decisionCfg = null;
         }
       }
-      const interactive = Boolean(decisionCfg);
+      const interactive =
+        Boolean(decisionCfg) &&
+        tc.category !== 'functional' &&
+        tc.params?.checkMode !== 'functional';
       const started = performance.now();
       let activeRunnerUrl = runnerUrl;
       let jobId: string | null = null;

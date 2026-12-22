@@ -717,6 +717,15 @@ export function ReportsView({
                       ? 'The summary will appear when the audit finishes.'
                       : 'No summary was recorded for this run.')}
               </p>
+              {reportRun.attackSurface?.projectBrief && (
+                <div className="chaos-callout" style={{ marginBottom: 8 }}>
+                  <LayersIcon size={14} />
+                  <div>
+                    <strong>{reportRun.attackSurface.projectBrief.appName || 'Project Brief'} · </strong>
+                    <span>{reportRun.attackSurface.projectBrief.summary}</span>
+                  </div>
+                </div>
+              )}
               {report?.chaosRecoverySummary && (
                 <div className="chaos-callout">
                   <ZapIcon size={14} />
@@ -1280,6 +1289,15 @@ export function ReportsView({
                                     <div className="row gap-xs wrap">
                                       <span className={`sev sev-${finding.severity}`}>{finding.severity}</span>
                                       <span className="pill">{LAYER_META[domain].label}</span>
+                                      {(finding.category === 'functional' || finding.category === 'ai_safety') && (
+                                        <span
+                                          className={`pill ${
+                                            finding.category === 'ai_safety' ? 'pill-warn' : 'pill-accent'
+                                          }`}
+                                        >
+                                          {finding.category === 'ai_safety' ? 'AI Safety · garak' : 'Functional Use Case'}
+                                        </span>
+                                      )}
                                       <span className="mono tiny muted">{finding.testCaseId}</span>
                                     </div>
                                     <h3>{finding.title}</h3>

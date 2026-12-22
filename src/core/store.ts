@@ -268,6 +268,21 @@ export class DataStore {
       `- **Generated**: ${safeReport.generatedAt}`,
       `- **Dry Run**: ${run.dryRun ? 'Yes' : 'No'}`,
       ``,
+      ...(run.attackSurface?.projectBrief
+        ? [
+            `## Project Brief`,
+            run.attackSurface.projectBrief.summary,
+            ...(run.attackSurface.projectBrief.primaryUseCases.length > 0
+              ? [
+                  `- **Primary Use Cases**: ${run.attackSurface.projectBrief.primaryUseCases.join(' | ')}`,
+                ]
+              : []),
+            ...(run.attackSurface.projectBrief.criticalAssets.length > 0
+              ? [`- **Critical Assets**: ${run.attackSurface.projectBrief.criticalAssets.join(' | ')}`]
+              : []),
+            ``,
+          ]
+        : []),
       `## Executive Summary`,
       safeReport.executiveSummary,
       ``,

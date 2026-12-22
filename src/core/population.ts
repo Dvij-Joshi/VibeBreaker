@@ -243,6 +243,14 @@ export async function planPopulationSimulation(
         'Return strict JSON: {"personas":[{"id":"...","name":"...","weightPct":45,"networkProfile":"average_mobile","thinkTimeMinMs":600,"thinkTimeMaxMs":1600,"steps":[{"method":"GET","path":"/"}]}]}',
       ].join('\n'),
       JSON.stringify({
+        ...(surface?.projectBrief
+          ? {
+              projectBrief: {
+                summary: surface.projectBrief.summary.slice(0, 280),
+                useCases: surface.projectBrief.primaryUseCases.slice(0, 4),
+              },
+            }
+          : {}),
         routes: healthyRoutes.slice(0, 12).map((r) => ({
           method: r.method,
           path: materializeSimPath(r.path),

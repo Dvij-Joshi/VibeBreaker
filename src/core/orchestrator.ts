@@ -361,6 +361,12 @@ export class RunOrchestrator {
       if (options.manifestYaml?.trim()) {
         try {
           parsedManifest = parseManifestYaml(options.manifestYaml);
+          if (parsedManifest.projectBrief) {
+            run.attackSurface.projectBrief = parsedManifest.projectBrief;
+          }
+          if (parsedManifest.externalIntegrations.length > 0) {
+            run.attackSurface.externalIntegrations = parsedManifest.externalIntegrations;
+          }
           if (parsedManifest.features.length > 0) {
             run.attackSurface.features = parsedManifest.features;
           }
@@ -374,7 +380,7 @@ export class RunOrchestrator {
             plane: 'brain',
             actor: 'Recon Agent',
             kind: 'agent_thinking',
-            message: `Parsed security_audit.breaker blueprint (${parsedManifest.routes.length} routes, ${parsedManifest.features.length} features, ${parsedManifest.workflows.length} workflows) for Test Case Designer & post-run reconciliation.`,
+            message: `Parsed security_audit.breaker blueprint (${parsedManifest.routes.length} routes, ${parsedManifest.features.length} features, ${parsedManifest.workflows.length} workflows${parsedManifest.projectBrief ? ', project brief' : ''}) for Test Case Designer & post-run reconciliation.`,
           });
         } catch (manifestErr) {
           emit({
@@ -866,6 +872,12 @@ export class RunOrchestrator {
     const parsedManifest = options.manifestYaml?.trim()
       ? parseManifestYaml(options.manifestYaml)
       : null;
+    if (parsedManifest && run.attackSurface) {
+      if (parsedManifest.projectBrief) run.attackSurface.projectBrief = parsedManifest.projectBrief;
+      if (parsedManifest.externalIntegrations.length > 0) {
+        run.attackSurface.externalIntegrations = parsedManifest.externalIntegrations;
+      }
+    }
 
     const ctx: ExecutorContext = {
       runId: run.id,
