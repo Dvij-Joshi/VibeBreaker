@@ -3018,10 +3018,20 @@ export function App() {
                                         <td>
                                           <span
                                             className={`pill ${
-                                              tc.status === 'failed' ? 'sev-high' : tc.status === 'passed' ? 'sev-low' : ''
+                                              tc.status === 'failed'
+                                                ? 'sev-high'
+                                                : tc.status === 'passed'
+                                                  ? 'sev-low'
+                                                  : tc.status === 'inconclusive'
+                                                    ? 'pill-warn'
+                                                    : ''
                                             }`}
                                           >
-                                            {tc.status === 'failed' ? 'exploited' : tc.status}
+                                            {tc.status === 'failed'
+                                              ? 'exploited'
+                                              : tc.status === 'inconclusive'
+                                                ? 'blocked'
+                                                : tc.status}
                                           </span>
                                         </td>
                                         <td className="muted tiny">{tc.hypothesis}</td>

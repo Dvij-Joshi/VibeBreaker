@@ -149,8 +149,11 @@
   .outcome-bar-fill { height: 100%; border-radius: 999px; }
   .outcome-bar-fill.is-pass { background: var(--safe); }
   .outcome-bar-fill.is-fail { background: var(--danger); }
-  .outcome-bar-fill.is-err { background: var(--sun); }
+  .outcome-bar-fill.is-inconclusive { background: var(--sun); }
+  .outcome-bar-fill.is-err { background: var(--warn); }
   .outcome-bar-fill.is-skip { background: var(--dust); }
+  .dot-inconclusive { background: var(--sun); }
+  .ring-inconclusive { stroke: var(--sun); }
   .test-mix-strip {
     margin-top: auto;
     display: flex;

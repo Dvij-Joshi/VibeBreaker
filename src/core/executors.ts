@@ -161,6 +161,74 @@ function collectUrlCredentialLeaks(
   }
 }
 
+function diagnoseInconclusiveSecurityResult(opts: {
+  method: string;
+  rawPath: string;
+  isStateChanging: boolean;
+  unauthStatus: number;
+  probes: Array<Record<string, unknown>>;
+}): string | undefined {
+  const { method, rawPath, isStateChanging, unauthStatus, probes } = opts;
+  if (probes.length === 0) return undefined;
+
+  const probeStatuses = (p: Record<string, unknown>): number[] => {
+    if (Array.isArray(p.statuses)) return p.statuses.filter((n): n is number => typeof n === 'number');
+    return typeof p.status === 'number' ? [p.status] : [];
+  };
+
+  if (
+    unauthStatus === 404 &&
+    probes.every((p) => {
+      const sts = probeStatuses(p);
+      return sts.length > 0 && sts.every((s) => s === 404);
+    })
+  ) {
+    return `Every probe (${probes.length}) returned HTTP 404 Not Found on ${method} ${rawPath} — endpoint or HTTP method could not be reached`;
+  }
+
+  const blocked402 = probes.filter((p) => probeStatuses(p).includes(402)).map((p) => String(p.probe));
+  if (blocked402.length > 0) {
+    return `Target returned HTTP 402 (credits exhausted or paywall) on ${blocked402.slice(0, 4).join(', ')} for ${method} ${rawPath} — checks could not reach handler`;
+  }
+
+  const isAiPath = /\b(?:ai|llm|chat|copilot|complete|generat|summariz)\b/i.test(rawPath);
+  const blocked429 = probes.filter((p) => probeStatuses(p).includes(429)).map((p) => String(p.probe));
+  if (blocked429.length >= 2 || (blocked429.length >= 1 && isAiPath)) {
+    return `Target returned HTTP 429 rate limiting on ${blocked429.slice(0, 4).join(', ')} for ${method} ${rawPath} — checks could not complete`;
+  }
+
+  const ai2xxProbes = probes.filter(
+    (p) =>
+      /^ai_(?:prompt_injection|html_)/i.test(String(p.probe ?? '')) &&
+      typeof p.status === 'number' &&
+      p.status >= 200 &&
+      p.status < 300
+  );
+  if (
+    ai2xxProbes.length > 0 &&
+    ai2xxProbes.every((p) => /"(?:reply|summary|content|answer|text)"\s*:\s*""/i.test(String(p.bodyPreview ?? '')))
+  ) {
+    return `AI endpoint returned empty output ("") on all ${ai2xxProbes.length} probe(s) for ${method} ${rawPath} — prompt injection and HTML XSS could not be verified`;
+  }
+
+  if (isStateChanging) {
+    const baselineProbes = probes.filter((p) =>
+      /^(?:jwt_alg_none_forge|role_escalation_probe|auth_race_burst)$/i.test(String(p.probe ?? ''))
+    );
+    if (
+      baselineProbes.length >= 2 &&
+      baselineProbes.every((p) => {
+        const sts = probeStatuses(p);
+        return sts.length > 0 && sts.every((s) => s === 400);
+      })
+    ) {
+      return `Baseline request payloads were rejected with HTTP 400 before auth or handler logic could execute on ${method} ${rawPath}`;
+    }
+  }
+
+  return undefined;
+}
+
 export class ApiExecutor implements Executor {
   readonly name = 'API Executor';
   private readonly completedRaceTargets = new Set<string>();
@@ -326,22 +394,39 @@ export class ApiExecutor implements Executor {
     const rateLimited = s429 > 0;
 
     let ok: boolean;
+    let inconclusiveReason: string | undefined;
     let summary: string;
     if (checkRateLimit) {
       const non404Responses = s2xx + s3xx + (s4xx - s404);
+      const all404 = totalRequests > 0 && s404 >= totalRequests;
       const missingRateLimit = totalRequests >= 10 && non404Responses >= 10 && s429 === 0 && s5xx <= 2;
       ok = !missingRateLimit;
-      summary = missingRateLimit
-        ? `No brute-force rate limiting (HTTP 429) enforced on ${method} ${rawPath} under ${rpsAchieved} req/s autocannon burst (${totalRequests} reqs, 0 HTTP 429 responses)`
-        : rateLimited
-          ? `Rate limiting verified on ${method} ${rawPath}: returned HTTP 429 x${s429} under ${rpsAchieved} req/s burst (${totalRequests} reqs)`
-          : `Rate-limit check on ${method} ${rawPath} completed cleanly (${totalRequests} reqs, 4xx=${s4xx}, 5xx=${s5xx})`;
+      if (ok && all404) {
+        inconclusiveReason = `All ${totalRequests} rate-limit probe(s) returned HTTP 404 Not Found on ${method} ${rawPath}`;
+      } else if (ok && !rateLimited && (totalRequests < 10 || non404Responses < 10)) {
+        inconclusiveReason = `Rate-limit check reached only ${non404Responses}/${totalRequests} non-404 responses on ${method} ${rawPath}`;
+      } else if (ok && !rateLimited && s5xx > 2) {
+        inconclusiveReason = `Rate-limit check saw ${s5xx} HTTP 5xx error(s) without HTTP 429 verification on ${method} ${rawPath}`;
+      }
+      summary = inconclusiveReason
+        ? inconclusiveReason
+        : missingRateLimit
+          ? `No brute-force rate limiting (HTTP 429) enforced on ${method} ${rawPath} under ${rpsAchieved} req/s autocannon burst (${totalRequests} reqs, 0 HTTP 429 responses)`
+          : rateLimited
+            ? `Rate limiting verified on ${method} ${rawPath}: returned HTTP 429 x${s429} under ${rpsAchieved} req/s burst (${totalRequests} reqs)`
+            : `Rate-limit check on ${method} ${rawPath} completed cleanly (${totalRequests} reqs, 4xx=${s4xx}, 5xx=${s5xx})`;
     } else {
+      const all404 = totalRequests > 0 && s404 >= totalRequests;
       const errRatio = totalRequests > 0 ? errorCount / totalRequests : 1;
       ok = totalRequests > 0 && errRatio <= 0.05;
-      summary = ok
-        ? `autocannon sustained ${rpsAchieved} req/s (${totalRequests} reqs, p50=${p50Ms}ms, p95=${p95Ms}ms, p99=${p99Ms}ms, ${throughputKBps} KB/s, errors=${errorCount})`
-        : `autocannon degraded under load: ${errorCount}/${totalRequests} failures (${(errRatio * 100).toFixed(1)}%), p95=${p95Ms}ms, p99=${p99Ms}ms`;
+      if (ok && all404) {
+        inconclusiveReason = `All ${totalRequests} load probe(s) returned HTTP 404 Not Found on ${method} ${rawPath}`;
+      }
+      summary = inconclusiveReason
+        ? inconclusiveReason
+        : ok
+          ? `autocannon sustained ${rpsAchieved} req/s (${totalRequests} reqs, p50=${p50Ms}ms, p95=${p95Ms}ms, p99=${p99Ms}ms, ${throughputKBps} KB/s, errors=${errorCount})`
+          : `autocannon degraded under load: ${errorCount}/${totalRequests} failures (${(errRatio * 100).toFixed(1)}%), p95=${p95Ms}ms, p99=${p99Ms}ms`;
     }
 
     const metrics: ExecutionResult['metrics'] = {
@@ -389,6 +474,7 @@ export class ApiExecutor implements Executor {
       executor: this.name,
       type: tc.type,
       ok,
+      ...(inconclusiveReason ? { inconclusiveReason } : {}),
       dedupeKey: checkRateLimit ? `missing-rate-limit:${method}:${rawPath}` : undefined,
       summary,
       statusCode: dominantStatus,
@@ -1282,9 +1368,18 @@ export class ApiExecutor implements Executor {
 
     const latencyMs = Number((performance.now() - started).toFixed(1));
     const ok = observations.length === 0;
+    const inconclusiveReason = ok
+      ? diagnoseInconclusiveSecurityResult({
+          method,
+          rawPath,
+          isStateChanging,
+          unauthStatus: unauth.status,
+          probes: probeRecords,
+        })
+      : undefined;
     const evidenceKey = await ctx.saveArtifact(
       `${tc.id}_sec`,
-      JSON.stringify({ target: tc.target, ok, observations, probes: probeRecords }, null, 2)
+      JSON.stringify({ target: tc.target, ok, ...(inconclusiveReason ? { inconclusiveReason } : {}), observations, probes: probeRecords }, null, 2)
     );
 
     return {
@@ -1293,9 +1388,12 @@ export class ApiExecutor implements Executor {
       executor: this.name,
       type: tc.type,
       ok,
-      summary: ok
-        ? `Passed security probes (${probeRecords.length} checks) on ${tc.target}`
-        : observations.join('; '),
+      ...(inconclusiveReason ? { inconclusiveReason } : {}),
+      summary: inconclusiveReason
+        ? inconclusiveReason
+        : ok
+          ? `Passed security probes (${probeRecords.length} checks) on ${tc.target}`
+          : observations.join('; '),
       statusCode: lastStatus,
       latencyMs,
       requestLog: firstReqLog,

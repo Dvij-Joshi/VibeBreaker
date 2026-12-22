@@ -681,6 +681,9 @@ async function runAuditJob(jobId, payload) {
       return null;
     };
 
+    let browserAuthFailure = '';
+    let browserBlockedReason = '';
+
     const signInBrowserSession = async () => {
       if (authSession?.cookieHeader) {
         const parsedBase = new URL(targetBaseUrl);
@@ -728,13 +731,20 @@ async function runAuditJob(jobId, payload) {
           if ((await idInput.count()) > 0 && (await pwInput.count()) > 0 && (await submit.count()) > 0) {
             await idInput.fill(String(loginCreds.identifier)).catch(() => {});
             await pwInput.fill(String(loginCreds.password)).catch(() => {});
-            await Promise.all([
-              page.waitForResponse((r) => /\/session|\/login|\/auth/i.test(r.url()), { timeout: 3500 }).catch(() => {}),
+            const [loginRes] = await Promise.all([
+              page.waitForResponse((r) => /\/session|\/login|\/auth/i.test(r.url()), { timeout: 3500 }).catch(() => null),
               submit.click(),
             ]);
             await page.waitForTimeout(250);
+            if (loginRes && loginRes.status() >= 400) {
+              browserAuthFailure = `Browser authentication returned HTTP ${loginRes.status()}`;
+              return false;
+            }
             return true;
           }
+        }
+        if (!authSession?.cookieHeader && !browserAuthFailure) {
+          browserAuthFailure = 'Browser login form not found for supplied credentials';
         }
       }
       return false;
@@ -1024,13 +1034,24 @@ async function runAuditJob(jobId, payload) {
           }
           const submitBtn = targetForm.locator('button[type="submit"]').first();
           if ((await submitBtn.count()) > 0 && !/login|session|checkout/i.test(testCase.target)) {
-            await Promise.all([
+            const [aiFormRes] = await Promise.all([
               isAiForm
-                ? page.waitForResponse((r) => /\/api\/.*(?:ai|chat|summariz)/i.test(r.url()), { timeout: 8000 }).catch(() => {})
-                : Promise.resolve(),
+                ? page.waitForResponse((r) => /\/api\/.*(?:ai|chat|summariz)/i.test(r.url()), { timeout: 8000 }).catch(() => null)
+                : Promise.resolve(null),
               submitBtn.click(),
-            ]).catch(() => {});
+            ]).catch(() => [null]);
             await page.waitForTimeout(350);
+            if (isAiForm && aiFormRes) {
+              const aiStatus = aiFormRes.status();
+              if (aiStatus >= 400) {
+                browserBlockedReason = `AI form submit returned HTTP ${aiStatus} — UI XSS sink could not be verified`;
+              } else {
+                const aiText = await aiFormRes.text().catch(() => '');
+                if (/"(?:reply|summary|content|answer|text)"\s*:\s*""/i.test(aiText)) {
+                  browserBlockedReason = 'AI endpoint returned empty output ("") — UI XSS sink could not be verified';
+                }
+              }
+            }
           }
           const afterInjected = await page.locator(canarySelector).count();
           injected = Math.max(0, afterInjected - beforeInjected);
@@ -1111,16 +1132,43 @@ async function runAuditJob(jobId, payload) {
     const cookiesAfter = await context.cookies();
     const storageAfter = await page.evaluate(() => ({ ...localStorage }));
 
+    const aiNetworkHits = /ai|chat|copilot|summariz/i.test(`${testCase.target} ${testCase.hypothesis}`)
+      ? networkLog.filter((n) => /\/api\/.*(?:ai|chat|summariz)/i.test(n.url))
+      : [];
+    const blockedAiNet =
+      aiNetworkHits.length > 0 && aiNetworkHits.every((n) => n.status === 402 || n.status === 429 || n.status === 401)
+        ? `AI browser request(s) returned HTTP ${aiNetworkHits[0].status} — response rendering could not be verified`
+        : '';
+    const mainStatus = mainRes?.status() ?? 200;
+    const authNeededForCase =
+      (testCase.type === 'browser_internals' && /role|admin|cookie/i.test(`${testCase.target} ${testCase.hypothesis}`)) ||
+      /admin|settings|billing|dashboard|ai|chat/i.test(`${testCase.target} ${targetUrl}`);
+    const inconclusiveReason =
+      findings.length === 0
+        ? browserBlockedReason ||
+          blockedAiNet ||
+          (authNeededForCase && browserAuthFailure ? browserAuthFailure : '') ||
+          (mainStatus >= 400 ? `Target page returned HTTP ${mainStatus}` : '')
+        : '';
+
     job.ok = findings.length === 0;
-    job.phase = job.ok ? 'passed' : 'failed';
-    job.statusCode = mainRes?.status() ?? 200;
-    job.step = job.ok
-      ? notes.join('; ') || `Browser verified ${testCase.target}`
-      : findings.join('; ');
-    pushLog(job.ok ? 'info' : 'error', job.ok ? 'Browser check passed' : 'Browser check failed', job.step);
+    job.inconclusiveReason = inconclusiveReason || undefined;
+    job.phase = !job.ok ? 'failed' : inconclusiveReason ? 'inconclusive' : 'passed';
+    job.statusCode = mainStatus;
+    job.step = !job.ok
+      ? findings.join('; ')
+      : inconclusiveReason
+        ? `Inconclusive: ${inconclusiveReason}`
+        : notes.join('; ') || `Browser verified ${testCase.target}`;
+    pushLog(
+      !job.ok ? 'error' : inconclusiveReason ? 'warn' : 'info',
+      !job.ok ? 'Browser check failed' : inconclusiveReason ? 'Browser check inconclusive' : 'Browser check passed',
+      job.step
+    );
     job.evidence = {
       targetUrl,
       statusCode: job.statusCode,
+      ...(inconclusiveReason ? { inconclusiveReason } : {}),
       cookies: cookiesAfter.map((c) => ({ name: c.name, httpOnly: c.httpOnly, sameSite: c.sameSite })),
       localStorageKeys: Object.keys(storageAfter),
       consoleErrors,
@@ -1805,6 +1853,7 @@ http.createServer(async (req, res) => {
       jobId: job.jobId,
       phase: job.phase,
       ok: job.ok,
+      ...(job.inconclusiveReason ? { inconclusiveReason: job.inconclusiveReason } : {}),
       step: job.step,
       statusCode: job.statusCode,
       frame: job.frame,

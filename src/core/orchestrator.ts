@@ -271,14 +271,25 @@ export class RunOrchestrator {
 
       try {
         const res = await executor.execute(tc, ctx);
-        tc.status = res.skippedReason ? 'skipped' : res.ok ? 'passed' : 'failed';
+        tc.status = res.skippedReason
+          ? 'skipped'
+          : res.inconclusiveReason
+            ? 'inconclusive'
+            : res.ok
+              ? 'passed'
+              : 'failed';
         emit({
           plane: 'muscle',
           actor: executor.name,
           kind: 'executor_result',
           testCaseId: tc.id,
           message: `${tc.id} [${tc.status.toUpperCase()}]: ${res.summary}`,
-          data: { ok: res.ok, skippedReason: res.skippedReason, metrics: res.metrics },
+          data: {
+            ok: res.ok,
+            skippedReason: res.skippedReason,
+            inconclusiveReason: res.inconclusiveReason,
+            metrics: res.metrics,
+          },
         });
         return res;
       } catch (err) {
@@ -451,14 +462,15 @@ export class RunOrchestrator {
 
       const summarizeLane = (actor: string, label: string, laneResults: ExecutionResult[]) => {
         if (laneResults.length === 0 || killSwitch.isKilled()) return;
-        const passed = laneResults.filter((r) => r.ok && !r.skippedReason).length;
+        const passed = laneResults.filter((r) => r.ok && !r.skippedReason && !r.inconclusiveReason).length;
+        const inconclusive = laneResults.filter((r) => Boolean(r.inconclusiveReason) && !r.skippedReason).length;
         const flagged = laneResults.filter((r) => !r.ok && !r.skippedReason).length;
         const skipped = laneResults.filter((r) => Boolean(r.skippedReason)).length;
         emit({
           plane: 'muscle',
           actor,
           kind: 'agent_done',
-          message: `${label} completed ${laneResults.length} check(s) (${passed} safe · ${flagged} flagged · ${skipped} skipped).`,
+          message: `${label} completed ${laneResults.length} check(s) (${passed} verified safe · ${flagged} flagged${inconclusive ? ` · ${inconclusive} inconclusive` : ''} · ${skipped} skipped).`,
         });
       };
 

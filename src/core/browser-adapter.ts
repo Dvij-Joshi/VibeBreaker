@@ -290,6 +290,7 @@ export function createDockerBrowserAdapter(
         let finalState: {
           phase: string;
           ok?: boolean;
+          inconclusiveReason?: string;
           step?: string;
           statusCode?: number;
           frame?: string | null;
@@ -453,8 +454,12 @@ export function createDockerBrowserAdapter(
         const evKey = await ctx.saveArtifact(`${tc.id}_browser_ev`, redactString(rawEvidence), 'json');
         evidenceKeys.push(evKey);
 
-        const ok = finalState.phase === 'passed' && finalState.ok !== false;
-        const summary = finalState.step ?? (ok ? 'Browser check passed' : 'Browser check failed');
+        const isInconclusive = finalState.phase === 'inconclusive' || Boolean(finalState.inconclusiveReason);
+        const ok = (finalState.phase === 'passed' || isInconclusive) && finalState.ok !== false;
+        const inconclusiveReason = isInconclusive
+          ? finalState.inconclusiveReason ?? finalState.step ?? 'Browser check blocked before verification'
+          : undefined;
+        const summary = finalState.step ?? inconclusiveReason ?? (ok ? 'Browser check passed' : 'Browser check failed');
 
         return {
           testCaseId: tc.id,
@@ -462,6 +467,7 @@ export function createDockerBrowserAdapter(
           executor: this.name,
           type: tc.type,
           ok,
+          ...(inconclusiveReason ? { inconclusiveReason } : {}),
           summary,
           statusCode: finalState.statusCode,
           latencyMs: Number((performance.now() - started).toFixed(1)),

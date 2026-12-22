@@ -215,6 +215,7 @@ export type TestCaseStatus =
   | 'running'
   | 'passed'
   | 'failed'
+  | 'inconclusive'
   | 'error'
   | 'skipped'
   | 'aborted';
@@ -347,8 +348,9 @@ export interface ExecutionResult {
   executor: string;
   type: TestCaseType;
   dedupeKey?: string;
-  ok: boolean; // true = safe behavior confirmed; false = deviation/vulnerability/failure
+  ok: boolean; // true = safe behavior confirmed (unless inconclusiveReason is set); false = deviation/vulnerability/failure
   skippedReason?: string;
+  inconclusiveReason?: string;
   summary: string;
   statusCode?: number;
   latencyMs: number;
@@ -594,6 +596,7 @@ export interface FinalReport {
     totalTestCases: number;
     executed: number;
     skipped: number;
+    inconclusive?: number;
     totalFindings: number;
     bySeverity: Record<FindingSeverity, number>;
     manifestContradictions: number;

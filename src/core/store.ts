@@ -272,7 +272,7 @@ export class DataStore {
       safeReport.executiveSummary,
       ``,
       `## Statistics`,
-      `- Test Cases Planned: ${outcomes.totalCount} (Passed Safe: ${outcomes.passedCount}, Exploits Found: ${outcomes.exploits.length}, Agent Errors / Skipped: ${outcomes.agentIssues.length})`,
+      `- Test Cases Planned: ${outcomes.totalCount} (Verified Safe: ${outcomes.passedCount}, Exploits Found: ${outcomes.exploits.length}, Inconclusive / Blocked: ${outcomes.inconclusive.length}, Agent Errors / Skipped: ${outcomes.agentIssues.length})`,
       `- Total Findings: ${safeReport.stats.totalFindings} (Critical: ${safeReport.stats.bySeverity.critical}, High: ${safeReport.stats.bySeverity.high}, Medium: ${safeReport.stats.bySeverity.medium}, Low: ${safeReport.stats.bySeverity.low}, Info: ${safeReport.stats.bySeverity.info})`,
       `- Manifest Contradictions: ${safeReport.stats.manifestContradictions}`,
       ``,
@@ -282,6 +282,14 @@ export class DataStore {
         ? [`None — all planned checks executed cleanly without agent or runner errors.`]
         : outcomes.agentIssues.map(
             (row) => `- \`${row.id}\` (${row.status} · ${row.executor}) — \`${row.target}\`: ${row.reason}`
+          )),
+      ``,
+      `## Blocked / Inconclusive Checks (${outcomes.inconclusive.length})`,
+      `> Checks where probes were blocked before reaching handler logic (HTTP 402/429/404, failed browser login, schema 400 rejection, or empty LLM output). Excluded from Verified Safe checks.`,
+      ...(outcomes.inconclusive.length === 0
+        ? [`None — every executed check genuinely exercised its target handler.`]
+        : outcomes.inconclusive.map(
+            (row) => `- \`${row.id}\` (${row.executor}) — \`${row.target}\`: ${row.reason}`
           )),
       ``,
       `## Target App Exploits Triggered (${outcomes.exploits.length})`,

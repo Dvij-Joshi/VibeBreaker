@@ -54,7 +54,7 @@ interface Props {
 
 type LayerFilter = 'all' | FindingDomain;
 type ReportSubView = 'inspector' | 'exploits' | 'agent_health' | 'token_usage';
-type OutcomeKey = 'passed' | 'failed' | 'errors' | 'skipped';
+type OutcomeKey = 'passed' | 'failed' | 'inconclusive' | 'errors' | 'skipped';
 
 const TEST_MIX_SPEC: Record<TestCase['type'], { label: string; layer: FindingDomain }> = {
   api_security: { label: 'API', layer: 'backend' },
@@ -316,8 +316,9 @@ export function ReportsView({
     return counts;
   }, [allAppFindings]);
 
-  const { passedCount, agentErrors, skippedCases } = useMemo(() => {
+  const { passedCount, inconclusiveCases, agentErrors, skippedCases } = useMemo(() => {
     let passed = 0;
+    const inconclusive: Array<{ tc: TestCase; result?: ExecutionResult }> = [];
     const errors: Array<{ tc: TestCase; result?: ExecutionResult }> = [];
     const skipped: Array<{ tc: TestCase; result?: ExecutionResult }> = [];
 
@@ -327,11 +328,13 @@ export function ReportsView({
         skipped.push({ tc, result: res });
       } else if (isAgentOrRunnerFailure(tc, res)) {
         errors.push({ tc, result: res });
+      } else if (tc.status === 'inconclusive' || (Boolean(res?.ok) && Boolean(res?.inconclusiveReason))) {
+        inconclusive.push({ tc, result: res });
       } else if (res?.ok || tc.status === 'passed') {
         passed += 1;
       }
     }
-    return { passedCount: passed, agentErrors: errors, skippedCases: skipped };
+    return { passedCount: passed, inconclusiveCases: inconclusive, agentErrors: errors, skippedCases: skipped };
   }, [reportRun, resultByTcId]);
 
   const filteredFindings = useMemo(() => {
@@ -366,7 +369,8 @@ export function ReportsView({
       const skipped = tc.status === 'skipped' || Boolean(res?.skippedReason);
       if (skipped) continue;
       const errored = isAgentOrRunnerFailure(tc, res);
-      const safe = !errored && (Boolean(res?.ok) || tc.status === 'passed');
+      const isInconclusive = tc.status === 'inconclusive' || (Boolean(res?.ok) && Boolean(res?.inconclusiveReason));
+      const safe = !errored && !isInconclusive && (Boolean(res?.ok) || tc.status === 'passed');
       const existing = map.get(spec.label);
       if (existing) {
         existing.total += 1;
@@ -387,26 +391,30 @@ export function ReportsView({
   const executedCases =
     report?.stats.executed ??
     (reportRun?.results.filter((r) => !r.skippedReason).length ?? 0);
-  const exploitCasesCount = Math.max(0, executedCases - passedCount - agentErrors.length);
+  const exploitCasesCount = Math.max(
+    0,
+    executedCases - passedCount - inconclusiveCases.length - agentErrors.length
+  );
 
   // Outcome ring geometry (SVG stroke-dasharray on r=30 -> circumference ~ 188.5)
   const radius = 30;
   const circumference = 2 * Math.PI * radius;
   const rawOutcomeTotal =
-    passedCount + exploitCasesCount + agentErrors.length + skippedCases.length;
+    passedCount + exploitCasesCount + inconclusiveCases.length + agentErrors.length + skippedCases.length;
   const ringTotal = Math.max(1, rawOutcomeTotal);
   const segPassed = (passedCount / ringTotal) * circumference;
   const segExploited = (exploitCasesCount / ringTotal) * circumference;
+  const segInconclusive = (inconclusiveCases.length / ringTotal) * circumference;
   const segAgentErr = (agentErrors.length / ringTotal) * circumference;
-  const segSkipped = Math.max(0, circumference - segPassed - segExploited - segAgentErr);
+  const segSkipped = Math.max(0, circumference - segPassed - segExploited - segInconclusive - segAgentErr);
   const passRatePct = rawOutcomeTotal > 0 ? Math.round((passedCount / rawOutcomeTotal) * 100) : null;
   const runDurationLabel = formatRunDuration(reportRun?.startedAt, reportRun?.endedAt, reportRun?.status);
 
   const outcomeEntries = [
     {
       key: 'passed' as const,
-      label: 'Passed safe checks',
-      hoverSub: 'safe',
+      label: 'Verified safe checks',
+      hoverSub: 'verified safe',
       count: passedCount,
       pct: rawOutcomeTotal > 0 ? Math.round((passedCount / rawOutcomeTotal) * 100) : 0,
       segLen: segPassed,
@@ -439,6 +447,24 @@ export function ReportsView({
         setSubView('inspector');
       },
     },
+    ...(inconclusiveCases.length > 0
+      ? [
+          {
+            key: 'inconclusive' as const,
+            label: 'Blocked / inconclusive',
+            hoverSub: 'blocked',
+            count: inconclusiveCases.length,
+            pct: rawOutcomeTotal > 0 ? Math.round((inconclusiveCases.length / rawOutcomeTotal) * 100) : 0,
+            segLen: segInconclusive,
+            segOffset: -(segPassed + segExploited),
+            ringClass: 'ring-inconclusive',
+            dotClass: 'dot-inconclusive',
+            fillClass: 'is-inconclusive',
+            title: 'Inspect checks blocked from verifying behavior',
+            onClick: () => setSubView('agent_health'),
+          },
+        ]
+      : []),
     ...(agentErrors.length > 0
       ? [
           {
@@ -448,7 +474,7 @@ export function ReportsView({
             count: agentErrors.length,
             pct: rawOutcomeTotal > 0 ? Math.round((agentErrors.length / rawOutcomeTotal) * 100) : 0,
             segLen: segAgentErr,
-            segOffset: -(segPassed + segExploited),
+            segOffset: -(segPassed + segExploited + segInconclusive),
             ringClass: 'ring-err',
             dotClass: 'dot-err',
             fillClass: 'is-err',
@@ -466,7 +492,7 @@ export function ReportsView({
             count: skippedCases.length,
             pct: rawOutcomeTotal > 0 ? Math.round((skippedCases.length / rawOutcomeTotal) * 100) : 0,
             segLen: segSkipped,
-            segOffset: -(segPassed + segExploited + segAgentErr),
+            segOffset: -(segPassed + segExploited + segInconclusive + segAgentErr),
             ringClass: 'ring-skip',
             dotClass: 'dot-skip',
             fillClass: 'is-skip',
@@ -614,6 +640,16 @@ export function ReportsView({
             <div className="stat-cell">
               <div className="stat-top">
                 <span className="stat-label">Checks executed</span>
+                {inconclusiveCases.length > 0 && (
+                  <button
+                    type="button"
+                    className="pill pill-warn"
+                    title="View blocked / inconclusive checks"
+                    onClick={() => setSubView('agent_health')}
+                  >
+                    {inconclusiveCases.length.toLocaleString()} blocked
+                  </button>
+                )}
               </div>
               <div className="stat-num">
                 <AnimatedNumber value={executedCases} />
@@ -1038,8 +1074,8 @@ export function ReportsView({
                 { id: 'exploits' as const, label: 'All Exploits', countLabel: allAppFindings.length.toLocaleString() },
                 {
                   id: 'agent_health' as const,
-                  label: 'Runner Health',
-                  countLabel: (agentErrors.length + skippedCases.length).toLocaleString(),
+                  label: 'Coverage & Health',
+                  countLabel: (agentErrors.length + inconclusiveCases.length + skippedCases.length).toLocaleString(),
                 },
                 {
                   id: 'token_usage' as const,
@@ -1340,6 +1376,37 @@ export function ReportsView({
                             <span className="pill pill-warn">{result?.executor ?? tc.type}</span>
                           </div>
                           <p className="tiny">{result?.summary ?? tc.hypothesis}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="panel">
+                  <div className="panel-head">
+                    <div className="row gap-xs">
+                      <ZapIcon size={15} />
+                      <span>Blocked / Inconclusive Checks</span>
+                    </div>
+                    <span className={`pill ${inconclusiveCases.length > 0 ? 'pill-warn' : 'pill-ok'}`}>
+                      {inconclusiveCases.length.toLocaleString()} blocked
+                    </span>
+                  </div>
+                  <p className="muted tiny mb-sm">
+                    Checks that ran but could not reach handler logic (HTTP 402 paywall/credits, 404 route/method mismatch,
+                    429 rate limiting, failed browser login, or empty AI replies). These are excluded from Verified safe checks.
+                  </p>
+                  {inconclusiveCases.length === 0 ? (
+                    <div className="empty-inline">Every executed check genuinely exercised its target handler.</div>
+                  ) : (
+                    <div className="health-list">
+                      {inconclusiveCases.map(({ tc, result }) => (
+                        <div key={tc.id} className="health-row health-err">
+                          <div className="row between">
+                            <strong className="mono tiny">{tc.id} · {tc.target}</strong>
+                            <span className="pill pill-warn">{result?.executor ?? tc.type}</span>
+                          </div>
+                          <p className="tiny">{result?.inconclusiveReason ?? result?.summary ?? tc.hypothesis}</p>
                         </div>
                       ))}
                     </div>

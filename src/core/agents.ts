@@ -2948,17 +2948,19 @@ export async function compileFinalReport(
   ) : {};
   const executed = run.results.filter((r) => !r.skippedReason).length;
   const skipped = run.results.filter((r) => Boolean(r.skippedReason)).length;
+  const inconclusive = run.results.filter((r) => !r.skippedReason && Boolean(r.inconclusiveReason)).length;
 
   const report: FinalReport = {
     runId: run.id,
     targetUrl: run.targetUrl,
     generatedAt: new Date().toISOString(),
     executiveSummary:
-      `${run.dryRun ? 'Dry run' : 'Audit'} of ${run.targetUrl}. Executed ${executed} of ${run.testCases.length} planned cases.${skipped ? ` Skipped ${skipped} case(s) prior to execution without unverified pass/fail claims.` : ''} Recorded ${rankedFindings.length} test findings and ${manifestContradictions.length} manifest contradictions (${consolidatedAll.length} total).${run.simulationReport && !run.simulationReport.error ? ` Population simulation (${run.simulationReport.targetUsers} VUs across ${run.simulationReport.personas.length} personas): ${run.simulationReport.totalRequests} reqs, ${run.simulationReport.failRatePct}% fail, p95 ${run.simulationReport.p95Ms}ms.` : ''}`,
+      `${run.dryRun ? 'Dry run' : 'Audit'} of ${run.targetUrl}. Executed ${executed} of ${run.testCases.length} planned cases.${skipped ? ` Skipped ${skipped} case(s) prior to execution without unverified pass/fail claims.` : ''}${inconclusive ? ` ${inconclusive} case(s) were blocked/inconclusive (excluded from verified safe checks).` : ''} Recorded ${rankedFindings.length} test findings and ${manifestContradictions.length} manifest contradictions (${consolidatedAll.length} total).${run.simulationReport && !run.simulationReport.error ? ` Population simulation (${run.simulationReport.targetUsers} VUs across ${run.simulationReport.personas.length} personas): ${run.simulationReport.totalRequests} reqs, ${run.simulationReport.failRatePct}% fail, p95 ${run.simulationReport.p95Ms}ms.` : ''}`,
     stats: {
       totalTestCases: run.testCases.length,
       executed,
       skipped,
+      inconclusive,
       totalFindings: consolidatedAll.length,
       bySeverity,
       manifestContradictions: manifestContradictions.length,

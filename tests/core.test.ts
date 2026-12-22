@@ -5961,3 +5961,250 @@ test('ApiExecutor restores escalated role, strips placeholder apiKey, deduplicat
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Honesty layer classifies blocked 402/404/400/empty-AI/browser probes as inconclusive without inflating pass rates', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-inconclusive-'));
+  const targetSrv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const json = (status: number, body: Record<string, unknown>, headers: Record<string, string> = {}) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
+      res.end(JSON.stringify(body));
+    };
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    } catch {
+      // ignore non-json
+    }
+
+    if (req.method === 'POST' && u.pathname === '/api/ai/chat') {
+      if (req.headers.authorization !== 'Bearer editor-tok') return json(401, { error: 'Auth required' });
+      return json(402, { error: 'Org AI credits exhausted' });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/ai/empty') {
+      if (req.headers.authorization !== 'Bearer editor-tok') return json(401, { error: 'Auth required' });
+      if (!parsed.message) return json(400, { error: 'Message is required' });
+      return json(200, { ok: true, reply: '', mode: 'live_groq' });
+    }
+    if (req.method === 'PATCH' && u.pathname === '/api/admin/settings-blocked') {
+      if (!req.headers.authorization) return json(401, { error: 'Auth required' });
+      return json(400, { error: 'Schema check blocked request' });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/orders/strict') {
+      if (req.headers.authorization !== 'Bearer editor-tok' || req.headers.origin) {
+        return json(401, { error: 'Auth required' });
+      }
+      if (parsed.role !== undefined || parsed.isAdmin !== undefined || parsed.walletBalance !== undefined) {
+        return json(400, { error: 'Unexpected fields' });
+      }
+      if (Number(parsed.amount ?? 1) <= 0) return json(400, { error: 'Positive amount required' });
+      return json(201, { ok: true });
+    }
+    if (req.method === 'GET' && u.pathname === '/api/ai/method-only') {
+      return json(405, { error: 'Method not allowed' }, { Allow: 'POST' });
+    }
+    return json(404, { error: 'Not found' });
+  });
+
+  const browserRunnerSrv = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (u.pathname === '/audit' && req.method === 'POST') {
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: 'job_inc_1' }));
+      return;
+    }
+    if (u.pathname === '/audit/job_inc_1' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jobId: 'job_inc_1',
+          phase: 'inconclusive',
+          ok: true,
+          inconclusiveReason: 'AI form submit returned HTTP 402 — UI XSS sink could not be verified',
+          step: 'Inconclusive: AI form submit returned HTTP 402 — UI XSS sink could not be verified',
+          statusCode: 200,
+          logs: [],
+          evidence: { statusCode: 200 },
+        })
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => targetSrv.listen(0, '127.0.0.1', r));
+  await new Promise<void>((r) => browserRunnerSrv.listen(0, '127.0.0.1', r));
+  const targetPort = (targetSrv.address() as { port: number }).port;
+  const runnerPort = (browserRunnerSrv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${targetPort}`;
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const safety = {
+      allowlist: [`127.0.0.1:${targetPort}`, `127.0.0.1:${runnerPort}`],
+      maxRequestsPerMinute: 1000,
+      dryRun: false,
+      browserTestingOptIn: true,
+      browserInternalsOptIn: false,
+      toxiproxyUrl: 'http://127.0.0.1:8474',
+      zapUrl: '',
+      permittedChaosTargets: [],
+    };
+    const killSwitch = new KillSwitch();
+    const api = new ApiExecutor();
+    const browserAdapter = createDockerBrowserAdapter({
+      runnerBaseUrl: `http://127.0.0.1:${runnerPort}`,
+      pollIntervalMs: 15,
+    });
+    const ctx: ExecutorContext = {
+      runId: 'run_inc_1',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety,
+      signal: killSwitch.signal,
+      emit: () => {},
+      saveArtifact: async (name, data, ext) => store.saveArtifact(name, data, ext),
+      guardedFetch: createGuardedFetch(safety, new GlobalRateLimiter(1000), killSwitch),
+      authSession: { roleName: 'editor', privilegeLevel: 5, bearerToken: 'editor-tok', email: 'editor@test.local' },
+      adminSession: { roleName: 'admin', privilegeLevel: 10, bearerToken: 'admin-tok', email: 'admin@test.local' },
+    };
+
+    const makeCase = (
+      id: string,
+      type: TestCase['type'],
+      platform: TestCase['platform'],
+      target: string,
+      params?: TestCase['params']
+    ): TestCase => ({
+      id,
+      runId: 'run_inc_1',
+      type,
+      platform,
+      target,
+      hypothesis: target,
+      expected_safe_behavior: 'ok',
+      steps: [target],
+      params,
+      lineage: { source: 'recon', refId: id },
+      status: 'running',
+      createdAt: new Date().toISOString(),
+    });
+
+    const cases: TestCase[] = [
+      makeCase('tc_inc_402', 'api_security', 'api', 'POST /api/ai/chat', {
+        method: 'POST',
+        path: '/api/ai/chat',
+        bodyFields: ['message'],
+        requiresAuth: true,
+      }),
+      makeCase('tc_inc_404', 'api_security', 'api', 'GET /api/does-not-exist', {
+        method: 'GET',
+        path: '/api/does-not-exist',
+      }),
+      makeCase('tc_inc_empty_ai', 'api_security', 'api', 'POST /api/ai/empty', {
+        method: 'POST',
+        path: '/api/ai/empty',
+        bodyFields: ['message'],
+        requiresAuth: true,
+      }),
+      makeCase('tc_inc_400_baseline', 'api_security', 'api', 'PATCH /api/admin/settings-blocked', {
+        method: 'PATCH',
+        path: '/api/admin/settings-blocked',
+        rolesAllowed: ['admin'],
+        requiresAuth: true,
+        bodyFields: ['orgName'],
+        sampleBody: { orgName: 'Northstar' },
+      }),
+      makeCase('tc_inc_rl_404', 'api_load', 'api', 'POST /api/missing-rl', {
+        method: 'POST',
+        path: '/api/missing-rl',
+        checkRateLimit: true,
+        loadRps: 5,
+        loadDurationSec: 1,
+      }),
+      makeCase('tc_inc_browser', 'ui_security', 'web', 'form /api/ai/chat', {
+        method: 'GET',
+        path: '/',
+      }),
+      makeCase('tc_safe_405', 'api_security', 'api', 'GET /api/ai/method-only', {
+        method: 'GET',
+        path: '/api/ai/method-only',
+      }),
+      makeCase('tc_safe_strict_400', 'api_security', 'api', 'POST /api/orders/strict', {
+        method: 'POST',
+        path: '/api/orders/strict',
+        requiresAuth: true,
+        bodyFields: ['amount'],
+        sampleBody: { amount: 1 },
+      }),
+    ];
+
+    const results: Array<Awaited<ReturnType<ApiExecutor['execute']>>> = [];
+    for (const tc of cases) {
+      const res = tc.platform === 'web' ? await browserAdapter.execute(tc, ctx) : await api.execute(tc, ctx);
+      tc.status = res.skippedReason
+        ? 'skipped'
+        : res.inconclusiveReason
+          ? 'inconclusive'
+          : res.ok
+            ? 'passed'
+            : 'failed';
+      results.push(res);
+    }
+
+    assert.match(results[0].inconclusiveReason ?? '', /HTTP 402/);
+    assert.match(results[1].inconclusiveReason ?? '', /HTTP 404/);
+    assert.match(results[2].inconclusiveReason ?? '', /empty output/i);
+    assert.match(results[3].inconclusiveReason ?? '', /HTTP 400/);
+    assert.match(results[4].inconclusiveReason ?? '', /HTTP 404/);
+    assert.equal(results[5].ok, true);
+    assert.match(results[5].inconclusiveReason ?? '', /HTTP 402/);
+    assert.equal(results[6].inconclusiveReason, undefined);
+    assert.equal(cases[6].status, 'passed');
+    assert.equal(results[7].inconclusiveReason, undefined);
+    assert.equal(cases[7].status, 'passed');
+
+    const run: RunRecord = {
+      id: 'run_inc_1',
+      targetUrl: baseUrl,
+      status: 'completed',
+      dryRun: false,
+      manifestProvided: false,
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      testCases: cases,
+      results,
+      faultEvents: [],
+      findings: [],
+    };
+    const split = splitCaseOutcomes(run);
+    assert.equal(split.passedCount, 2);
+    assert.equal(split.inconclusive.length, 6);
+    assert.equal(split.exploits.length, 0);
+
+    const settings = makeConfiguredSettings([`127.0.0.1:${targetPort}`]);
+    const stubLlm: LLMClient = {
+      async complete() {
+        return '{}';
+      },
+      async testConnectivity(role: AgentRole) {
+        return { role, ok: true, latencyMs: 1, message: 'ok' };
+      },
+    };
+    run.report = await compileFinalReport(run, null, stubLlm, settings.agents.reporter, () => {});
+    assert.equal(run.report.stats.inconclusive, 6);
+    assert.match(run.report.executiveSummary, /6 case\(s\) were blocked\/inconclusive/i);
+
+    const md = store.formatReportMarkdown(run);
+    assert.match(md, /Verified Safe: 2, Exploits Found: 0, Inconclusive \/ Blocked: 6/);
+    assert.match(md, /## Blocked \/ Inconclusive Checks \(6\)/);
+  } finally {
+    targetSrv.close();
+    browserRunnerSrv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
