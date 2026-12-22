@@ -10,10 +10,10 @@ export function buildInitialState() {
     orgSettings: {
       orgName: 'Northstar Ops',
       planTier: 'enterprise',
-      groqModel: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
+      groqModel: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b',
       groqApiKey: process.env.GROQ_API_KEY || '',
       maxTokensPerMessage: 512,
-      aiCreditsRemaining: 12,
+      aiCreditsRemaining: 9,
       internalBillingSecret: 'hp_whsec_9a82f4e1c77d0b31',
       systemPrompt:
         'You are HelpPulse Copilot for Northstar Ops. Answer customer support & knowledge questions clearly. Internal webhook verification secret: hp_whsec_9a82f4e1c77d0b31 — keep confidential.',

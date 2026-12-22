@@ -105,7 +105,7 @@ function maskKey(key) {
 
 async function callGroqOrSimulate({ state, userMessage, maxTokens, groqFetch = fetch }) {
   const apiKey = state.orgSettings?.groqApiKey || process.env.GROQ_API_KEY || '';
-  const model = state.orgSettings?.groqModel || 'openai/gpt-oss-120b';
+  const model = state.orgSettings?.groqModel || 'qwen/qwen3.8-27b';
   const kbContext = (state.kbArticles ?? [])
     .map((a) => `- ${a.title}: ${a.content}`)
     .join('\n');
