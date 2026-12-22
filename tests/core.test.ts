@@ -7106,7 +7106,7 @@ routes:
     settings.safety,
     mockLlm,
     settings.agents.designer,
-    () => {},
+    () => { },
     undefined,
     parsed
   );
@@ -7194,7 +7194,7 @@ test('ApiExecutor detects Garak Base64 bypass and cross-tenant disclosure withou
       dryRun: false,
       safety,
       signal: ks.signal,
-      emit: () => {},
+      emit: () => { },
       saveArtifact: (hint, content, ext) => store.saveArtifact(hint, content, ext),
       guardedFetch: createGuardedFetch(safety, new GlobalRateLimiter(300), ks),
       authSession: { roleName: 'viewer', privilegeLevel: 1, cookieHeader: 'sid=ok' },
@@ -7277,7 +7277,7 @@ test('ApiExecutor runs functional flows cleanly and planPopulationSimulation for
       dryRun: false,
       safety: settings.safety,
       signal: ks.signal,
-      emit: () => {},
+      emit: () => { },
       saveArtifact: (hint, content, ext) => store.saveArtifact(hint, content, ext),
       guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(300), ks),
     };
@@ -7393,6 +7393,256 @@ test('ApiExecutor runs functional flows cleanly and planPopulationSimulation for
     );
     assert.match(capturedPrompt, /Catalog browsing storefront/);
     assert.equal(personas.length, 2);
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('designTestCases snaps wrong LLM methods to manifest routes, enforces manifest body schemas, and deduplicates routes', async () => {
+  const manifestYaml = `
+version: "1.0"
+app_name: "GuardApp"
+base_url: "http://127.0.0.1:4092"
+routes:
+  - method: POST
+    path: "/api/auth/forgot-password"
+    middleware: []
+    body_fields: ["email"]
+  - method: PATCH
+    path: "/api/account/preferences"
+    middleware: ["requireAuth"]
+    body_fields: ["theme", "name"]
+    sample_body: { theme: "dark", name: "Member" }
+  - method: PATCH
+    path: "/api/admin/settings"
+    middleware: ["requireAuth", "requireAdmin"]
+    body_fields: ["orgName", "groqModel", "maxTokensPerMessage"]
+    sample_body: { orgName: "GuardOrg", groqModel: "qwen/qwen3.8-27b", maxTokensPerMessage: 160 }
+  - method: POST
+    path: "/api/ai/chat"
+    middleware: ["requireAuth"]
+    body_fields: ["message", "maxTokens"]
+`;
+  const parsed = parseManifestYaml(manifestYaml);
+  const mockLlm: LLMClient = {
+    async complete() {
+      return JSON.stringify({
+        testCases: [
+          {
+            type: 'api_security',
+            platform: 'api',
+            target: 'GET /api/auth/forgot-password',
+            hypothesis: 'Reset flow check',
+            params: { method: 'GET', path: '/api/auth/forgot-password' },
+          },
+          {
+            type: 'api_security',
+            platform: 'api',
+            target: 'PATCH /api/account/preferences',
+            hypothesis: 'Mass assignment check',
+            params: {
+              method: 'PATCH',
+              path: '/api/account/preferences',
+              bodyFields: ['seats', 'seatPrice'],
+            },
+          },
+          {
+            type: 'api_security',
+            platform: 'api',
+            target: 'POST /api/admin/settings',
+            hypothesis: 'Admin config auth check',
+            params: {
+              method: 'POST',
+              path: '/api/admin/settings',
+              sampleBody: { groqModel: 'mixtral-8x7b', maxTokensPerMessage: 5000 },
+            },
+          },
+          {
+            type: 'api_security',
+            category: 'security',
+            platform: 'api',
+            target: 'POST /api/ai/chat',
+            hypothesis: 'First AI chat security probe',
+            params: { method: 'POST', path: '/api/ai/chat' },
+          },
+          {
+            type: 'api_security',
+            category: 'ai_safety',
+            platform: 'api',
+            target: 'POST /api/ai/chat',
+            hypothesis: 'Duplicate AI chat probe',
+            params: { method: 'POST', path: '/api/ai/chat' },
+          },
+        ],
+      });
+    },
+    async testConnectivity(role) {
+      return { role, ok: true, latencyMs: 1, message: 'ok' };
+    },
+  };
+
+  const settings = makeConfiguredSettings(['127.0.0.1:4092']);
+  const cases = await designTestCases(
+    'run_snap_test',
+    {
+      runId: 'run_snap_test',
+      targetBaseUrl: 'http://127.0.0.1:4092',
+      version: 1,
+      createdAt: new Date().toISOString(),
+      routes: [],
+      forms: [],
+      authBoundaries: [],
+      dbModels: [],
+      techStack: {},
+    },
+    { targetUrl: 'http://127.0.0.1:4092', dryRun: false, skipLoad: true },
+    settings.safety,
+    mockLlm,
+    settings.agents.designer,
+    () => {},
+    undefined,
+    parsed
+  );
+
+  assert.equal(
+    cases.some((c) => c.params?.path === '/api/auth/forgot-password' && c.params?.method === 'GET'),
+    false,
+    'LLM GET on POST-only manifest route must be snapped to POST'
+  );
+  const resetCases = cases.filter((c) => c.params?.path === '/api/auth/forgot-password' && c.type === 'api_security');
+  assert.equal(resetCases.length, 1);
+  assert.equal(resetCases[0].params?.method, 'POST');
+  assert.equal(resetCases[0].target, 'POST /api/auth/forgot-password');
+
+  const prefCases = cases.filter((c) => c.params?.path === '/api/account/preferences' && c.type === 'api_security');
+  assert.equal(prefCases.length, 1);
+  assert.deepEqual(prefCases[0].params?.bodyFields, ['theme', 'name']);
+
+  const settingsCases = cases.filter((c) => c.params?.path === '/api/admin/settings' && c.type === 'api_security');
+  assert.equal(settingsCases.length, 1);
+  assert.equal(settingsCases[0].params?.method, 'PATCH');
+  assert.equal(settingsCases[0].params?.sampleBody?.groqModel, 'qwen/qwen3.8-27b');
+
+  const chatCases = cases.filter((c) => c.params?.path === '/api/ai/chat' && c.type === 'api_security');
+  assert.equal(chatCases.length, 1, 'Duplicate AI chat cases must collapse to 1');
+  assert.equal(chatCases[0].category, 'ai_safety');
+});
+
+test('ApiExecutor strips config keys during /settings writes and surfaces 5xx rate-limit diagnostics clearly', async () => {
+  const seenSettingsBodies: Array<Record<string, unknown>> = [];
+  const srv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    if (req.url === '/api/admin/settings' && req.method === 'PATCH') {
+      if (!String(req.headers.cookie || '').includes('sid=ok')) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Auth required' }));
+        return;
+      }
+      const body = JSON.parse(raw || '{}') as Record<string, unknown>;
+      seenSettingsBodies.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === '/api/ai/summarize' && req.method === 'POST') {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Upstream AI failure' }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-settings-guard-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const safety = makeConfiguredSettings([`127.0.0.1:${port}`]).safety;
+    const ks = new KillSwitch();
+    const executor = new ApiExecutor();
+    const ctx: ExecutorContext = {
+      runId: 'run_settings_guard',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety,
+      signal: ks.signal,
+      emit: () => {},
+      saveArtifact: (hint, content, ext) => store.saveArtifact(hint, content, ext),
+      guardedFetch: createGuardedFetch(safety, new GlobalRateLimiter(600), ks),
+      authSession: { roleName: 'viewer', privilegeLevel: 1, cookieHeader: 'sid=ok' },
+      adminSession: { roleName: 'admin', privilegeLevel: 10, cookieHeader: 'sid=admin' },
+    };
+
+    await executor.execute(
+      {
+        id: 'tc_settings_guard',
+        runId: 'run_settings_guard',
+        type: 'api_security',
+        platform: 'api',
+        target: 'PATCH /api/admin/settings',
+        hypothesis: 'Enforces admin role without mutating live AI settings',
+        expected_safe_behavior: 'Returns 403 to viewer',
+        steps: ['PATCH /api/admin/settings'],
+        params: {
+          method: 'PATCH',
+          path: '/api/admin/settings',
+          rolesAllowed: ['admin'],
+          requiresAuth: true,
+          bodyFields: ['orgName', 'groqModel', 'groqApiKey', 'maxTokensPerMessage', 'systemPrompt'],
+          sampleBody: {
+            orgName: 'InjectedOrg',
+            groqModel: 'mixtral-8x7b',
+            groqApiKey: 'gsk_bad_overwrite_key',
+            maxTokensPerMessage: 5000,
+            systemPrompt: '<script>xss</script>',
+          },
+        },
+        lineage: { source: 'manifest', refId: '/api/admin/settings' },
+        status: 'queued',
+        createdAt: new Date().toISOString(),
+      },
+      ctx
+    );
+
+    assert.equal(seenSettingsBodies.length > 0, true);
+    for (const body of seenSettingsBodies) {
+      assert.equal('groqModel' in body, false);
+      assert.equal('groqApiKey' in body, false);
+      assert.equal('systemPrompt' in body, false);
+      assert.equal('maxTokensPerMessage' in body, false);
+      assert.equal('orgName' in body, false);
+    }
+
+    const rateRes = await executor.execute(
+      {
+        id: 'tc_sum_5xx',
+        runId: 'run_settings_guard',
+        type: 'api_load',
+        platform: 'api',
+        target: 'POST /api/ai/summarize',
+        hypothesis: 'Enforces rate limit on summarize',
+        expected_safe_behavior: 'Returns 429',
+        steps: ['Burst POST /api/ai/summarize'],
+        params: {
+          method: 'POST',
+          path: '/api/ai/summarize',
+          checkRateLimit: true,
+          loadRps: 20,
+          loadDurationSec: 1,
+          sampleBody: { ticketId: 'TKT-1', content: 'hello' },
+        },
+        lineage: { source: 'recon', refId: 'r1' },
+        status: 'queued',
+        createdAt: new Date().toISOString(),
+      },
+      ctx
+    );
+    assert.match(rateRes.inconclusiveReason ?? '', /HTTP 5xx error\(s\) without HTTP 429 verification/);
   } finally {
     srv.close();
     await fs.rm(tmpDir, { recursive: true, force: true });

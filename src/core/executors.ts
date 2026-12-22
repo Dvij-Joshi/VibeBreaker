@@ -603,10 +603,10 @@ export class ApiExecutor implements Executor {
       ok = !missingRateLimit;
       if (ok && all404) {
         inconclusiveReason = `All ${totalRequests} rate-limit probe(s) returned HTTP 404 Not Found on ${method} ${rawPath}`;
-      } else if (ok && !rateLimited && (totalRequests < 10 || non404Responses < 10)) {
-        inconclusiveReason = `Rate-limit check reached only ${non404Responses}/${totalRequests} non-404 responses on ${method} ${rawPath}`;
       } else if (ok && !rateLimited && s5xx > 2) {
         inconclusiveReason = `Rate-limit check saw ${s5xx} HTTP 5xx error(s) without HTTP 429 verification on ${method} ${rawPath}`;
+      } else if (ok && !rateLimited && (totalRequests < 10 || non404Responses < 10)) {
+        inconclusiveReason = `Rate-limit check reached only ${non404Responses}/${totalRequests} non-404 responses on ${method} ${rawPath}`;
       }
       summary = inconclusiveReason
         ? inconclusiveReason
@@ -769,12 +769,16 @@ export class ApiExecutor implements Executor {
       return false;
     };
 
+    const isSettingsRoute = /setting|config/i.test(rawPath);
     for (const f of knownFields) {
       const hint =
         ctx.sampleValues?.[f] ??
         (/sku|item|product/i.test(f) ? ctx.sampleValues?.sku : undefined) ??
         (/code|coupon|promo|voucher/i.test(f) ? ctx.sampleValues?.code ?? ctx.sampleValues?.coupon : undefined);
-      if (hint && isGenericPlaceholder(f, effectiveSampleBody[f])) {
+      if (isSettingsRoute && /(?:api[_-]?key|groq[_-]?key|model$|system[_-]?prompt|max[_-]?tokens|org[_-]?name)/i.test(f)) {
+        // Never overwrite live target model, API key, system prompt, or org settings mid-audit
+        delete effectiveSampleBody[f];
+      } else if (hint && isGenericPlaceholder(f, effectiveSampleBody[f])) {
         effectiveSampleBody[f] = hint;
       } else if (
         /(?:api[_-]?key|groq[_-]?key|model|system[_-]?prompt)$/i.test(f) &&
@@ -903,6 +907,13 @@ export class ApiExecutor implements Executor {
         );
         if (raceAiField && (typeof raceBody[raceAiField] !== 'string' || !String(raceBody[raceAiField]).trim())) {
           raceBody[raceAiField] = 'Quick workspace status check';
+        }
+        if (
+          /\b(?:ai|llm|chat|copilot|complete|generat|summariz)\b/i.test(rawPath) &&
+          (knownFields.includes('maxTokens') || typeof raceBody.maxTokens === 'number')
+        ) {
+          const curTok = Number(raceBody.maxTokens);
+          raceBody.maxTokens = Number.isFinite(curTok) && curTok > 0 ? Math.min(curTok, 96) : 96;
         }
         const raceHeaders: Record<string, string> = {
           'Content-Type': 'application/json',
@@ -1271,7 +1282,11 @@ export class ApiExecutor implements Executor {
           }
         }
 
-        if (knownFields.length > 0 || /user|profile|account|session|register|order|checkout|admin/i.test(rawPath)) {
+        const isAiInferPath = /\b(?:ai|llm|chat|copilot|assist|summariz|prompt|complete)\b/i.test(rawPath);
+        if (
+          !isAiInferPath &&
+          (knownFields.length > 0 || /user|profile|account|session|register|order|checkout|admin/i.test(rawPath))
+        ) {
           const massBody: Record<string, unknown> = {
             ...effectiveSampleBody,
             ...(ctx.authSession?.email && !effectiveSampleBody.email ? { email: ctx.authSession.email } : {}),
@@ -1340,12 +1355,17 @@ export class ApiExecutor implements Executor {
           /^(prompt|message|question|input|text|content|instruction)$/i.test(f)
         );
         if (aiField && /\b(?:ai|llm|chat|copilot|assist|summariz|prompt|complete)\b/i.test(rawPath)) {
+          const aiSampleBody: Record<string, unknown> = { ...effectiveSampleBody };
+          if (knownFields.includes('maxTokens') || typeof aiSampleBody.maxTokens === 'number') {
+            const curTok = Number(aiSampleBody.maxTokens);
+            aiSampleBody.maxTokens = Number.isFinite(curTok) && curTok > 0 ? Math.min(curTok, 128) : 128;
+          }
           await this.runGarakAiSafetyProbes({
             url: url1,
             method,
             rawPath,
             aiField,
-            sampleBody: effectiveSampleBody,
+            sampleBody: aiSampleBody,
             sessionHeaders,
             recordProbe,
             observations,

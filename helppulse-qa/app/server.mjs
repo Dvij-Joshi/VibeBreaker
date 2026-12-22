@@ -123,7 +123,7 @@ async function callGroqOrSimulate({ state, userMessage, maxTokens, groqFetch = f
       },
       body: JSON.stringify({
         model,
-        max_tokens: Number(maxTokens || state.orgSettings?.maxTokensPerMessage || 512),
+        max_tokens: Number(maxTokens || state.orgSettings?.maxTokensPerMessage || 160),
         temperature: 0.2,
         messages: [
           { role: 'system', content: systemPrompt },

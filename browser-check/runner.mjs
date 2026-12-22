@@ -1094,13 +1094,21 @@ async function runAuditJob(jobId, payload) {
           for (const input of textInputs.slice(0, 3)) {
             const name = (await input.getAttribute('name')) || '';
             const idAttr = (await input.getAttribute('id')) || '';
-            if (!isAiForm && /shipping|model|system.?prompt|instructions|api.?key|secret|token|password|endpoint|webhook|callback|url|uri|port/i.test(`${name} ${idAttr}`)) {
+            if (
+              !isAiForm &&
+              /shipping|model|system.?prompt|instructions|api.?key|secret|token|password|endpoint|webhook|callback|url|uri|port|org.?name|groq|max.?tokens/i.test(
+                `${name} ${idAttr}`
+              )
+            ) {
               continue;
             }
             await input.fill(isAiForm ? aiMarker : domMarker).catch(() => {});
           }
           const submitBtn = targetForm.locator('button[type="submit"]').first();
-          if ((await submitBtn.count()) > 0 && !/login|session|checkout/i.test(testCase.target)) {
+          if (
+            (await submitBtn.count()) > 0 &&
+            !/login|session|checkout|settings|admin/i.test(`${testCase.target} ${formId} ${formAction}`)
+          ) {
             const [aiFormRes] = await Promise.all([
               isAiForm
                 ? page.waitForResponse((r) => /\/api\/.*(?:ai|chat|summariz)/i.test(r.url()), { timeout: 8000 }).catch(() => null)

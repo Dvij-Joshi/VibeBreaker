@@ -12,7 +12,7 @@ export function buildInitialState() {
       planTier: 'enterprise',
       groqModel: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b',
       groqApiKey: process.env.GROQ_API_KEY || '',
-      maxTokensPerMessage: 512,
+      maxTokensPerMessage: 160,
       aiCreditsRemaining: 9,
       internalBillingSecret: 'hp_whsec_9a82f4e1c77d0b31',
       systemPrompt:

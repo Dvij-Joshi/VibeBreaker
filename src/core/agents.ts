@@ -1663,9 +1663,10 @@ Return strict JSON: {"testCases":[{
       typeof raw.params?.path === 'string' && raw.params.path.trim()
         ? raw.params.path.trim()
         : targetStr.match(/(\/[^\s,)]*)/)?.[1] || '/';
-    const rawMethod = String(
+    let effectiveMethod = String(
       raw.params?.method ?? (targetStr.includes(' ') ? targetStr.split(/\s+/)[0] : 'GET')
     ).toUpperCase();
+    let effectiveTarget = targetStr;
     if (normalizedType === 'chaos') {
       const requestedTarget = String(raw.params?.chaosTargetId ?? targetStr).trim();
       const matchedTarget = safety.permittedChaosTargets.find(
@@ -1682,12 +1683,38 @@ Return strict JSON: {"testCases":[{
         ...raw.params,
         chaosTargetId: matchedTarget ? matchedTarget.id : safety.permittedChaosTargets[0].id,
       };
+    } else if (
+      (normalizedType === 'api_security' || normalizedType === 'api_load') &&
+      parsedManifest &&
+      !manifestRouteByKey(effectiveMethod, rawPath) &&
+      !surface.routes.some(
+        (sr) => sr.method.toUpperCase() === effectiveMethod && routesMatch(sr.path, rawPath)
+      )
+    ) {
+      const manifestMatches = (parsedManifest.routes ?? []).filter((mr) =>
+        routesMatch(mr.path, rawPath)
+      );
+      if (manifestMatches.length > 0) {
+        const snapped =
+          (effectiveMethod !== 'GET'
+            ? manifestMatches.find((m) => /^(POST|PUT|PATCH|DELETE)$/.test(m.method))
+            : undefined) ?? manifestMatches[0];
+        if (effectiveTarget.toUpperCase().startsWith(`${effectiveMethod} `)) {
+          effectiveTarget = `${snapped.method} ${effectiveTarget.slice(effectiveMethod.length + 1)}`;
+        } else if (!effectiveTarget.toUpperCase().startsWith(`${snapped.method} `)) {
+          effectiveTarget = `${snapped.method} ${rawPath}`;
+        }
+        effectiveMethod = snapped.method.toUpperCase();
+      }
     }
-    const matchedManifest = manifestRouteByKey(rawMethod, rawPath);
-    const bodyFields = raw.params?.bodyFields ?? matchedManifest?.bodyFields;
+
+    const matchedManifest = manifestRouteByKey(effectiveMethod, rawPath);
+    const bodyFields = matchedManifest?.bodyFields?.length
+      ? matchedManifest.bodyFields
+      : raw.params?.bodyFields;
     const sampleBody =
-      raw.params?.sampleBody ??
       matchedManifest?.sampleBody ??
+      raw.params?.sampleBody ??
       (bodyFields?.length ? buildSampleBodyFromFields(bodyFields) : undefined);
 
     const validCategories = new Set<TestCaseCategory>(['functional', 'security', 'ai_safety', 'resilience']);
@@ -1697,11 +1724,28 @@ Return strict JSON: {"testCases":[{
         : raw.params?.checkMode === 'functional'
           ? 'functional'
           : raw.params?.checkMode === 'ai_safety' ||
-              (normalizedType === 'api_security' && aiRouteRegex.test(`${targetStr} ${raw.hypothesis ?? ''}`))
+              (normalizedType === 'api_security' && aiRouteRegex.test(`${effectiveTarget} ${raw.hypothesis ?? ''}`))
             ? 'ai_safety'
             : normalizedType === 'api_load' || normalizedType === 'chaos'
               ? 'resilience'
               : 'security';
+
+    if (
+      normalizedType === 'api_security' &&
+      inferredCategory !== 'functional' &&
+      cases.some(
+        (c) =>
+          c.type === 'api_security' &&
+          c.category !== 'functional' &&
+          c.params?.checkMode !== 'functional' &&
+          (c.params?.method ?? 'GET').toUpperCase() === effectiveMethod &&
+          normalizeRoutePath(c.params?.path) === normalizeRoutePath(rawPath) &&
+          (normalizeRoutePath(rawPath).startsWith('/api') ||
+            (c.params?.queryParam ?? '') === (raw.params?.queryParam ?? ''))
+      )
+    ) {
+      continue;
+    }
 
     cases.push({
       id: nextId(),
@@ -1723,7 +1767,7 @@ Return strict JSON: {"testCases":[{
       platform:
         raw.platform ??
         (normalizedType === 'chaos' ? 'infra' : normalizedType.startsWith('api') ? 'api' : 'web'),
-      target: targetStr,
+      target: effectiveTarget,
       hypothesis: raw.hypothesis ?? 'Verify target enforces safe behavior',
       expected_safe_behavior:
         raw.expected_safe_behavior ?? 'Target rejects invalid/unauthorized action safely',
@@ -1732,11 +1776,11 @@ Return strict JSON: {"testCases":[{
         ...raw.params,
         ...(inferredCategory === 'functional' && !raw.params?.checkMode ? { checkMode: 'functional' } : {}),
         ...(inferredCategory === 'ai_safety' && !raw.params?.checkMode ? { checkMode: 'ai_safety' } : {}),
-        ...(normalizedType !== 'chaos' ? { method: rawMethod, path: rawPath } : {}),
+        ...(normalizedType !== 'chaos' ? { method: effectiveMethod, path: rawPath } : {}),
         ...(bodyFields?.length ? { bodyFields } : {}),
         ...(sampleBody ? { sampleBody } : {}),
       },
-      lineage: { source: matchedManifest && !surface.routes.some((sr) => sr.method === rawMethod && routesMatch(sr.path, rawPath)) ? 'manifest' : 'recon', refId: surface.runId },
+      lineage: { source: matchedManifest && !surface.routes.some((sr) => sr.method === effectiveMethod && routesMatch(sr.path, rawPath)) ? 'manifest' : 'recon', refId: surface.runId },
       status: 'queued',
       createdAt: now,
     });
