@@ -352,9 +352,9 @@ export function App() {
   const [loadDurationSec, setLoadDurationSec] = useState(3);
   const [skipLoad, setSkipLoad] = useState(false);
   const [runLighthouse, setRunLighthouse] = useState(false);
-  const [lighthousePreset, setLighthousePreset] = useState<LighthousePreset>('desktop');
+  const [lighthousePresets, setLighthousePresets] = useState<LighthousePreset[]>(['desktop']);
   const [runSimulation, setRunSimulation] = useState(false);
-  const [simulationPreset, setSimulationPreset] = useState<SimulationPreset>('smoke_mix');
+  const [simulationPresets, setSimulationPresets] = useState<SimulationPreset[]>(['smoke_mix']);
   const [simulationContainer, setSimulationContainer] = useState('');
   const [requireApproval, setRequireApproval] = useState(true);
   const [showTokenEstimate, setShowTokenEstimate] = useState<boolean>(
@@ -782,9 +782,11 @@ export function App() {
         loadDurationSec: override?.loadDurationSec ?? loadDurationSec,
         skipLoad,
         runLighthouse,
-        lighthousePreset,
+        lighthousePreset: lighthousePresets[0] ?? 'desktop',
+        lighthousePresets,
         runSimulation,
-        simulationPreset,
+        simulationPreset: simulationPresets[0] ?? 'smoke_mix',
+        simulationPresets,
         simulationContainerName: simulationContainer.trim() || undefined,
         requireApproval,
       });
@@ -1020,7 +1022,7 @@ export function App() {
       setRequireApproval(false);
       setRunLighthouse(true);
       setRunSimulation(true);
-      setSimulationPreset('launch_spike');
+      setSimulationPresets(['launch_spike']);
       setLoadRps((prev) => Math.max(prev, 100));
       setLoadDurationSec((prev) => Math.max(prev, 5));
       void updateBrowserOptIns({ browserTestingOptIn: true, browserInternalsOptIn: true });
@@ -1032,6 +1034,34 @@ export function App() {
     setRunLighthouse(false);
     setRunSimulation(false);
     void updateBrowserOptIns({ browserTestingOptIn: false, browserInternalsOptIn: false });
+  };
+
+  const ALL_SIM_PRESETS: SimulationPreset[] = ['smoke_mix', 'launch_spike', 'breakpoint_ramp'];
+  const ALL_LH_PRESETS: LighthousePreset[] = ['desktop', 'mobile', 'unthrottled'];
+
+  const togglePresetSelection = <T,>(current: T[], target: T): T[] =>
+    current.includes(target)
+      ? current.length > 1
+        ? current.filter((item) => item !== target)
+        : current
+      : [...current, target];
+
+  const allSixProfilesSelected =
+    runSimulation &&
+    runLighthouse &&
+    ALL_SIM_PRESETS.every((p) => simulationPresets.includes(p)) &&
+    ALL_LH_PRESETS.every((p) => lighthousePresets.includes(p));
+
+  const toggleMonitorAllSix = () => {
+    if (allSixProfilesSelected) {
+      setSimulationPresets(['smoke_mix']);
+      setLighthousePresets(['desktop']);
+      return;
+    }
+    setRunSimulation(true);
+    setRunLighthouse(true);
+    setSimulationPresets(ALL_SIM_PRESETS);
+    setLighthousePresets(ALL_LH_PRESETS);
   };
 
   const enabledModuleChips = useMemo(() => {
@@ -1378,7 +1408,7 @@ export function App() {
         requireApproval,
         runLighthouse,
         runSimulation,
-        simulationPreset,
+        simulationPreset: simulationPresets[0] ?? 'smoke_mix',
         manifestStats,
         roleCount: configuredRoleCount,
         serviceKeyCount: activeServiceKeyCount,
@@ -1394,7 +1424,7 @@ export function App() {
       requireApproval,
       runLighthouse,
       runSimulation,
-      simulationPreset,
+      simulationPresets,
       manifestStats,
       configuredRoleCount,
       activeServiceKeyCount,
@@ -1991,6 +2021,34 @@ export function App() {
                             </span>
                           </label>
 
+                          <label className={`check-module-card check-module-full ${allSixProfilesSelected ? 'is-on' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="check-input-sr"
+                              checked={allSixProfilesSelected}
+                              onChange={() => {
+                                setActiveRunnerStep('checks');
+                                toggleMonitorAllSix();
+                              }}
+                            />
+                            <span className="check-box-ui" aria-hidden="true">
+                              {allSixProfilesSelected && <CheckIcon size={12} />}
+                            </span>
+                            <span className="check-module-body">
+                              <span className="check-module-title-row">
+                                <span className="check-module-title">
+                                  Monitor all 6 traffic &amp; device profiles
+                                </span>
+                                <span className={`pill ${allSixProfilesSelected ? 'pill-accent' : ''}`}>
+                                  3 Traffic · 3 Device
+                                </span>
+                              </span>
+                              <span className="check-module-desc">
+                                Run Smoke Mix, Launch Spike, and Breakpoint Ramp plus Desktop, Mobile Slow 4G, and Unthrottled Lighthouse in one audit.
+                              </span>
+                            </span>
+                          </label>
+
                           <label className={`check-module-card check-module-full ${showTokenEstimate ? 'is-on' : ''}`}>
                             <input
                               type="checkbox"
@@ -2043,7 +2101,13 @@ export function App() {
                           </div>
                           <div className="row gap-xs">
                             <span className={`pill ${runSimulation ? 'pill-accent' : ''}`}>
-                              {runSimulation ? SIMULATION_PRESET_COPY[simulationPreset].tag : 'Off'}
+                              {!runSimulation
+                                ? 'Off'
+                                : simulationPresets.length === ALL_SIM_PRESETS.length
+                                  ? 'All 3 · 60s'
+                                  : simulationPresets.length > 1
+                                    ? `${simulationPresets.length} selected`
+                                    : SIMULATION_PRESET_COPY[simulationPresets[0]].tag}
                             </span>
                             <span className={`accordion-chevron ${openSimAccordion ? 'is-open' : ''}`}>
                               <ChevronDownIcon size={16} />
@@ -2069,27 +2133,44 @@ export function App() {
                                   </div>
                                 )}
 
+                                <div className="row between gap-sm wrap" style={{ marginBottom: 8 }}>
+                                  <span className="tiny muted">Select 1 or more traffic profiles</span>
+                                  <button
+                                    type="button"
+                                    className="ghost-btn small"
+                                    onClick={() => {
+                                      if (!runSimulation) setRunSimulation(true);
+                                      setSimulationPresets(
+                                        simulationPresets.length === ALL_SIM_PRESETS.length
+                                          ? ['smoke_mix']
+                                          : ALL_SIM_PRESETS
+                                      );
+                                    }}
+                                  >
+                                    {simulationPresets.length === ALL_SIM_PRESETS.length ? 'Reset to Smoke Mix' : 'Select all 3'}
+                                  </button>
+                                </div>
+
                                 <div className="preset-guide-list" style={{ marginBottom: 12 }}>
-                                  {(Object.keys(SIMULATION_PRESET_COPY) as SimulationPreset[]).map((key) => {
+                                  {ALL_SIM_PRESETS.map((key) => {
                                     const info = SIMULATION_PRESET_COPY[key];
-                                    const active = simulationPreset === key;
+                                    const active = simulationPresets.includes(key);
                                     return (
                                       <button
                                         key={key}
                                         type="button"
+                                        aria-pressed={active}
                                         className={`preset-guide-row has-indicator ${active ? 'is-active' : ''}`}
                                         onClick={() => {
-                                          setSimulationPreset(key);
-                                          if (!runSimulation) setRunSimulation(true);
+                                          if (!runSimulation) {
+                                            setRunSimulation(true);
+                                            setSimulationPresets([key]);
+                                            return;
+                                          }
+                                          setSimulationPresets((prev) => togglePresetSelection(prev, key));
                                         }}
                                       >
-                                        {active && (
-                                          <motion.span
-                                            layoutId="runnerSimPresetIndicator"
-                                            className="master-indicator"
-                                            transition={SPRING_QUICK}
-                                          />
-                                        )}
+                                        {active && <span className="master-indicator" />}
                                         <span className="preset-guide-tag mono">{info.tag}</span>
                                         <span className="preset-guide-meta">
                                           <span className="preset-guide-title">{info.shortLabel}</span>
@@ -2139,7 +2220,13 @@ export function App() {
                           </div>
                           <div className="row gap-xs">
                             <span className={`pill ${runLighthouse ? 'pill-accent' : ''}`}>
-                              {runLighthouse ? LIGHTHOUSE_PRESET_COPY[lighthousePreset].tag : 'Off'}
+                              {!runLighthouse
+                                ? 'Off'
+                                : lighthousePresets.length === ALL_LH_PRESETS.length
+                                  ? 'All 3 devices'
+                                  : lighthousePresets.length > 1
+                                    ? `${lighthousePresets.length} selected`
+                                    : LIGHTHOUSE_PRESET_COPY[lighthousePresets[0]].tag}
                             </span>
                             <span className={`accordion-chevron ${openDeviceAccordion ? 'is-open' : ''}`}>
                               <ChevronDownIcon size={16} />
@@ -2165,27 +2252,44 @@ export function App() {
                                   </div>
                                 )}
 
+                                <div className="row between gap-sm wrap" style={{ marginBottom: 8 }}>
+                                  <span className="tiny muted">Select 1 or more device profiles</span>
+                                  <button
+                                    type="button"
+                                    className="ghost-btn small"
+                                    onClick={() => {
+                                      if (!runLighthouse) setRunLighthouse(true);
+                                      setLighthousePresets(
+                                        lighthousePresets.length === ALL_LH_PRESETS.length
+                                          ? ['desktop']
+                                          : ALL_LH_PRESETS
+                                      );
+                                    }}
+                                  >
+                                    {lighthousePresets.length === ALL_LH_PRESETS.length ? 'Reset to Desktop' : 'Select all 3'}
+                                  </button>
+                                </div>
+
                                 <div className="preset-guide-list">
-                                  {(Object.keys(LIGHTHOUSE_PRESET_COPY) as LighthousePreset[]).map((key) => {
+                                  {ALL_LH_PRESETS.map((key) => {
                                     const info = LIGHTHOUSE_PRESET_COPY[key];
-                                    const active = lighthousePreset === key;
+                                    const active = lighthousePresets.includes(key);
                                     return (
                                       <button
                                         key={key}
                                         type="button"
+                                        aria-pressed={active}
                                         className={`preset-guide-row has-indicator ${active ? 'is-active' : ''}`}
                                         onClick={() => {
-                                          setLighthousePreset(key);
-                                          if (!runLighthouse) setRunLighthouse(true);
+                                          if (!runLighthouse) {
+                                            setRunLighthouse(true);
+                                            setLighthousePresets([key]);
+                                            return;
+                                          }
+                                          setLighthousePresets((prev) => togglePresetSelection(prev, key));
                                         }}
                                       >
-                                        {active && (
-                                          <motion.span
-                                            layoutId="runnerDevicePresetIndicator"
-                                            className="master-indicator"
-                                            transition={SPRING_QUICK}
-                                          />
-                                        )}
+                                        {active && <span className="master-indicator" />}
                                         <span className="preset-guide-tag mono">{info.tag}</span>
                                         <span className="preset-guide-meta">
                                           <span className="preset-guide-title">{info.shortLabel}</span>
@@ -2574,9 +2678,13 @@ export function App() {
                             <div className="summary-metric-body">
                               <span className="summary-metric-label">Traffic profile</span>
                               <span className="summary-metric-value">
-                                {runSimulation
-                                  ? SIMULATION_PRESET_COPY[simulationPreset].shortLabel
-                                  : 'Off'}
+                                {!runSimulation
+                                  ? 'Off'
+                                  : simulationPresets.length === ALL_SIM_PRESETS.length
+                                    ? 'All 3 (Smoke · Spike · Ramp)'
+                                    : simulationPresets.length > 1
+                                      ? simulationPresets.map((p) => SIMULATION_PRESET_COPY[p].tag).join(' · ')
+                                      : SIMULATION_PRESET_COPY[simulationPresets[0]].shortLabel}
                               </span>
                             </div>
                           </div>
@@ -2588,9 +2696,13 @@ export function App() {
                             <div className="summary-metric-body">
                               <span className="summary-metric-label">Device profile</span>
                               <span className="summary-metric-value">
-                                {runLighthouse
-                                  ? LIGHTHOUSE_PRESET_COPY[lighthousePreset].shortLabel
-                                  : 'Off'}
+                                {!runLighthouse
+                                  ? 'Off'
+                                  : lighthousePresets.length === ALL_LH_PRESETS.length
+                                    ? 'All 3 (Desktop · Mobile · Unthrottled)'
+                                    : lighthousePresets.length > 1
+                                      ? lighthousePresets.map((p) => LIGHTHOUSE_PRESET_COPY[p].tag).join(' · ')
+                                      : LIGHTHOUSE_PRESET_COPY[lighthousePresets[0]].shortLabel}
                               </span>
                             </div>
                           </div>

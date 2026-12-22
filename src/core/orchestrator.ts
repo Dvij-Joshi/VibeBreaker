@@ -4,10 +4,14 @@ import {
   ExecutionResult,
   Executor,
   ExecutorContext,
+  LighthouseAuditReport,
+  LighthousePreset,
   MonitorEvent,
   RunRecord,
   RunStartOptions,
   SafetyConfig,
+  SimulationPreset,
+  SimulationReport,
   TestCase,
 } from '../shared/types.js';
 import {
@@ -609,22 +613,28 @@ export class RunOrchestrator {
             message: 'Dry-run mode enabled: skipped live Lighthouse web audit.',
           });
         } else {
-          const preset = options.lighthousePreset ?? 'desktop';
-          try {
-            const lhReport = await runLighthouseAudit({
-              targetUrl: run.targetUrl,
-              preset,
-              allowlist: effectiveSafety.allowlist,
-              ensureRunnerReady: this.ensureBrowserRunnerReady,
-              signal: killSwitch.signal,
-              saveArtifact: ctx.saveArtifact,
-              emit,
-            });
-            run.lighthouseReport = lhReport;
-            const lhFindings = lighthouseReportToFindings(runId, lhReport);
-            if (lhFindings.length > 0) {
-              run.findings.push(...lhFindings);
-              for (const f of lhFindings) {
+          const lhPresets: LighthousePreset[] = options.lighthousePresets?.length
+            ? [...new Set(options.lighthousePresets)]
+            : [options.lighthousePreset ?? 'desktop'];
+          const lhReports: LighthouseAuditReport[] = [];
+          const seenLhDedupe = new Set<string>();
+          for (const preset of lhPresets) {
+            if (killSwitch.isKilled()) break;
+            try {
+              const lhReport = await runLighthouseAudit({
+                targetUrl: run.targetUrl,
+                preset,
+                allowlist: effectiveSafety.allowlist,
+                ensureRunnerReady: this.ensureBrowserRunnerReady,
+                signal: killSwitch.signal,
+                saveArtifact: ctx.saveArtifact,
+                emit,
+              });
+              lhReports.push(lhReport);
+              for (const f of lighthouseReportToFindings(runId, lhReport)) {
+                if (f.dedupeKey && seenLhDedupe.has(f.dedupeKey)) continue;
+                if (f.dedupeKey) seenLhDedupe.add(f.dedupeKey);
+                run.findings.push({ ...f, id: `${f.id}_${preset}` });
                 emit({
                   plane: 'muscle',
                   actor: 'Browser Agent',
@@ -633,39 +643,46 @@ export class RunOrchestrator {
                   message: `[${f.severity.toUpperCase()}] ${f.title}`,
                 });
               }
-            }
-          } catch (lhErr) {
-            if (killSwitch.isKilled()) throw lhErr;
-            const msg = lhErr instanceof Error ? lhErr.message : String(lhErr);
-            run.lighthouseReport = {
-              url: run.targetUrl,
-              preset,
-              fetchedAt: new Date().toISOString(),
-              scores: { performance: 0, accessibility: 0, bestPractices: 0, seo: 0 },
-              metrics: {},
-              issues: [],
-              summary: `Lighthouse audit failed: ${msg}`,
-              error: msg,
-            };
-            emit({
-              plane: 'muscle',
-              actor: 'Browser Agent',
-              kind: 'error',
-              testCaseId: 'lighthouse_web_audit',
-              message: `Lighthouse audit skipped/failed: ${msg}`,
-            });
-          } finally {
-            if (!killSwitch.isKilled()) {
+            } catch (lhErr) {
+              if (killSwitch.isKilled()) throw lhErr;
+              const msg = lhErr instanceof Error ? lhErr.message : String(lhErr);
+              lhReports.push({
+                url: run.targetUrl,
+                preset,
+                fetchedAt: new Date().toISOString(),
+                scores: { performance: 0, accessibility: 0, bestPractices: 0, seo: 0 },
+                metrics: {},
+                issues: [],
+                summary: `Lighthouse audit failed: ${msg}`,
+                error: msg,
+              });
               emit({
                 plane: 'muscle',
                 actor: 'Browser Agent',
-                kind: 'agent_done',
+                kind: 'error',
                 testCaseId: 'lighthouse_web_audit',
-                message: run.lighthouseReport?.error
-                  ? `Lighthouse (${preset}) skipped/failed.`
-                  : `Lighthouse (${preset}) finished: ${run.lighthouseReport?.summary ?? 'done'}.`,
+                message: `Lighthouse (${preset}) skipped/failed: ${msg}`,
               });
             }
+          }
+          if (lhReports.length > 0) {
+            run.lighthouseReports = lhReports;
+            run.lighthouseReport = lhReports.find((r) => !r.error) ?? lhReports[0];
+          }
+          if (!killSwitch.isKilled()) {
+            const okCount = lhReports.filter((r) => !r.error).length;
+            emit({
+              plane: 'muscle',
+              actor: 'Browser Agent',
+              kind: 'agent_done',
+              testCaseId: 'lighthouse_web_audit',
+              message:
+                lhReports.length > 1
+                  ? `Lighthouse finished (${okCount}/${lhReports.length} device profiles completed).`
+                  : run.lighthouseReport?.error
+                    ? `Lighthouse (${lhPresets[0]}) skipped/failed.`
+                    : `Lighthouse (${lhPresets[0]}) finished: ${run.lighthouseReport?.summary ?? 'done'}.`,
+            });
           }
         }
       }
@@ -681,28 +698,34 @@ export class RunOrchestrator {
             message: 'Dry-run mode enabled: skipped live population & Toxiproxy simulation.',
           });
         } else {
-          const preset = options.simulationPreset ?? 'smoke_mix';
-          try {
-            const simReport = await executeFullSimulation({
-              targetUrl: run.targetUrl,
-              preset,
-              allowlist: effectiveSafety.allowlist,
-              containerName: options.simulationContainerName,
-              surface: run.attackSurface,
-              llm: this.llm,
-              designerConfig: settings.agents.designer,
-              authSession: ctx.authSession,
-              sampleValues: ctx.sampleValues,
-              ensureSimulationReady: this.ensureSimulationReady,
-              signal: killSwitch.signal,
-              saveArtifact: ctx.saveArtifact,
-              emit,
-            });
-            run.simulationReport = simReport;
-            const simFindings = simulationReportToFindings(runId, simReport);
-            if (simFindings.length > 0) {
-              run.findings.push(...simFindings);
-              for (const f of simFindings) {
+          const simPresets: SimulationPreset[] = options.simulationPresets?.length
+            ? [...new Set(options.simulationPresets)]
+            : [options.simulationPreset ?? 'smoke_mix'];
+          const simReports: SimulationReport[] = [];
+          const seenSimDedupe = new Set<string>();
+          for (const preset of simPresets) {
+            if (killSwitch.isKilled()) break;
+            try {
+              const simReport = await executeFullSimulation({
+                targetUrl: run.targetUrl,
+                preset,
+                allowlist: effectiveSafety.allowlist,
+                containerName: options.simulationContainerName,
+                surface: run.attackSurface,
+                llm: this.llm,
+                designerConfig: settings.agents.designer,
+                authSession: ctx.authSession,
+                sampleValues: ctx.sampleValues,
+                ensureSimulationReady: this.ensureSimulationReady,
+                signal: killSwitch.signal,
+                saveArtifact: ctx.saveArtifact,
+                emit,
+              });
+              simReports.push(simReport);
+              for (const f of simulationReportToFindings(runId, simReport)) {
+                if (f.dedupeKey && seenSimDedupe.has(f.dedupeKey)) continue;
+                if (f.dedupeKey) seenSimDedupe.add(f.dedupeKey);
+                run.findings.push({ ...f, id: `${f.id}_${preset}` });
                 emit({
                   plane: 'muscle',
                   actor: f.domain === 'frontend' ? 'Browser Agent' : 'API Executor',
@@ -711,57 +734,64 @@ export class RunOrchestrator {
                   message: `[${f.severity.toUpperCase()}] ${f.title}`,
                 });
               }
-            }
-          } catch (simErr) {
-            if (killSwitch.isKilled()) throw simErr;
-            const msg = simErr instanceof Error ? simErr.message : String(simErr);
-            run.simulationReport = {
-              preset,
-              targetUrl: run.targetUrl,
-              startedAt: new Date().toISOString(),
-              endedAt: new Date().toISOString(),
-              durationSec: 0,
-              targetUsers: 0,
-              spawnRatePerSec: 0,
-              totalRequests: 0,
-              totalFailures: 0,
-              failRatePct: 0,
-              peakRps: 0,
-              avgRps: 0,
-              p50Ms: 0,
-              p95Ms: 0,
-              p99Ms: 0,
-              toxiproxyUsed: false,
-              verdict: `Simulation failed: ${msg}`,
-              personas: [],
-              timeline: [],
-              error: msg,
-            };
-            emit({
-              plane: 'muscle',
-              actor: 'API Executor',
-              kind: 'error',
-              testCaseId: 'population_sim',
-              message: `Population simulation skipped/failed: ${msg}`,
-            });
-          } finally {
-            if (!killSwitch.isKilled()) {
+            } catch (simErr) {
+              if (killSwitch.isKilled()) throw simErr;
+              const msg = simErr instanceof Error ? simErr.message : String(simErr);
+              simReports.push({
+                preset,
+                targetUrl: run.targetUrl,
+                startedAt: new Date().toISOString(),
+                endedAt: new Date().toISOString(),
+                durationSec: 0,
+                targetUsers: 0,
+                spawnRatePerSec: 0,
+                totalRequests: 0,
+                totalFailures: 0,
+                failRatePct: 0,
+                peakRps: 0,
+                avgRps: 0,
+                p50Ms: 0,
+                p95Ms: 0,
+                p99Ms: 0,
+                toxiproxyUsed: false,
+                verdict: `Simulation failed: ${msg}`,
+                personas: [],
+                timeline: [],
+                error: msg,
+              });
               emit({
                 plane: 'muscle',
                 actor: 'API Executor',
+                kind: 'error',
+                testCaseId: 'population_sim',
+                message: `Population simulation (${preset}) skipped/failed: ${msg}`,
+              });
+            }
+          }
+          if (simReports.length > 0) {
+            run.simulationReports = simReports;
+            run.simulationReport = simReports.slice().reverse().find((r) => !r.error) ?? simReports[0];
+          }
+          if (!killSwitch.isKilled()) {
+            const okCount = simReports.filter((r) => !r.error).length;
+            emit({
+              plane: 'muscle',
+              actor: 'API Executor',
+              kind: 'agent_done',
+              testCaseId: 'population_sim',
+              message:
+                simReports.length > 1
+                  ? `Population simulations finished (${okCount}/${simReports.length} traffic profiles completed).`
+                  : run.simulationReport?.verdict ?? `Population simulation (${simPresets[0]}) finished.`,
+            });
+            if (simReports.some((r) => r.toxiproxyUsed)) {
+              emit({
+                plane: 'muscle',
+                actor: 'Chaos Executor',
                 kind: 'agent_done',
                 testCaseId: 'population_sim',
-                message: run.simulationReport?.verdict ?? `Population simulation (${preset}) finished.`,
+                message: 'Toxiproxy network chaos tiers rolled back after simulation.',
               });
-              if (run.simulationReport?.toxiproxyUsed) {
-                emit({
-                  plane: 'muscle',
-                  actor: 'Chaos Executor',
-                  kind: 'agent_done',
-                  testCaseId: 'population_sim',
-                  message: 'Toxiproxy network chaos tiers rolled back after simulation.',
-                });
-              }
             }
           }
         }

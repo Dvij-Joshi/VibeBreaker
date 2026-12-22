@@ -2950,12 +2950,22 @@ export async function compileFinalReport(
   const skipped = run.results.filter((r) => Boolean(r.skippedReason)).length;
   const inconclusive = run.results.filter((r) => !r.skippedReason && Boolean(r.inconclusiveReason)).length;
 
+  const validSims = (
+    run.simulationReports?.length ? run.simulationReports : run.simulationReport ? [run.simulationReport] : []
+  ).filter((s) => !s.error);
+  const simSummaryText =
+    validSims.length > 1
+      ? ` Population simulations (${validSims.length} profiles, up to ${Math.max(...validSims.map((s) => s.targetUsers))} VUs): ${validSims.reduce((n, s) => n + s.totalRequests, 0)} reqs, peak fail ${Math.max(...validSims.map((s) => s.failRatePct))}%, peak p95 ${Math.max(...validSims.map((s) => s.p95Ms))}ms.`
+      : validSims.length === 1
+        ? ` Population simulation (${validSims[0].targetUsers} VUs across ${validSims[0].personas.length} personas): ${validSims[0].totalRequests} reqs, ${validSims[0].failRatePct}% fail, p95 ${validSims[0].p95Ms}ms.`
+        : '';
+
   const report: FinalReport = {
     runId: run.id,
     targetUrl: run.targetUrl,
     generatedAt: new Date().toISOString(),
     executiveSummary:
-      `${run.dryRun ? 'Dry run' : 'Audit'} of ${run.targetUrl}. Executed ${executed} of ${run.testCases.length} planned cases.${skipped ? ` Skipped ${skipped} case(s) prior to execution without unverified pass/fail claims.` : ''}${inconclusive ? ` ${inconclusive} case(s) were blocked/inconclusive (excluded from verified safe checks).` : ''} Recorded ${rankedFindings.length} test findings and ${manifestContradictions.length} manifest contradictions (${consolidatedAll.length} total).${run.simulationReport && !run.simulationReport.error ? ` Population simulation (${run.simulationReport.targetUsers} VUs across ${run.simulationReport.personas.length} personas): ${run.simulationReport.totalRequests} reqs, ${run.simulationReport.failRatePct}% fail, p95 ${run.simulationReport.p95Ms}ms.` : ''}`,
+      `${run.dryRun ? 'Dry run' : 'Audit'} of ${run.targetUrl}. Executed ${executed} of ${run.testCases.length} planned cases.${skipped ? ` Skipped ${skipped} case(s) prior to execution without unverified pass/fail claims.` : ''}${inconclusive ? ` ${inconclusive} case(s) were blocked/inconclusive (excluded from verified safe checks).` : ''} Recorded ${rankedFindings.length} test findings and ${manifestContradictions.length} manifest contradictions (${consolidatedAll.length} total).${simSummaryText}`,
     stats: {
       totalTestCases: run.testCases.length,
       executed,

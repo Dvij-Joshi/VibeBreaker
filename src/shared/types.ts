@@ -639,7 +639,9 @@ export interface RunRecord {
   findings: Finding[];
   faultEvents: ChaosFaultEvent[];
   lighthouseReport?: LighthouseAuditReport;
+  lighthouseReports?: LighthouseAuditReport[];
   simulationReport?: SimulationReport;
+  simulationReports?: SimulationReport[];
   gatewayUsage?: GatewayUsageEvent[];
   report?: FinalReport;
 }
@@ -707,8 +709,10 @@ export interface RunStartOptions {
   browserInternalsOptIn?: boolean;
   runLighthouse?: boolean;
   lighthousePreset?: LighthousePreset;
+  lighthousePresets?: LighthousePreset[];
   runSimulation?: boolean;
   simulationPreset?: SimulationPreset;
+  simulationPresets?: SimulationPreset[];
   simulationContainerName?: string;
 }
 

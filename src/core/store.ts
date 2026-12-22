@@ -382,8 +382,13 @@ export class DataStore {
       lines.push(``);
     }
 
-    if (run.lighthouseReport) {
-      const lh = redactValue(run.lighthouseReport);
+    const lhReports = run.lighthouseReports?.length
+      ? run.lighthouseReports
+      : run.lighthouseReport
+        ? [run.lighthouseReport]
+        : [];
+    for (const rawLh of lhReports) {
+      const lh = redactValue(rawLh);
       lines.push(`## Lighthouse Web Audit (${lh.preset})`);
       if (lh.error) {
         lines.push(`Audit failed: ${lh.error}`, ``);
@@ -400,8 +405,13 @@ export class DataStore {
       }
     }
 
-    if (run.simulationReport) {
-      const sim = redactValue(run.simulationReport);
+    const simReports = run.simulationReports?.length
+      ? run.simulationReports
+      : run.simulationReport
+        ? [run.simulationReport]
+        : [];
+    for (const rawSim of simReports) {
+      const sim = redactValue(rawSim);
       lines.push(`## Population & Network Chaos Simulation (${sim.preset})`);
       if (sim.error) {
         lines.push(`Simulation failed: ${sim.error}`, ``);

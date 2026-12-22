@@ -35,6 +35,7 @@ import {
 import { GatewayAnalyticsPanel } from './GatewayAnalyticsPanel';
 import { SimulationReportPanel } from './SimulationReportPanel';
 import { SeverityTrendChart } from './VisxCharts';
+import { LIGHTHOUSE_PRESET_COPY, SIMULATION_PRESET_COPY } from './presetCopy';
 
 interface Props {
   projectRuns: RunRecord[];
@@ -221,9 +222,37 @@ export function ReportsView({
   const [severityFilter, setSeverityFilter] = useState<'all' | 'high_crit' | FindingSeverity>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [hoveredOutcome, setHoveredOutcome] = useState<OutcomeKey | null>(null);
+  const [selectedLhPreset, setSelectedLhPreset] = useState<string>('');
+  const [selectedSimPreset, setSelectedSimPreset] = useState<string>('');
   const subViewBarRef = useRef<HTMLDivElement>(null);
 
   const report = reportRun?.report;
+
+  const lhReportsList = useMemo(
+    () =>
+      reportRun?.lighthouseReports?.length
+        ? reportRun.lighthouseReports
+        : reportRun?.lighthouseReport
+          ? [reportRun.lighthouseReport]
+          : [],
+    [reportRun]
+  );
+  const activeLhReport =
+    lhReportsList.find((r) => r.preset === selectedLhPreset) ?? lhReportsList[0] ?? null;
+
+  const simReportsList = useMemo(
+    () =>
+      reportRun?.simulationReports?.length
+        ? reportRun.simulationReports
+        : reportRun?.simulationReport
+          ? [reportRun.simulationReport]
+          : [],
+    [reportRun]
+  );
+  const activeSimReport =
+    simReportsList.find((r) => r.preset === selectedSimPreset) ??
+    simReportsList[simReportsList.length - 1] ??
+    null;
 
   const runUsageEvents = useMemo(() => {
     if (!reportRun) return [] as GatewayUsageEvent[];
@@ -867,36 +896,62 @@ export function ReportsView({
             </div>
           )}
 
-          {((report?.endpointMetrics?.length ?? 0) > 0 || Boolean(reportRun.lighthouseReport)) && (
+          {((report?.endpointMetrics?.length ?? 0) > 0 || Boolean(activeLhReport)) && (
             <div className="telemetry-benchmarks-grid">
-              {reportRun.lighthouseReport && (
+              {activeLhReport && (
                 <div className="panel">
-                  <div className="panel-head">
+                  <div className="panel-head wrap">
                     <div className="row gap-xs">
                       <ActivityIcon size={15} />
                       <span>Lighthouse scores</span>
                     </div>
-                    <div className="row gap-xs">
-                      <span className="pill">{reportRun.lighthouseReport.preset}</span>
-                      {reportRun.lighthouseReport.htmlArtifactKey && (
+                    <div className="row gap-xs wrap">
+                      {lhReportsList.length > 1 ? (
+                        <div className="segmented-pills" role="tablist" aria-label="Select Lighthouse device preset">
+                          {lhReportsList.map((lr) => {
+                            const selected = activeLhReport.preset === lr.preset;
+                            return (
+                              <button
+                                key={lr.preset}
+                                type="button"
+                                role="tab"
+                                aria-selected={selected}
+                                className={`seg-btn has-indicator ${selected ? 'is-selected' : ''}`}
+                                onClick={() => setSelectedLhPreset(lr.preset)}
+                              >
+                                {selected && (
+                                  <motion.span layoutId="reportLhPresetPill" className="seg-indicator" transition={SPRING_SNAPPY} />
+                                )}
+                                <span className="seg-text">
+                                  <span>{LIGHTHOUSE_PRESET_COPY[lr.preset]?.tag ?? lr.preset}</span>
+                                  <span className="seg-count">
+                                    {lr.error ? 'err' : lr.scores.performance}
+                                  </span>
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <span className="pill">{LIGHTHOUSE_PRESET_COPY[activeLhReport.preset]?.tag ?? activeLhReport.preset}</span>
+                      )}
+                      {activeLhReport.htmlArtifactKey && (
                         <button
                           type="button"
                           className="ghost-btn small"
-                          onClick={() =>
-                            onInspectArtifact(reportRun.lighthouseReport!.htmlArtifactKey!)
-                          }
+                          onClick={() => onInspectArtifact(activeLhReport.htmlArtifactKey!)}
                         >
                           Open HTML report
                         </button>
                       )}
                     </div>
                   </div>
-                  {reportRun.lighthouseReport.error ? (
+                  {activeLhReport.error ? (
                     <div className="alert-warn">
-                      <span>{reportRun.lighthouseReport.error}</span>
+                      <span>{activeLhReport.error}</span>
                     </div>
                   ) : (
-                    <LighthouseResults report={reportRun.lighthouseReport} />
+                    <LighthouseResults report={activeLhReport} />
                   )}
                 </div>
               )}
@@ -1034,11 +1089,47 @@ export function ReportsView({
             </div>
           )}
 
-          {reportRun.simulationReport && (
-            <SimulationReportPanel
-              report={reportRun.simulationReport}
-              onInspectArtifact={onInspectArtifact}
-            />
+          {activeSimReport && (
+            <>
+              {simReportsList.length > 1 && (
+                <div className="panel row between wrap gap-sm">
+                  <div className="row gap-xs">
+                    <ServerIcon size={15} />
+                    <strong>Traffic profiles monitored</strong>
+                    <span className="pill">{simReportsList.length} profiles</span>
+                  </div>
+                  <div className="segmented-pills" role="tablist" aria-label="Select traffic simulation preset">
+                    {simReportsList.map((sr) => {
+                      const selected = activeSimReport.preset === sr.preset;
+                      return (
+                        <button
+                          key={sr.preset}
+                          type="button"
+                          role="tab"
+                          aria-selected={selected}
+                          className={`seg-btn has-indicator ${selected ? 'is-selected' : ''}`}
+                          onClick={() => setSelectedSimPreset(sr.preset)}
+                        >
+                          {selected && (
+                            <motion.span layoutId="reportSimPresetPill" className="seg-indicator" transition={SPRING_SNAPPY} />
+                          )}
+                          <span className="seg-text">
+                            <span>{SIMULATION_PRESET_COPY[sr.preset]?.tag ?? sr.preset}</span>
+                            <span className="seg-count">
+                              {sr.error ? 'err' : `${sr.failRatePct}%`}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              <SimulationReportPanel
+                report={activeSimReport}
+                onInspectArtifact={onInspectArtifact}
+              />
+            </>
           )}
 
           <div ref={subViewBarRef} className="panel toolbar-bar">

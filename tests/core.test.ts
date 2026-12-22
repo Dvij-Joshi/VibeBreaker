@@ -6208,3 +6208,263 @@ test('Honesty layer classifies blocked 402/404/400/empty-AI/browser probes as in
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('RunOrchestrator monitors all 6 traffic and device presets end-to-end when requested', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-all6-'));
+  const targetSrv = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'text/html',
+      'Content-Security-Policy': "default-src 'self'",
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end('<html><body><h1>Healthy App</h1></body></html>');
+  });
+
+  const seenLhPresets: string[] = [];
+  const lhJobs = new Map<string, string>();
+  let lhSeq = 0;
+  let browserBaseUrl = '';
+
+  const browserRunnerSrv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+    if (u.pathname === '/lighthouse' && req.method === 'POST') {
+      const body = raw ? (JSON.parse(raw) as { preset?: string }) : {};
+      const preset = body.preset ?? 'desktop';
+      seenLhPresets.push(preset);
+      const id = `lh_${++lhSeq}`;
+      lhJobs.set(id, preset);
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: id }));
+      return;
+    }
+    if (u.pathname.startsWith('/lighthouse/') && req.method === 'GET') {
+      const id = u.pathname.split('/').pop() ?? '';
+      const preset = lhJobs.get(id) ?? 'desktop';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jobId: id,
+          phase: 'passed',
+          report: {
+            url: browserBaseUrl,
+            preset,
+            fetchedAt: new Date().toISOString(),
+            scores: { performance: preset === 'mobile' ? 60 : 96, accessibility: 92, bestPractices: 94, seo: 95 },
+            metrics: { lcpMs: preset === 'mobile' ? 4300 : 900, lcpDisplay: preset === 'mobile' ? '4.3 s' : '0.9 s' },
+            issues:
+              preset === 'mobile'
+                ? [{ id: 'lcp', category: 'performance', title: 'LCP high on 4G', description: 'Slow LCP', score: 0.4 }]
+                : [],
+            summary: `Lighthouse (${preset}) ok`,
+          },
+          htmlReport: '<html>Lighthouse</html>',
+        })
+      );
+      return;
+    }
+    if (u.pathname === '/simulate-ux' && req.method === 'POST') {
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: 'ux_all6' }));
+      return;
+    }
+    if (u.pathname === '/simulate-ux/ux_all6' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jobId: 'ux_all6',
+          phase: 'passed',
+          result: {
+            ok: true,
+            profile: 'slow_3g_disconnect',
+            pageUrl: browserBaseUrl,
+            domContentLoadedMs: 250,
+            consoleErrorCount: 0,
+            pageErrorCount: 0,
+            http5xxCount: 0,
+            duplicatePostCount: 0,
+            offlineRecoveryOk: true,
+            summary: 'Slow-3G UX OK',
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const seenSimPresets: string[] = [];
+  const simJobs = new Map<string, string>();
+  let simSeq = 0;
+  const locustSrv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+    if (u.pathname === '/simulate' && req.method === 'POST') {
+      const body = raw ? (JSON.parse(raw) as { preset?: string }) : {};
+      const preset = body.preset ?? 'smoke_mix';
+      seenSimPresets.push(preset);
+      const id = `sim_${++simSeq}`;
+      simJobs.set(id, preset);
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: id }));
+      return;
+    }
+    if (u.pathname.startsWith('/simulate/') && req.method === 'GET') {
+      const id = u.pathname.split('/').pop() ?? '';
+      const preset = simJobs.get(id) ?? 'smoke_mix';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jobId: id,
+          phase: 'passed',
+          timeline: [{ elapsedSec: 1, users: 40, rps: 60, failRatioPct: preset === 'breakpoint_ramp' ? 8 : 0, p50Ms: 12, p95Ms: 35 }],
+          summary: {
+            totalRequests: preset === 'breakpoint_ramp' ? 400 : 120,
+            totalFailures: preset === 'breakpoint_ramp' ? 32 : 0,
+            avgRps: 45,
+            p50Ms: 14,
+            p95Ms: 42,
+            p99Ms: 65,
+          },
+          personas: [
+            {
+              personaId: 'buyers',
+              personaName: 'Buyers',
+              networkProfile: 'fiber_wifi',
+              requests: 120,
+              failures: preset === 'breakpoint_ramp' ? 12 : 0,
+              failRatePct: preset === 'breakpoint_ramp' ? 10 : 0,
+              p50Ms: 14,
+              p95Ms: 42,
+              avgMs: 18,
+            },
+          ],
+        })
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => targetSrv.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => browserRunnerSrv.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => locustSrv.listen(0, '127.0.0.1', r)),
+  ]);
+  const targetPort = (targetSrv.address() as { port: number }).port;
+  const runnerPort = (browserRunnerSrv.address() as { port: number }).port;
+  const locustPort = (locustSrv.address() as { port: number }).port;
+  const targetUrl = `http://127.0.0.1:${targetPort}`;
+  browserBaseUrl = targetUrl;
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings([`127.0.0.1:${targetPort}`]);
+    await store.saveSettings(settings);
+
+    const mockLlm: LLMClient = {
+      async complete(role) {
+        if (role === 'recon') {
+          return JSON.stringify({
+            routes: [{ method: 'GET', path: '/', authRequired: false, queryParams: [], bodyFields: [] }],
+            forms: [],
+            authBoundaries: [],
+            techStack: { framework: 'node' },
+          });
+        }
+        if (role === 'designer') {
+          return JSON.stringify({
+            testCases: [
+              {
+                type: 'api_security',
+                platform: 'api',
+                target: 'GET /',
+                hypothesis: 'Security headers present',
+                expected_safe_behavior: 'Returns 200 with headers',
+                steps: ['GET /'],
+                params: { method: 'GET', path: '/' },
+              },
+            ],
+            personas: [
+              {
+                id: 'buyers',
+                name: 'Buyers',
+                weightPct: 100,
+                networkProfile: 'fiber_wifi',
+                thinkTimeMinMs: 100,
+                thinkTimeMaxMs: 200,
+                steps: [{ method: 'GET', path: '/' }],
+              },
+            ],
+          });
+        }
+        if (role === 'analyst') {
+          return JSON.stringify({ findings: [], followUpCases: [] });
+        }
+        return JSON.stringify({ chaosRecoverySummary: 'Healthy' });
+      },
+      async testConnectivity(role: AgentRole) {
+        return { role, ok: true, latencyMs: 1, message: 'ok' };
+      },
+    };
+
+    const orchestrator = new RunOrchestrator(
+      store,
+      mockLlm,
+      [],
+      fetch,
+      async () => `http://127.0.0.1:${runnerPort}`,
+      async () => ({
+        browserUrl: `http://127.0.0.1:${runnerPort}`,
+        locustUrl: `http://127.0.0.1:${locustPort}`,
+        toxiproxyUrl: 'http://127.0.0.1:1',
+      })
+    );
+
+    const run = await orchestrator.startRun(
+      {
+        targetUrl,
+        dryRun: false,
+        skipLoad: true,
+        requireApproval: false,
+        browserTestingOptIn: false,
+        browserInternalsOptIn: false,
+        runLighthouse: true,
+        lighthousePresets: ['desktop', 'mobile', 'unthrottled'],
+        runSimulation: true,
+        simulationPresets: ['smoke_mix', 'launch_spike', 'breakpoint_ramp'],
+      },
+      () => {}
+    );
+
+    assert.equal(run.status, 'completed');
+    assert.deepEqual(seenLhPresets, ['desktop', 'mobile', 'unthrottled']);
+    assert.deepEqual(seenSimPresets, ['smoke_mix', 'launch_spike', 'breakpoint_ramp']);
+    assert.equal(run.lighthouseReports?.length, 3);
+    assert.equal(run.simulationReports?.length, 3);
+    assert.equal(run.lighthouseReport?.preset, 'desktop');
+    assert.equal(run.simulationReport?.preset, 'breakpoint_ramp');
+    assert.match(run.report?.executiveSummary ?? '', /Population simulations \(3 profiles/);
+
+    const md = store.formatReportMarkdown(run);
+    assert.match(md, /## Lighthouse Web Audit \(desktop\)/);
+    assert.match(md, /## Lighthouse Web Audit \(mobile\)/);
+    assert.match(md, /## Lighthouse Web Audit \(unthrottled\)/);
+    assert.match(md, /## Population & Network Chaos Simulation \(smoke_mix\)/);
+    assert.match(md, /## Population & Network Chaos Simulation \(launch_spike\)/);
+    assert.match(md, /## Population & Network Chaos Simulation \(breakpoint_ramp\)/);
+  } finally {
+    targetSrv.close();
+    browserRunnerSrv.close();
+    locustSrv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
