@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { app, dialog } from 'electron';
+import type { DockerPreflightResult } from '../shared/types.js';
 
 const exec = promisify(execFile);
 let message = 'Checking Docker…';
@@ -231,3 +232,96 @@ export async function ensureSimulationReady(signal?: AbortSignal): Promise<{
 }
 
 export const storefrontSetup = () => ({ message, busy: Boolean(pending) });
+
+export async function dockerPreflight(
+  startIfNeeded = false,
+  requireSimulation = false
+): Promise<DockerPreflightResult> {
+  const probe = async () => {
+    const [browserReady, locustReady, toxiproxyReady] = await Promise.all([
+      available(storefrontPort),
+      locustAvailable(locustPort),
+      toxiproxyAvailable(toxiproxyPort),
+    ]);
+    const ok = browserReady && (!requireSimulation || (locustReady && toxiproxyReady));
+    return { browserReady, locustReady, toxiproxyReady, ok };
+  };
+
+  const initial = await probe();
+  if (initial.ok) {
+    return {
+      ok: true,
+      state: 'ready',
+      dockerInstalled: true,
+      daemonRunning: true,
+      browserReady: initial.browserReady,
+      locustReady: initial.locustReady,
+      toxiproxyReady: initial.toxiproxyReady,
+      message: requireSimulation
+        ? 'Docker containers ready (Chromium, Locust, Toxiproxy).'
+        : 'Docker browser container ready (Chromium).',
+    };
+  }
+
+  const docker = await findDocker();
+  if (!docker) {
+    return {
+      ok: false,
+      state: 'not_installed',
+      dockerInstalled: false,
+      daemonRunning: false,
+      browserReady: initial.browserReady,
+      locustReady: initial.locustReady,
+      toxiproxyReady: initial.toxiproxyReady,
+      message: 'Docker was not found. Install Docker Desktop, start it, and retry.',
+    };
+  }
+
+  try {
+    await exec(docker, ['info', '--format', '{{.ServerVersion}}'], {
+      windowsHide: true,
+      timeout: 4500,
+    });
+  } catch {
+    return {
+      ok: false,
+      state: 'daemon_down',
+      dockerInstalled: true,
+      daemonRunning: false,
+      browserReady: initial.browserReady,
+      locustReady: initial.locustReady,
+      toxiproxyReady: initial.toxiproxyReady,
+      message: 'Docker is installed, but its engine is unavailable. Start Docker Desktop and retry.',
+    };
+  }
+
+  if (!startIfNeeded) {
+    return {
+      ok: false,
+      state: 'containers_stopped',
+      dockerInstalled: true,
+      daemonRunning: true,
+      browserReady: initial.browserReady,
+      locustReady: initial.locustReady,
+      toxiproxyReady: initial.toxiproxyReady,
+      message: 'Docker Desktop is running; containers need to start before launching checks.',
+    };
+  }
+
+  await connectStorefront();
+  const after = await probe();
+  return {
+    ok: after.ok,
+    state: after.ok ? 'ready' : 'error',
+    dockerInstalled: true,
+    daemonRunning: true,
+    browserReady: after.browserReady,
+    locustReady: after.locustReady,
+    toxiproxyReady: after.toxiproxyReady,
+    message: after.ok
+      ? requireSimulation
+        ? 'Docker containers started and ready (Chromium, Locust, Toxiproxy).'
+        : 'Docker browser container started and ready.'
+      : message || 'The containers started, but services did not become ready. Check Docker Desktop and retry.',
+  };
+}

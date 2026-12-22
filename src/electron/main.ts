@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage } from 'electron';
 import {
   connectStorefront,
+  dockerPreflight,
   ensureBrowserRunnerReady,
   ensureSimulationReady,
   simulationStatus,
@@ -25,6 +26,7 @@ import {
   AppSettings,
   GatewayPoolEntry,
   LighthousePreset,
+  RunResumeOptions,
   RunStartOptions,
   SimulationPreset,
   TargetProject,
@@ -144,6 +146,11 @@ function registerIpcHandlers(): void {
       }
     }
   );
+  ipcMain.handle(
+    'docker:preflight',
+    (_ev, startIfNeeded = false, requireSimulation = false) =>
+      dockerPreflight(Boolean(startIfNeeded), Boolean(requireSimulation))
+  );
   ipcMain.handle('simulation:status', () => simulationStatus());
   ipcMain.handle(
     'simulation:run',
@@ -233,6 +240,14 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('run:start', (_ev, options: RunStartOptions) =>
     orchestrator.startRun(options, (event) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('monitor:event', event);
+      }
+    })
+  );
+
+  ipcMain.handle('run:resume', (_ev, runId: string, options?: RunResumeOptions) =>
+    orchestrator.resumeRun(runId, options ?? {}, (event) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('monitor:event', event);
       }

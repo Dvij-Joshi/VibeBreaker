@@ -8,10 +8,12 @@ import {
   parseManifestRolesFromYaml,
 } from '../shared/manifestRoles';
 import { estimateAuditTokenUsage } from '../shared/tokenEstimate';
+import { getResumableRunSummary, ResumableRunSummary } from '../shared/caseOutcomes';
 import {
   AgentLLMConfig,
   AppSettings,
   AttackSurfaceRole,
+  DockerPreflightResult,
   GatewayUsageEvent,
   LighthousePreset,
   MonitorEvent,
@@ -390,6 +392,30 @@ export function App() {
     roles: AttackSurfaceRole[];
     integrations: TargetServiceIntegration[];
   } | null>(null);
+  const [selectedResumeRunId, setSelectedResumeRunId] = useState<string | null>(null);
+  const [dockerCheckModal, setDockerCheckModal] = useState<{
+    phase: 'checking' | 'starting' | 'needs_action';
+    needsBrowser: boolean;
+    needsSimulation: boolean;
+    result: DockerPreflightResult | null;
+    pendingAction:
+      | {
+          kind: 'launch';
+          override?: {
+            projectId?: string;
+            label?: string;
+            targetUrl: string;
+            manifestYaml?: string;
+            loadRps?: number;
+            loadDurationSec?: number;
+          };
+        }
+      | {
+          kind: 'resume';
+          runId: string;
+          summary: ResumableRunSummary;
+        };
+  } | null>(null);
 
   const configureSectionRef = useRef<HTMLDivElement>(null);
   const checksSectionRef = useRef<HTMLDivElement>(null);
@@ -649,35 +675,9 @@ export function App() {
     }
   };
 
-  const launchAudit = async (
-    override?: {
-      projectId?: string;
-      label?: string;
-      targetUrl: string;
-      manifestYaml?: string;
-      loadRps?: number;
-      loadDurationSec?: number;
-    },
-    skipRolePrompt = false
-  ) => {
-    if (running) return;
-    const effectiveManifest = (override ? override.manifestYaml : manifestYaml)?.trim() || '';
+  const buildActiveAuthAndServiceInputs = (effectiveManifest: string) => {
     const effectiveRoles = parseManifestRolesFromYaml(effectiveManifest);
     const effectiveIntegrations = parseManifestIntegrationsFromYaml(effectiveManifest);
-    if (!skipRolePrompt && !dryRunOverride && (effectiveRoles.length > 0 || effectiveIntegrations.length > 0)) {
-      const missingAnyRoleCreds = effectiveRoles.some((r) => {
-        const cur = roleCredentialsByRole[r.name];
-        return !cur?.identifier?.trim() || !cur?.password;
-      });
-      const missingAnyServiceKeys = effectiveIntegrations.some(
-        (svc) => !serviceKeysById[svc.id]?.apiKey?.trim()
-      );
-      if (missingAnyRoleCreds || missingAnyServiceKeys) {
-        setRolePromptModal({ override, roles: effectiveRoles, integrations: effectiveIntegrations });
-        return;
-      }
-    }
-
     const activeRoleCreds: RoleCredentialInput[] = [];
     for (const r of effectiveRoles) {
       const cur = roleCredentialsByRole[r.name];
@@ -687,7 +687,9 @@ export function App() {
           privilegeLevel: r.privilegeLevel,
           identifier: cur.identifier.trim(),
           password: cur.password,
-          ...(cur.loginRoute?.trim() || r.loginRoute ? { loginRoute: cur.loginRoute?.trim() || r.loginRoute } : {}),
+          ...(cur.loginRoute?.trim() || r.loginRoute
+            ? { loginRoute: cur.loginRoute?.trim() || r.loginRoute }
+            : {}),
         });
       }
     }
@@ -739,6 +741,99 @@ export function App() {
         }
       }
     }
+    return { activeRoleCreds, activeServiceKeys };
+  };
+
+  const verifyDockerBeforeLaunch = async (
+    needsBrowser: boolean,
+    needsSimulation: boolean,
+    pendingAction: NonNullable<typeof dockerCheckModal>['pendingAction']
+  ): Promise<boolean> => {
+    if (!needsBrowser && !needsSimulation) return true;
+    setDockerCheckModal({
+      phase: 'checking',
+      needsBrowser,
+      needsSimulation,
+      result: null,
+      pendingAction,
+    });
+    try {
+      const initial = await api.checkDockerPreflight(false, needsSimulation);
+      if (initial.ok) {
+        setDockerCheckModal(null);
+        return true;
+      }
+      if (initial.state === 'containers_stopped') {
+        setDockerCheckModal((prev) => (prev ? { ...prev, phase: 'starting', result: initial } : null));
+        const started = await api.checkDockerPreflight(true, needsSimulation);
+        if (started.ok) {
+          setDockerCheckModal(null);
+          return true;
+        }
+        setDockerCheckModal((prev) =>
+          prev ? { ...prev, phase: 'needs_action', result: started } : null
+        );
+        return false;
+      }
+      setDockerCheckModal((prev) =>
+        prev ? { ...prev, phase: 'needs_action', result: initial } : null
+      );
+      return false;
+    } catch (err) {
+      setDockerCheckModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              phase: 'needs_action',
+              result: {
+                ok: false,
+                state: 'error',
+                dockerInstalled: false,
+                daemonRunning: false,
+                browserReady: false,
+                locustReady: false,
+                toxiproxyReady: false,
+                message: err instanceof Error ? err.message : String(err),
+              },
+            }
+          : null
+      );
+      return false;
+    }
+  };
+
+  const launchAudit = async (
+    override?: {
+      projectId?: string;
+      label?: string;
+      targetUrl: string;
+      manifestYaml?: string;
+      loadRps?: number;
+      loadDurationSec?: number;
+    },
+    skipRolePrompt = false,
+    skipDockerCheck = false,
+    disableDockerChecks = false
+  ) => {
+    if (running) return;
+    const effectiveManifest = (override ? override.manifestYaml : manifestYaml)?.trim() || '';
+    const effectiveRoles = parseManifestRolesFromYaml(effectiveManifest);
+    const effectiveIntegrations = parseManifestIntegrationsFromYaml(effectiveManifest);
+    if (!skipRolePrompt && !dryRunOverride && (effectiveRoles.length > 0 || effectiveIntegrations.length > 0)) {
+      const missingAnyRoleCreds = effectiveRoles.some((r) => {
+        const cur = roleCredentialsByRole[r.name];
+        return !cur?.identifier?.trim() || !cur?.password;
+      });
+      const missingAnyServiceKeys = effectiveIntegrations.some(
+        (svc) => !serviceKeysById[svc.id]?.apiKey?.trim()
+      );
+      if (missingAnyRoleCreds || missingAnyServiceKeys) {
+        setRolePromptModal({ override, roles: effectiveRoles, integrations: effectiveIntegrations });
+        return;
+      }
+    }
+
+    const { activeRoleCreds, activeServiceKeys } = buildActiveAuthAndServiceInputs(effectiveManifest);
 
     const projectId = override?.projectId ?? activeProject?.id ?? null;
     const effectiveRunUrl = (override?.targetUrl ?? targetUrl).trim();
@@ -758,6 +853,20 @@ export function App() {
         .catch(() => {});
     }
     setRolePromptModal(null);
+    const effBrowserTesting = disableDockerChecks ? false : browserTesting;
+    const effBrowserInternals = disableDockerChecks ? false : browserInternals;
+    const effRunLighthouse = disableDockerChecks ? false : runLighthouse;
+    const effRunSimulation = disableDockerChecks ? false : runSimulation;
+    const needsDockerBrowser =
+      !dryRunOverride && (effBrowserTesting || effBrowserInternals || effRunLighthouse);
+    const needsDockerSimulation = !dryRunOverride && effRunSimulation;
+    if (!skipDockerCheck && (needsDockerBrowser || needsDockerSimulation)) {
+      const dockerReady = await verifyDockerBeforeLaunch(needsDockerBrowser, needsDockerSimulation, {
+        kind: 'launch',
+        override,
+      });
+      if (!dockerReady) return;
+    }
     setErrorMsg(null);
     setMonitorCleared(false);
     setBufferedEvents([]);
@@ -776,15 +885,15 @@ export function App() {
         ...(activeRoleCreds.length > 0 ? { roleCredentials: activeRoleCreds } : {}),
         ...(activeServiceKeys.length > 0 ? { serviceKeys: activeServiceKeys } : {}),
         dryRun: dryRunOverride,
-        browserTestingOptIn: browserTesting,
-        browserInternalsOptIn: browserInternals,
+        browserTestingOptIn: effBrowserTesting,
+        browserInternalsOptIn: effBrowserInternals,
         loadRps: override?.loadRps ?? loadRps,
         loadDurationSec: override?.loadDurationSec ?? loadDurationSec,
         skipLoad,
-        runLighthouse,
+        runLighthouse: effRunLighthouse,
         lighthousePreset: lighthousePresets[0] ?? 'desktop',
         lighthousePresets,
-        runSimulation,
+        runSimulation: effRunSimulation,
         simulationPreset: simulationPresets[0] ?? 'smoke_mix',
         simulationPresets,
         simulationContainerName: simulationContainer.trim() || undefined,
@@ -852,6 +961,90 @@ export function App() {
     setBufferedEvents([]);
     setBufferedBrowserFrame(null);
     setElapsedMs(0);
+  };
+
+  const executeResume = async (
+    runId: string,
+    skipDockerCheck = false,
+    disableDockerChecks = false
+  ) => {
+    if (running) return;
+    const targetRun = runs.find((r) => r.id === runId);
+    if (!targetRun) return;
+    const getRetryCount = (s: ResumableRunSummary) =>
+      s.retryCaseIds.length + s.failedLighthousePresets.length + s.failedSimulationPresets.length;
+    const summary = getResumableRunSummary(targetRun);
+    if (targetRun.dryRun || getRetryCount(summary) === 0) return;
+
+    const needsBrowser = !disableDockerChecks && summary.needsDockerBrowser;
+    const needsSim = !disableDockerChecks && summary.needsDockerSimulation;
+    if (!skipDockerCheck && (needsBrowser || needsSim)) {
+      const dockerReady = await verifyDockerBeforeLaunch(needsBrowser, needsSim, {
+        kind: 'resume',
+        runId,
+        summary,
+      });
+      if (!dockerReady) return;
+    }
+
+    const effectiveManifest = manifestYaml.trim() || activeProject?.manifestYaml?.trim() || '';
+    const { activeRoleCreds, activeServiceKeys } = buildActiveAuthAndServiceInputs(effectiveManifest);
+    const snap = targetRun.launchSnapshot;
+    const runProjectId = targetRun.projectId ?? activeProject?.id ?? null;
+
+    setErrorMsg(null);
+    setMonitorCleared(false);
+    setBufferedEvents([]);
+    setBufferedBrowserFrame(null);
+    setPendingApproval(null);
+    setApprovalFeedback('');
+    setElapsedMs(0);
+    setMonitorRun({
+      projectId: runProjectId,
+      targetUrl: targetRun.targetUrl,
+      status: 'running',
+      startedAt: Date.now(),
+    });
+    setTab('monitor');
+
+    try {
+      const resumed = await api.resumeRun(targetRun.id, {
+        ...(effectiveManifest ? { manifestYaml: effectiveManifest } : {}),
+        ...(activeRoleCreds.length > 0 ? { roleCredentials: activeRoleCreds } : {}),
+        ...(activeServiceKeys.length > 0 ? { serviceKeys: activeServiceKeys } : {}),
+        browserTestingOptIn: disableDockerChecks ? false : (snap?.browserTestingOptIn ?? browserTesting),
+        browserInternalsOptIn: disableDockerChecks
+          ? false
+          : (snap?.browserInternalsOptIn ?? browserInternals),
+        runLighthouse: disableDockerChecks ? false : (snap?.runLighthouse ?? summary.failedLighthousePresets.length > 0),
+        lighthousePresets: summary.failedLighthousePresets,
+        runSimulation: disableDockerChecks ? false : (snap?.runSimulation ?? summary.failedSimulationPresets.length > 0),
+        simulationPresets: summary.failedSimulationPresets,
+        simulationContainerName:
+          snap?.simulationContainerName ?? (simulationContainer.trim() || undefined),
+      });
+      setMonitorRun({
+        projectId: resumed.projectId ?? runProjectId,
+        targetUrl: resumed.targetUrl,
+        status: resumed.status,
+        error: resumed.error,
+      });
+      try {
+        await refreshData(resumed.id);
+      } catch (err) {
+        setErrorMsg(
+          `Could not refresh run history. ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    } catch (err) {
+      setPendingApproval(null);
+      setMonitorRun({
+        projectId: runProjectId,
+        targetUrl: targetRun.targetUrl,
+        status: 'failed',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   };
 
   const handleDeleteRun = async (runId: string) => {
@@ -1097,6 +1290,39 @@ export function App() {
   const gatewayPoolKeyOptions = useMemo(
     () => (settings?.gateway?.pool ?? []).filter((e) => e.enabled && Boolean(e.apiKey?.trim())),
     [settings]
+  );
+
+  const resumableProjectRuns = useMemo(
+    () =>
+      projectRuns
+        .map((run) => ({ run, summary: getResumableRunSummary(run) }))
+        .filter(
+          (entry) =>
+            !entry.run.dryRun &&
+            entry.summary.retryCaseIds.length +
+              entry.summary.failedLighthousePresets.length +
+              entry.summary.failedSimulationPresets.length >
+              0
+        ),
+    [projectRuns]
+  );
+
+  const selectedResumableEntry = useMemo(
+    () =>
+      resumableProjectRuns.find((entry) => entry.run.id === selectedResumeRunId) ??
+      resumableProjectRuns[0] ??
+      null,
+    [resumableProjectRuns, selectedResumeRunId]
+  );
+
+  const activeMonitorFullRun = useMemo(
+    () => (running || monitorCleared ? null : activeRun),
+    [running, monitorCleared, activeRun]
+  );
+
+  const activeMonitorResumable = useMemo(
+    () => (activeMonitorFullRun ? getResumableRunSummary(activeMonitorFullRun) : null),
+    [activeMonitorFullRun]
   );
 
   const handleTestServiceKey = async (svc: TargetServiceIntegration, rawApiKey: string) => {
@@ -1664,6 +1890,51 @@ export function App() {
 
                   <div className="runner-form-layout">
                     <div className="runner-form-column">
+                      {resumableProjectRuns.length > 0 && selectedResumableEntry && (
+                        <div className="card stack-sm" style={{ marginBottom: 14, borderColor: 'var(--border-accent, rgba(245, 196, 81, 0.5))' }}>
+                          <div className="row between wrap gap-sm">
+                            <div>
+                              <strong>Continue from errors</strong>
+                              <div className="tiny muted">
+                                Resume an incomplete audit without re-running Recon or already-verified API checks.
+                              </div>
+                            </div>
+                            <span className="pill pill-warn">
+                              {selectedResumableEntry.summary.retryCaseIds.length} cases ·{' '}
+                              {selectedResumableEntry.summary.failedLighthousePresets.length +
+                                selectedResumableEntry.summary.failedSimulationPresets.length}{' '}
+                              profiles to retry
+                            </span>
+                          </div>
+                          <div className="row wrap gap-xs">
+                            <select
+                              aria-label="Select incomplete audit to continue from errors"
+                              className="run-picker"
+                              style={{ flex: '1 1 260px' }}
+                              value={selectedResumableEntry.run.id}
+                              onChange={(e) => setSelectedResumeRunId(e.target.value)}
+                            >
+                              {resumableProjectRuns.map(({ run, summary }) => (
+                                <option key={run.id} value={run.id}>
+                                  {formatRunName(run)} — {summary.retryCaseIds.length} retry cases
+                                  {summary.failedLighthousePresets.length + summary.failedSimulationPresets.length > 0
+                                    ? ` + ${summary.failedLighthousePresets.length + summary.failedSimulationPresets.length} failed profiles`
+                                    : ''}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="primary-btn"
+                              disabled={running}
+                              onClick={() => void executeResume(selectedResumableEntry.run.id)}
+                            >
+                              <PlayTriangleIcon size={13} />
+                              <span>Continue from errors</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       {/* Top Stepper + Run settings */}
                       <div className="runner-stage-shell" ref={configureSectionRef}>
                         <nav className="runner-stepper" aria-label="Audit configuration steps">
@@ -3372,8 +3643,35 @@ export function App() {
                   <CollapsibleSection open={Boolean(monitorError)}>
                     {monitorError && (
                       <div className="alert-error" role="alert">
-                        <strong>{jsonError ? 'Unable to read JSON' : 'Audit error'}</strong>
-                        <div>{monitorError}</div>
+                        <div className="row between wrap gap-sm">
+                          <div>
+                            <strong>{jsonError ? 'Unable to read JSON' : 'Audit error'}</strong>
+                            <div>{monitorError}</div>
+                          </div>
+                          {!running &&
+                            activeMonitorFullRun &&
+                            !activeMonitorFullRun.dryRun &&
+                            activeMonitorResumable &&
+                            activeMonitorResumable.retryCaseIds.length +
+                              activeMonitorResumable.failedLighthousePresets.length +
+                              activeMonitorResumable.failedSimulationPresets.length >
+                              0 && (
+                              <button
+                                type="button"
+                                className="ghost-btn small"
+                                onClick={() => void executeResume(activeMonitorFullRun.id)}
+                              >
+                                <PlayTriangleIcon size={12} />
+                                <span>
+                                  Continue from errors (
+                                  {activeMonitorResumable.retryCaseIds.length +
+                                    activeMonitorResumable.failedLighthousePresets.length +
+                                    activeMonitorResumable.failedSimulationPresets.length}
+                                  )
+                                </span>
+                              </button>
+                            )}
+                        </div>
                       </div>
                     )}
                   </CollapsibleSection>
@@ -3739,6 +4037,145 @@ export function App() {
               <pre>{artifactModal.body}</pre>
             )}
           </>
+        )}
+      </ModalDialog>
+
+      <ModalDialog
+        open={Boolean(dockerCheckModal)}
+        onClose={() => {
+          if (dockerCheckModal?.phase === 'needs_action') setDockerCheckModal(null);
+        }}
+        ariaLabel="Checking Docker status"
+      >
+        {dockerCheckModal && (
+          <div className="stack-md">
+            <div className="row between gap-sm">
+              <div className="row gap-xs">
+                <ServerIcon size={18} />
+                <h2 style={{ margin: 0 }}>
+                  {dockerCheckModal.phase === 'checking'
+                    ? 'Checking Docker status...'
+                    : dockerCheckModal.phase === 'starting'
+                      ? 'Starting Docker containers...'
+                      : 'Docker required for selected checks'}
+                </h2>
+              </div>
+              {dockerCheckModal.phase === 'needs_action' && (
+                <button
+                  type="button"
+                  className="ghost-btn small"
+                  onClick={() => setDockerCheckModal(null)}
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+
+            {dockerCheckModal.phase !== 'needs_action' ? (
+              <div className="stack-sm">
+                <p className="muted" style={{ margin: 0 }}>
+                  {dockerCheckModal.phase === 'checking'
+                    ? 'Verifying that Docker Desktop and the required browser / traffic simulation containers are running before spending LLM tokens.'
+                    : 'Docker Desktop is awake. Booting the browser / simulation containers now...'}
+                </p>
+                <div className="row wrap gap-xs">
+                  {dockerCheckModal.needsBrowser && (
+                    <span className="pill">Browser / Lighthouse container</span>
+                  )}
+                  {dockerCheckModal.needsSimulation && (
+                    <span className="pill">Locust / Toxiproxy containers</span>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="stack-sm">
+                <div className="alert-error" role="alert">
+                  {dockerCheckModal.result?.message ||
+                    'Docker is not available for the enabled browser or traffic checks.'}
+                </div>
+                <div className="row wrap gap-xs tiny muted">
+                  <span className={`pill ${dockerCheckModal.result?.dockerInstalled ? 'sev-low' : 'sev-high'}`}>
+                    Docker CLI: {dockerCheckModal.result?.dockerInstalled ? 'Installed' : 'Missing'}
+                  </span>
+                  <span className={`pill ${dockerCheckModal.result?.daemonRunning ? 'sev-low' : 'sev-high'}`}>
+                    Engine: {dockerCheckModal.result?.daemonRunning ? 'Running' : 'Stopped'}
+                  </span>
+                  {dockerCheckModal.needsBrowser && (
+                    <span className={`pill ${dockerCheckModal.result?.browserReady ? 'sev-low' : 'pill-warn'}`}>
+                      Browser runner: {dockerCheckModal.result?.browserReady ? 'Ready' : 'Stopped'}
+                    </span>
+                  )}
+                  {dockerCheckModal.needsSimulation && (
+                    <span
+                      className={`pill ${
+                        dockerCheckModal.result?.locustReady && dockerCheckModal.result?.toxiproxyReady
+                          ? 'sev-low'
+                          : 'pill-warn'
+                      }`}
+                    >
+                      Simulation: {dockerCheckModal.result?.locustReady ? 'Ready' : 'Stopped'}
+                    </span>
+                  )}
+                </div>
+                <div className="row between wrap gap-xs" style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => {
+                      const pending = dockerCheckModal.pendingAction;
+                      setDockerCheckModal(null);
+                      if (pending.kind === 'launch') {
+                        void launchAudit(pending.override, true, true, true);
+                      } else {
+                        void executeResume(pending.runId, true, true);
+                      }
+                    }}
+                  >
+                    Run without Docker checks
+                  </button>
+                  <div className="row gap-xs">
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() => setDockerCheckModal(null)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => {
+                        const pending = dockerCheckModal.pendingAction;
+                        const { needsBrowser, needsSimulation } = dockerCheckModal;
+                        void (async () => {
+                          setDockerCheckModal((prev) =>
+                            prev ? { ...prev, phase: 'checking' } : null
+                          );
+                          const retried = await api.checkDockerPreflight(true, needsSimulation);
+                          if (retried.ok) {
+                            setDockerCheckModal(null);
+                            if (pending.kind === 'launch') {
+                              void launchAudit(pending.override, true, true, false);
+                            } else {
+                              void executeResume(pending.runId, true, false);
+                            }
+                          } else {
+                            void needsBrowser;
+                            setDockerCheckModal((prev) =>
+                              prev ? { ...prev, phase: 'needs_action', result: retried } : null
+                            );
+                          }
+                        })();
+                      }}
+                    >
+                      <ZapIcon size={13} />
+                      <span>Re-check Docker &amp; Continue</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
         )}
       </ModalDialog>
     </div>

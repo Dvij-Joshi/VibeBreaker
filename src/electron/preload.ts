@@ -4,6 +4,7 @@ import {
   AgentRole,
   AppSettings,
   ConnectivityResult,
+  DockerPreflightResult,
   GatewayEntryHealth,
   GatewayPoolEntry,
   GatewayTestResult,
@@ -13,6 +14,7 @@ import {
   ModelListResult,
   MonitorEvent,
   RunRecord,
+  RunResumeOptions,
   RunStartOptions,
   SimulationPreset,
   SimulationReport,
@@ -27,6 +29,7 @@ export interface AetherDesktopAPI {
   storefrontCheck(start: boolean): Promise<{ phase: 'idle' | 'running' | 'passed' | 'failed'; step: string; frame: string | null;
     checks?: Array<{ name: string; status: string; detail: string }> }>;
   runLighthouseCheck(targetUrl: string, preset?: LighthousePreset): Promise<LighthouseAuditReport>;
+  checkDockerPreflight(startIfNeeded?: boolean, requireSimulation?: boolean): Promise<DockerPreflightResult>;
   simulationStatus(): Promise<{
     browserReady: boolean;
     locustReady: boolean;
@@ -52,6 +55,7 @@ export interface AetherDesktopAPI {
   deleteProject(projectId: string): Promise<TargetProject[]>;
   reorderProjects(orderedIds: string[]): Promise<TargetProject[]>;
   startRun(options: RunStartOptions): Promise<RunRecord>;
+  resumeRun(runId: string, options?: RunResumeOptions): Promise<RunRecord>;
   approveRun(runId: string, approvedCases?: TestCase[]): Promise<boolean>;
   reviseRun(runId: string, feedback: string, editedCases?: TestCase[]): Promise<TestCase[]>;
   killRun(): Promise<boolean>;
@@ -72,6 +76,8 @@ const api: AetherDesktopAPI = {
   storefrontCheck: (start) => ipcRenderer.invoke('storefront:check', start),
   runLighthouseCheck: (targetUrl, preset = 'desktop') =>
     ipcRenderer.invoke('lighthouse:run', targetUrl, preset),
+  checkDockerPreflight: (startIfNeeded = false, requireSimulation = false) =>
+    ipcRenderer.invoke('docker:preflight', startIfNeeded, requireSimulation),
   simulationStatus: () => ipcRenderer.invoke('simulation:status'),
   runSimulationCheck: (options) => ipcRenderer.invoke('simulation:run', options),
   getSettings: () => ipcRenderer.invoke('settings:get'),
@@ -87,6 +93,7 @@ const api: AetherDesktopAPI = {
   deleteProject: (projectId) => ipcRenderer.invoke('projects:delete', projectId),
   reorderProjects: (orderedIds) => ipcRenderer.invoke('projects:reorder', orderedIds),
   startRun: (options) => ipcRenderer.invoke('run:start', options),
+  resumeRun: (runId, options) => ipcRenderer.invoke('run:resume', runId, options),
   approveRun: (runId, approvedCases) => ipcRenderer.invoke('run:approve', runId, approvedCases),
   reviseRun: (runId, feedback, editedCases) => ipcRenderer.invoke('run:revise', runId, feedback, editedCases),
   killRun: () => ipcRenderer.invoke('run:kill'),

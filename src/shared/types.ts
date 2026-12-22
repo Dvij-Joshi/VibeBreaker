@@ -621,6 +621,20 @@ export interface FinalReport {
 
 export type RunStatus = 'running' | 'awaiting_approval' | 'completed' | 'aborted' | 'failed';
 
+export interface RunLaunchSnapshot {
+  dryRun?: boolean;
+  skipLoad?: boolean;
+  browserTestingOptIn?: boolean;
+  browserInternalsOptIn?: boolean;
+  runLighthouse?: boolean;
+  lighthousePresets?: LighthousePreset[];
+  runSimulation?: boolean;
+  simulationPresets?: SimulationPreset[];
+  simulationContainerName?: string;
+  loadRps?: number;
+  loadDurationSec?: number;
+}
+
 export interface RunRecord {
   monitorEvents?: MonitorEvent[];
   projectId?: string;
@@ -633,6 +647,7 @@ export interface RunRecord {
   startedAt: string;
   endedAt?: string;
   error?: string;
+  launchSnapshot?: RunLaunchSnapshot;
   attackSurface?: AttackSurfaceMap;
   testCases: TestCase[];
   results: ExecutionResult[];
@@ -714,6 +729,30 @@ export interface RunStartOptions {
   simulationPreset?: SimulationPreset;
   simulationPresets?: SimulationPreset[];
   simulationContainerName?: string;
+}
+
+export interface RunResumeOptions {
+  manifestYaml?: string;
+  roleCredentials?: RoleCredentialInput[];
+  serviceKeys?: TargetServiceKeyInput[];
+  browserTestingOptIn?: boolean;
+  browserInternalsOptIn?: boolean;
+  runLighthouse?: boolean;
+  lighthousePresets?: LighthousePreset[];
+  runSimulation?: boolean;
+  simulationPresets?: SimulationPreset[];
+  simulationContainerName?: string;
+}
+
+export interface DockerPreflightResult {
+  ok: boolean;
+  state: 'ready' | 'containers_stopped' | 'daemon_down' | 'not_installed' | 'error';
+  dockerInstalled: boolean;
+  daemonRunning: boolean;
+  browserReady: boolean;
+  locustReady: boolean;
+  toxiproxyReady: boolean;
+  message: string;
 }
 
 export interface AuthSessionContext {

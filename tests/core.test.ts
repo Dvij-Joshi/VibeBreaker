@@ -12,7 +12,7 @@ import {
   parseManifestProjectMetaFromYaml,
   parseManifestRolesFromYaml,
 } from '../src/shared/manifestRoles.ts';
-import { splitCaseOutcomes } from '../src/shared/caseOutcomes.ts';
+import { getResumableRunSummary, splitCaseOutcomes } from '../src/shared/caseOutcomes.ts';
 import {
   estimateAuditTokenUsage,
   findLatestMeteredRunBaseline,
@@ -6462,6 +6462,546 @@ test('RunOrchestrator monitors all 6 traffic and device presets end-to-end when 
     assert.match(md, /## Population & Network Chaos Simulation \(launch_spike\)/);
     assert.match(md, /## Population & Network Chaos Simulation \(breakpoint_ramp\)/);
   } finally {
+    targetSrv.close();
+    browserRunnerSrv.close();
+    locustSrv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('getResumableRunSummary identifies errored, blocked, and failed preset work', () => {
+  const baseRun: RunRecord = {
+    id: 'run_resume_detect',
+    targetUrl: 'http://127.0.0.1:4099',
+    startedAt: '2026-12-22T09:00:00.000Z',
+    status: 'completed',
+    dryRun: false,
+    manifestProvided: false,
+    testCases: [
+      {
+        id: 'tc_api_ok',
+        runId: 'run_resume_detect',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /health',
+        hypothesis: 'Health check returns 200',
+        expected_safe_behavior: '200 OK',
+        steps: ['GET /health'],
+        lineage: { source: 'recon', refId: 'r1' },
+        status: 'passed',
+        createdAt: '2026-12-22T09:00:00.000Z',
+      },
+      {
+        id: 'tc_api_vuln',
+        runId: 'run_resume_detect',
+        type: 'api_security',
+        platform: 'api',
+        target: 'GET /api/admin',
+        hypothesis: 'Admin endpoint requires auth',
+        expected_safe_behavior: '401 Unauthorized',
+        steps: ['GET /api/admin'],
+        lineage: { source: 'recon', refId: 'r1' },
+        status: 'failed',
+        createdAt: '2026-12-22T09:00:00.000Z',
+      },
+      {
+        id: 'tc_ui_err',
+        runId: 'run_resume_detect',
+        type: 'ui_security',
+        platform: 'web',
+        target: '/login',
+        hypothesis: 'Check DOM XSS',
+        expected_safe_behavior: 'Escaped cleanly',
+        steps: ['Open /login'],
+        lineage: { source: 'recon', refId: 'r1' },
+        status: 'error',
+        createdAt: '2026-12-22T09:00:00.000Z',
+      },
+      {
+        id: 'tc_api_blocked',
+        runId: 'run_resume_detect',
+        type: 'api_security',
+        platform: 'api',
+        target: 'POST /api/ai/chat',
+        hypothesis: 'AI chat enforces rate limit',
+        expected_safe_behavior: '429 on burst',
+        steps: ['POST /api/ai/chat'],
+        lineage: { source: 'recon', refId: 'r1' },
+        status: 'inconclusive',
+        createdAt: '2026-12-22T09:00:00.000Z',
+      },
+    ],
+    results: [
+      {
+        testCaseId: 'tc_api_ok',
+        runId: 'run_resume_detect',
+        executor: 'ApiExecutor',
+        type: 'api_security',
+        ok: true,
+        summary: 'Passed',
+        latencyMs: 12,
+        evidenceKeys: [],
+        timestamp: '2026-12-22T09:00:01.000Z',
+      },
+      {
+        testCaseId: 'tc_api_vuln',
+        runId: 'run_resume_detect',
+        executor: 'ApiExecutor',
+        type: 'api_security',
+        ok: false,
+        summary: 'Confirmed IDOR on /api/admin',
+        latencyMs: 15,
+        evidenceKeys: [],
+        timestamp: '2026-12-22T09:00:02.000Z',
+      },
+      {
+        testCaseId: 'tc_ui_err',
+        runId: 'run_resume_detect',
+        executor: 'Browser Agent',
+        type: 'ui_security',
+        ok: false,
+        summary: 'Executor error: Docker daemon not running',
+        latencyMs: 0,
+        evidenceKeys: [],
+        timestamp: '2026-12-22T09:00:03.000Z',
+      },
+      {
+        testCaseId: 'tc_api_blocked',
+        runId: 'run_resume_detect',
+        executor: 'ApiExecutor',
+        type: 'api_security',
+        ok: false,
+        inconclusiveReason: 'Groq API key not configured',
+        summary: 'Blocked: Groq API key not configured',
+        latencyMs: 4,
+        evidenceKeys: [],
+        timestamp: '2026-12-22T09:00:04.000Z',
+      },
+    ],
+    findings: [],
+    faultEvents: [],
+    lighthouseReports: [
+      {
+        url: 'http://127.0.0.1:4099',
+        preset: 'desktop',
+        fetchedAt: '2026-12-22T09:00:05.000Z',
+        scores: { performance: 0.9, accessibility: 0.9, bestPractices: 0.9, seo: 0.9 },
+        metrics: {},
+        issues: [],
+        summary: 'Desktop OK',
+      },
+      {
+        url: 'http://127.0.0.1:4099',
+        preset: 'mobile',
+        fetchedAt: '2026-12-22T09:00:06.000Z',
+        scores: { performance: 0, accessibility: 0, bestPractices: 0, seo: 0 },
+        metrics: {},
+        issues: [],
+        summary: 'Lighthouse failed',
+        error: 'Docker container not responding',
+      },
+    ],
+    simulationReports: [
+      {
+        preset: 'smoke_mix',
+        targetUrl: 'http://127.0.0.1:4099',
+        startedAt: '2026-12-22T09:00:07.000Z',
+        endedAt: '2026-12-22T09:00:08.000Z',
+        durationSec: 1,
+        targetUsers: 40,
+        spawnRatePerSec: 10,
+        totalRequests: 100,
+        totalFailures: 0,
+        failRatePct: 0,
+        peakRps: 50,
+        avgRps: 45,
+        p50Ms: 10,
+        p95Ms: 25,
+        p99Ms: 35,
+        toxiproxyUsed: false,
+        verdict: 'Healthy',
+        personas: [],
+        timeline: [],
+      },
+      {
+        preset: 'breakpoint_ramp',
+        targetUrl: 'http://127.0.0.1:4099',
+        startedAt: '2026-12-22T09:00:09.000Z',
+        endedAt: '2026-12-22T09:00:09.000Z',
+        durationSec: 0,
+        targetUsers: 0,
+        spawnRatePerSec: 0,
+        totalRequests: 0,
+        totalFailures: 0,
+        failRatePct: 0,
+        peakRps: 0,
+        avgRps: 0,
+        p50Ms: 0,
+        p95Ms: 0,
+        p99Ms: 0,
+        toxiproxyUsed: false,
+        verdict: 'Docker engine unavailable',
+        personas: [],
+        timeline: [],
+        error: 'Docker engine unavailable',
+      },
+    ],
+    launchSnapshot: {
+      loadRps: 20,
+      loadDurationSec: 2,
+      skipLoad: true,
+      browserTestingOptIn: true,
+      browserInternalsOptIn: false,
+      runLighthouse: true,
+      lighthousePresets: ['desktop', 'mobile'],
+      runSimulation: true,
+      simulationPresets: ['smoke_mix', 'breakpoint_ramp'],
+    },
+  };
+
+  const summary = getResumableRunSummary(baseRun);
+  assert.deepEqual(summary.retryCaseIds, ['tc_ui_err', 'tc_api_blocked']);
+  assert.deepEqual(summary.failedLighthousePresets, ['mobile']);
+  assert.deepEqual(summary.failedSimulationPresets, ['breakpoint_ramp']);
+  assert.equal(summary.needsDockerBrowser, true);
+  assert.equal(summary.needsDockerSimulation, true);
+
+  const cleanRun: RunRecord = {
+    ...baseRun,
+    testCases: baseRun.testCases.slice(0, 2),
+    results: baseRun.results.slice(0, 2),
+    lighthouseReports: [baseRun.lighthouseReports![0]],
+    simulationReports: [baseRun.simulationReports![0]],
+    launchSnapshot: {
+      ...baseRun.launchSnapshot!,
+      lighthousePresets: ['desktop'],
+      simulationPresets: ['smoke_mix'],
+    },
+  };
+  const cleanSummary = getResumableRunSummary(cleanRun);
+  assert.deepEqual(cleanSummary.retryCaseIds, []);
+  assert.deepEqual(cleanSummary.failedLighthousePresets, []);
+  assert.deepEqual(cleanSummary.failedSimulationPresets, []);
+  assert.equal(cleanSummary.needsDockerBrowser, false);
+  assert.equal(cleanSummary.needsDockerSimulation, false);
+});
+
+test('RunOrchestrator.resumeRun retries only errored cases and failed presets without re-running recon or verified cases', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-resume-test-'));
+  let apiTargetHits = 0;
+  const targetSrv = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (u.pathname !== '/') {
+      res.writeHead(404).end();
+      return;
+    }
+    apiTargetHits += 1;
+    res.writeHead(200, {
+      'Content-Type': 'text/html',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end('<html><body><h1>Healthy App</h1></body></html>');
+  });
+
+  let resumedMode = false;
+  const lhRequestedPresets: string[] = [];
+  const lhJobs = new Map<string, string>();
+  let lhSeq = 0;
+  const browserRunnerSrv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (u.pathname === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (u.pathname === '/lighthouse' && req.method === 'POST') {
+      const body = raw ? (JSON.parse(raw) as { preset?: string }) : {};
+      const preset = body.preset ?? 'desktop';
+      lhRequestedPresets.push(preset);
+      if (preset === 'mobile' && !resumedMode) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Docker browser crashed for mobile preset' }));
+        return;
+      }
+      const id = `lh_r_${++lhSeq}`;
+      lhJobs.set(id, preset);
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: id }));
+      return;
+    }
+    if (u.pathname.startsWith('/lighthouse/') && req.method === 'GET') {
+      const id = u.pathname.split('/').pop() ?? '';
+      const preset = lhJobs.get(id) ?? 'desktop';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jobId: id,
+          phase: 'passed',
+          report: {
+            url: targetUrl,
+            preset,
+            fetchedAt: new Date().toISOString(),
+            scores: { performance: 91, accessibility: 95, bestPractices: 93, seo: 92 },
+            metrics: { lcpMs: 1100, cls: 0.01 },
+            issues: [],
+            summary: `Lighthouse (${preset}) ok`,
+          },
+          htmlReport: '<html>Lighthouse OK</html>',
+        })
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const simRequestedPresets: string[] = [];
+  const simJobs = new Map<string, string>();
+  let simSeq = 0;
+  const locustSrv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (u.pathname === '/simulate' && req.method === 'POST') {
+      const body = raw ? (JSON.parse(raw) as { preset?: string }) : {};
+      const preset = body.preset ?? 'smoke_mix';
+      simRequestedPresets.push(preset);
+      if (preset === 'breakpoint_ramp' && !resumedMode) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Docker Locust engine unavailable' }));
+        return;
+      }
+      const id = `sim_r_${++simSeq}`;
+      simJobs.set(id, preset);
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobId: id }));
+      return;
+    }
+    if (u.pathname.startsWith('/simulate/') && req.method === 'GET') {
+      const id = u.pathname.split('/').pop() ?? '';
+      const preset = simJobs.get(id) ?? 'smoke_mix';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jobId: id,
+          phase: 'passed',
+          timeline: [{ elapsedSec: 1, users: 40, rps: 55, failRatioPct: 0, p50Ms: 12, p95Ms: 28 }],
+          summary: { totalRequests: 100, totalFailures: 0, avgRps: 45, p50Ms: 12, p95Ms: 28, p99Ms: 40 },
+          personas: [
+            {
+              personaId: 'buyers',
+              personaName: 'Buyers',
+              networkProfile: 'fiber_wifi',
+              requests: 100,
+              failures: 0,
+              failRatePct: 0,
+              p50Ms: 12,
+              p95Ms: 28,
+              avgMs: 16,
+            },
+          ],
+        })
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => targetSrv.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => browserRunnerSrv.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => locustSrv.listen(0, '127.0.0.1', r)),
+  ]);
+  const targetPort = (targetSrv.address() as { port: number }).port;
+  const runnerPort = (browserRunnerSrv.address() as { port: number }).port;
+  const locustPort = (locustSrv.address() as { port: number }).port;
+  const targetUrl = `http://127.0.0.1:${targetPort}`;
+
+  let browserCalls = 0;
+  registerBrowserExecutor({
+    name: 'ResumeMockBrowser',
+    supports: (tc) => tc.type === 'ui_security',
+    execute: async (tc, ctx) => {
+      browserCalls += 1;
+      if (!resumedMode) {
+        throw new Error('Browser container offline on first attempt');
+      }
+      return {
+        testCaseId: tc.id,
+        runId: ctx.runId,
+        executor: 'ResumeMockBrowser',
+        type: tc.type,
+        ok: true,
+        summary: 'Browser check recovered on resume',
+        latencyMs: 18,
+        evidenceKeys: [],
+        timestamp: new Date().toISOString(),
+      };
+    },
+  });
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings([`127.0.0.1:${targetPort}`]);
+    await store.saveSettings(settings);
+
+    let reconCalls = 0;
+    let caseDesignCalls = 0;
+    let simPersonaCalls = 0;
+    let analystCalls = 0;
+    const mockLlm: LLMClient = {
+      async complete(role, _config, messages) {
+        if (role === 'recon') {
+          reconCalls += 1;
+          return JSON.stringify({
+            routes: [{ method: 'GET', path: '/', authRequired: false, queryParams: [], bodyFields: [] }],
+            forms: [],
+            authBoundaries: [],
+            techStack: { framework: 'node' },
+          });
+        }
+        if (role === 'designer') {
+          if (messages.some((m) => m.content.includes('synthetic traffic personas'))) {
+            simPersonaCalls += 1;
+          } else {
+            caseDesignCalls += 1;
+          }
+          return JSON.stringify({
+            testCases: [
+              {
+                type: 'api_security',
+                platform: 'api',
+                target: 'GET /',
+                hypothesis: 'Security headers check',
+                expected_safe_behavior: 'Headers present',
+                steps: ['GET /'],
+                params: { method: 'GET', path: '/' },
+              },
+              {
+                type: 'ui_security',
+                platform: 'web',
+                target: '/',
+                hypothesis: 'XSS reflection check',
+                expected_safe_behavior: 'No script execution',
+                steps: ['Visit /'],
+                params: { path: '/' },
+              },
+            ],
+            personas: [
+              {
+                id: 'buyers',
+                name: 'Buyers',
+                weightPct: 100,
+                networkProfile: 'fiber_wifi',
+                thinkTimeMinMs: 100,
+                thinkTimeMaxMs: 200,
+                steps: [{ method: 'GET', path: '/' }],
+              },
+            ],
+          });
+        }
+        if (role === 'analyst') {
+          analystCalls += 1;
+          return JSON.stringify({ findings: [], followUpCases: [] });
+        }
+        return JSON.stringify({ summary: 'Report ok' });
+      },
+      async testConnectivity(role: AgentRole) {
+        return { role, ok: true, latencyMs: 1, message: 'ok' };
+      },
+    };
+
+    const orchestrator = new RunOrchestrator(
+      store,
+      mockLlm,
+      [],
+      fetch,
+      async () => `http://127.0.0.1:${runnerPort}`,
+      async () => ({
+        browserUrl: `http://127.0.0.1:${runnerPort}`,
+        locustUrl: `http://127.0.0.1:${locustPort}`,
+        toxiproxyUrl: 'http://127.0.0.1:1',
+      })
+    );
+
+    const firstRun = await orchestrator.startRun(
+      {
+        targetUrl,
+        dryRun: false,
+        skipLoad: true,
+        requireApproval: false,
+        browserTestingOptIn: true,
+        browserInternalsOptIn: false,
+        runLighthouse: true,
+        lighthousePresets: ['desktop', 'mobile'],
+        runSimulation: true,
+        simulationPresets: ['smoke_mix', 'breakpoint_ramp'],
+      },
+      () => {}
+    );
+
+    assert.equal(reconCalls, 1);
+    assert.equal(caseDesignCalls, 1);
+    assert.equal(simPersonaCalls, 2);
+    const erroredUiCases = firstRun.testCases.filter((t) => t.type === 'ui_security');
+    assert.equal(erroredUiCases.length > 0, true);
+    assert.equal(erroredUiCases.every((t) => t.status === 'error'), true);
+    assert.equal(browserCalls, erroredUiCases.length);
+    const expectedRetryIds = firstRun.testCases
+      .filter((t) => t.status === 'error' || t.status === 'inconclusive' || t.status === 'aborted')
+      .map((t) => t.id);
+    const verifiedApiCases = firstRun.testCases.filter(
+      (t) => t.type === 'api_security' && (t.status === 'passed' || t.status === 'failed')
+    );
+    assert.equal(verifiedApiCases.length > 0, true);
+    const verifiedTimestampsBefore = new Map(
+      verifiedApiCases.map((t) => [t.id, firstRun.results.find((r) => r.testCaseId === t.id)?.timestamp])
+    );
+    const preResumeSummary = getResumableRunSummary(firstRun);
+    assert.deepEqual(preResumeSummary.retryCaseIds, expectedRetryIds);
+    assert.deepEqual(preResumeSummary.failedLighthousePresets, ['mobile']);
+    assert.deepEqual(preResumeSummary.failedSimulationPresets, ['breakpoint_ramp']);
+
+    lhRequestedPresets.length = 0;
+    simRequestedPresets.length = 0;
+    resumedMode = true;
+
+    const resumedRun = await orchestrator.resumeRun(firstRun.id, {}, () => {});
+
+    assert.equal(resumedRun.status, 'completed');
+    assert.equal(reconCalls, 1, 'Recon must not re-run during resume');
+    assert.equal(caseDesignCalls, 1, 'Case designer must not re-design test cases during resume');
+    assert.equal(simPersonaCalls, 3, 'Only failed simulation preset plans personas during resume');
+    for (const tc of verifiedApiCases) {
+      assert.equal(
+        resumedRun.results.find((r) => r.testCaseId === tc.id)?.timestamp,
+        verifiedTimestampsBefore.get(tc.id),
+        `Verified API case ${tc.id} must not re-run`
+      );
+    }
+    void apiTargetHits;
+    assert.equal(browserCalls, erroredUiCases.length * 2, 'Only errored browser cases should retry');
+    assert.deepEqual(lhRequestedPresets, ['mobile'], 'Only failed Lighthouse preset should retry');
+    assert.deepEqual(simRequestedPresets, ['breakpoint_ramp'], 'Only failed Simulation preset should retry');
+    assert.equal(analystCalls >= 2, true);
+    assert.equal(
+      resumedRun.testCases.filter((t) => t.type === 'ui_security').every((t) => t.status === 'passed'),
+      true
+    );
+    assert.equal(resumedRun.lighthouseReports?.length, 2);
+    assert.equal(resumedRun.lighthouseReports?.every((r) => !r.error), true);
+    assert.equal(resumedRun.simulationReports?.length, 2);
+    assert.equal(resumedRun.simulationReports?.every((r) => !r.error), true);
+    const postResumeSummary = getResumableRunSummary(resumedRun);
+    assert.deepEqual(postResumeSummary.retryCaseIds, []);
+    assert.deepEqual(postResumeSummary.failedLighthousePresets, []);
+    assert.deepEqual(postResumeSummary.failedSimulationPresets, []);
+  } finally {
+    registerBrowserExecutor(null);
     targetSrv.close();
     browserRunnerSrv.close();
     locustSrv.close();
