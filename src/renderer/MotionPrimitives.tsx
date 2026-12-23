@@ -234,15 +234,18 @@ export function SwapButtonLabel({
 }
 
 const HOLD_CONFIRM_MS = 1100;
+const ARM_CONFIRM_MS = 3500;
 
 /**
- * Asymmetric hold-to-confirm button for destructive actions.
- * Slow linear fill during deliberate hold; snappy 200ms ease-out snap-back on cancel.
+ * Dual-mode confirmation button for destructive actions:
+ * a normal click arms confirmation for 3.5s (second click executes immediately),
+ * while holding for 1.1s confirms in a single gesture.
  */
 export function HoldConfirmButton({
   onConfirm,
   label,
   holdingLabel = 'Hold…',
+  confirmLabel = 'Confirm?',
   className = 'ghost-btn danger-text',
   disabled = false,
   title,
@@ -251,15 +254,21 @@ export function HoldConfirmButton({
   onConfirm: () => void;
   label: string;
   holdingLabel?: string;
+  confirmLabel?: string;
   className?: string;
   disabled?: boolean;
   title?: string;
   icon?: ReactNode;
 }) {
   const [holding, setHolding] = useState(false);
+  const [armed, setArmed] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const armTimerRef = useRef<number | null>(null);
+  const holdTriggeredRef = useRef(false);
+  const onConfirmRef = useRef(onConfirm);
+  onConfirmRef.current = onConfirm;
 
-  const clearHold = () => {
+  const clearHoldTimer = () => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -267,56 +276,106 @@ export function HoldConfirmButton({
     setHolding(false);
   };
 
-  useEffect(() => clearHold, []);
+  const clearArmTimer = () => {
+    if (armTimerRef.current !== null) {
+      window.clearTimeout(armTimerRef.current);
+      armTimerRef.current = null;
+    }
+    setArmed(false);
+  };
+
+  const resetAll = () => {
+    clearHoldTimer();
+    clearArmTimer();
+    holdTriggeredRef.current = false;
+  };
+
+  useEffect(() => resetAll, []);
+
+  useEffect(() => {
+    if (disabled) resetAll();
+  }, [disabled]);
+
+  const armConfirm = () => {
+    if (disabled) return;
+    clearArmTimer();
+    setArmed(true);
+    armTimerRef.current = window.setTimeout(() => {
+      armTimerRef.current = null;
+      setArmed(false);
+    }, ARM_CONFIRM_MS);
+  };
 
   const beginHold = () => {
-    if (disabled || timerRef.current !== null) return;
+    if (disabled || timerRef.current !== null || armed) return;
+    holdTriggeredRef.current = false;
     setHolding(true);
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       setHolding(false);
-      onConfirm();
+      holdTriggeredRef.current = true;
+      clearArmTimer();
+      onConfirmRef.current();
     }, HOLD_CONFIRM_MS);
   };
+
+  const handleClick = () => {
+    if (disabled) return;
+    if (holdTriggeredRef.current) {
+      holdTriggeredRef.current = false;
+      return;
+    }
+    if (armed) {
+      resetAll();
+      onConfirmRef.current();
+      return;
+    }
+    armConfirm();
+  };
+
+  const activeVisual = holding || armed;
+  const activeText = armed ? confirmLabel : holdingLabel;
 
   return (
     <button
       type="button"
       className={`${className} hold-confirm-btn`}
       data-holding={holding ? 'true' : undefined}
+      data-armed={armed ? 'true' : undefined}
       disabled={disabled}
       title={title}
-      aria-label={title ? `${title} (hold to confirm)` : `${label} (hold to confirm)`}
+      aria-label={title ? `${title}` : `${label}`}
       onPointerDown={(e) => {
         if (e.button !== 0 && e.pointerType === 'mouse') return;
-        e.currentTarget.setPointerCapture?.(e.pointerId);
         beginHold();
       }}
-      onPointerUp={clearHold}
-      onPointerCancel={clearHold}
-      onLostPointerCapture={clearHold}
+      onPointerUp={clearHoldTimer}
+      onPointerLeave={clearHoldTimer}
+      onPointerCancel={clearHoldTimer}
+      onClick={handleClick}
       onKeyDown={(e) => {
-        if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
+        if (e.key === 'Escape' && (armed || holding)) {
           e.preventDefault();
+          resetAll();
+        } else if ((e.key === ' ' || e.key === 'Enter') && !e.repeat && !armed) {
           beginHold();
         }
       }}
       onKeyUp={(e) => {
         if (e.key === ' ' || e.key === 'Enter') {
-          e.preventDefault();
-          clearHold();
+          clearHoldTimer();
         }
       }}
-      onBlur={clearHold}
+      onBlur={resetAll}
     >
       <span className="hold-confirm-fill" aria-hidden="true" />
       <span className="hold-confirm-content">
         <SwapButtonLabel
-          active={holding}
+          active={activeVisual}
           idleIcon={icon}
           activeIcon={icon}
           idleLabel={label}
-          activeLabel={holdingLabel}
+          activeLabel={activeText}
         />
       </span>
     </button>

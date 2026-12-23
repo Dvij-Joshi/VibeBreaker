@@ -405,6 +405,33 @@ export function App() {
     integrations: TargetServiceIntegration[];
   } | null>(null);
   const [selectedResumeRunId, setSelectedResumeRunId] = useState<string | null>(null);
+  const [resumeCutoffByProject, setResumeCutoffByProject] = useState<Record<string, number>>(() => {
+    try {
+      const raw = localStorage.getItem('vibebreaker_resume_cutoff_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, number>;
+        }
+      }
+    } catch {
+      // Ignore malformed localStorage cache
+    }
+    return {};
+  });
+  const dismissResumableForProject = (projId: string | null | undefined, cutoffMs = Date.now()) => {
+    const key = projId ?? '__default__';
+    setResumeCutoffByProject((prev) => {
+      const next = { ...prev, [key]: Math.max(prev[key] ?? 0, cutoffMs) };
+      try {
+        localStorage.setItem('vibebreaker_resume_cutoff_v1', JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+    setSelectedResumeRunId(null);
+  };
   const [dockerCheckModal, setDockerCheckModal] = useState<{
     phase: 'checking' | 'starting' | 'needs_action';
     needsBrowser: boolean;
@@ -879,6 +906,7 @@ export function App() {
       });
       if (!dockerReady) return;
     }
+    dismissResumableForProject(projectId, Date.now());
     setErrorMsg(null);
     setMonitorCleared(false);
     setBufferedEvents([]);
@@ -1065,7 +1093,9 @@ export function App() {
     try {
       await api.deleteRun(runId);
       if (selectedRunId === runId) setSelectedRunId(null);
+      if (selectedResumeRunId === runId) setSelectedResumeRunId(null);
       if (monitorRun && showingMonitorRun) setMonitorRun(null);
+      if (activeRun?.id === runId || savedMonitorRun?.id === runId) setMonitorCleared(true);
       await refreshData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -1073,11 +1103,12 @@ export function App() {
   };
 
   const handleClearProjectRuns = async () => {
-    if (running || !activeProject) return;
+    if (running) return;
     setErrorMsg(null);
     try {
-      await api.clearProjectRuns(activeProject.id, activeProject.targetUrl);
+      await api.clearProjectRuns(activeProject?.id ?? null, activeProject?.targetUrl);
       setSelectedRunId(null);
+      setSelectedResumeRunId(null);
       handleClearMonitor();
       await refreshData();
     } catch (err) {
@@ -1304,20 +1335,24 @@ export function App() {
     [settings]
   );
 
-  const resumableProjectRuns = useMemo(
-    () =>
-      projectRuns
-        .map((run) => ({ run, summary: getResumableRunSummary(run) }))
-        .filter(
-          (entry) =>
-            !entry.run.dryRun &&
-            entry.summary.retryCaseIds.length +
-              entry.summary.failedLighthousePresets.length +
-              entry.summary.failedSimulationPresets.length >
-              0
-        ),
-    [projectRuns]
-  );
+  const resumableProjectRuns = useMemo(() => {
+    if (running) return [];
+    const cutoff = resumeCutoffByProject[activeProject?.id ?? '__default__'] ?? 0;
+    return projectRuns
+      .filter((run) => {
+        const startedMs = Date.parse(run.startedAt);
+        return !Number.isFinite(startedMs) || startedMs > cutoff;
+      })
+      .map((run) => ({ run, summary: getResumableRunSummary(run) }))
+      .filter(
+        (entry) =>
+          !entry.run.dryRun &&
+          (entry.run.status === 'failed' ||
+            entry.summary.errorCaseIds.length > 0 ||
+            entry.summary.failedLighthousePresets.length > 0 ||
+            entry.summary.failedSimulationPresets.length > 0)
+      );
+  }, [running, projectRuns, resumeCutoffByProject, activeProject?.id]);
 
   const selectedResumableEntry = useMemo(
     () =>
@@ -1911,11 +1946,21 @@ export function App() {
                                 Resume an incomplete audit without re-running Recon or already-verified API checks.
                               </div>
                             </div>
-                            <span className="pill pill-warn">
-                              {selectedResumableEntry.summary.retryCaseIds.length} cases ·{' '}
-                              {selectedResumableEntry.summary.failedLighthousePresets.length +
-                                selectedResumableEntry.summary.failedSimulationPresets.length}{' '}
-                              profiles to retry
+                            <span className="row gap-xs">
+                              <span className="pill pill-warn">
+                                {selectedResumableEntry.summary.retryCaseIds.length} cases ·{' '}
+                                {selectedResumableEntry.summary.failedLighthousePresets.length +
+                                  selectedResumableEntry.summary.failedSimulationPresets.length}{' '}
+                                profiles to retry
+                              </span>
+                              <button
+                                type="button"
+                                className="ghost-btn small"
+                                title="Dismiss continue from errors for previous runs"
+                                onClick={() => dismissResumableForProject(activeProject?.id, Date.now())}
+                              >
+                                Dismiss
+                              </button>
                             </span>
                           </div>
                           <div className="row wrap gap-xs">
@@ -3275,7 +3320,7 @@ export function App() {
                           >
                             New audit
                           </button>
-                          <Tooltip label="Hold to delete selected run">
+                          <Tooltip label="Click twice or hold to delete selected run">
                             <HoldConfirmButton
                               className="ghost-btn small danger-text"
                               disabled={!activeRun || running}
@@ -3283,17 +3328,21 @@ export function App() {
                                 if (activeRun) void handleDeleteRun(activeRun.id);
                               }}
                               label="Delete"
+                              confirmLabel="Delete?"
                               holdingLabel="Hold…"
                               icon={<TrashIcon size={13} />}
                             />
                           </Tooltip>
-                          <HoldConfirmButton
-                            className="ghost-btn small danger-text"
-                            disabled={running}
-                            onConfirm={() => void handleClearProjectRuns()}
-                            label="Clear All"
-                            holdingLabel="Hold to Clear"
-                          />
+                          <Tooltip label="Click twice or hold to clear all project runs">
+                            <HoldConfirmButton
+                              className="ghost-btn small danger-text"
+                              disabled={running || projectRuns.length === 0}
+                              onConfirm={() => void handleClearProjectRuns()}
+                              label="Clear All"
+                              confirmLabel="Clear all?"
+                              holdingLabel="Hold to Clear"
+                            />
+                          </Tooltip>
                         </div>
                       </div>
 

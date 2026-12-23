@@ -860,6 +860,16 @@ a,
   transition: clip-path 1.1s linear;
 }
 
+.hold-confirm-btn[data-armed="true"] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.hold-confirm-btn[data-armed="true"] .hold-confirm-fill {
+  clip-path: inset(0 0 0 0);
+  transition: clip-path 160ms var(--ease-out);
+}
+
 .hold-confirm-content {
   position: relative;
   z-index: 1;

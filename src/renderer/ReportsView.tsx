@@ -591,22 +591,24 @@ export function ReportsView({
                 <ZapIcon size={13} />
                 <span>{runTotalTokens > 0 ? `Tokens (${compactRunTokens})` : 'Token Usage'}</span>
               </button>
-              <Tooltip label="Hold to delete selected run">
+              <Tooltip label="Click twice or hold to delete this report">
                 <HoldConfirmButton
                   onConfirm={() => onDeleteRun(reportRun.id)}
-                  disabled={running && reportRun.status === 'running'}
-                  title="Hold to delete selected run"
+                  disabled={running}
+                  title="Click twice or hold to delete this report"
                   label="Delete"
+                  confirmLabel="Delete?"
                   holdingLabel="Hold…"
                   icon={<TrashIcon size={14} />}
                 />
               </Tooltip>
-              <Tooltip label="Hold to clear all project runs">
+              <Tooltip label="Click twice or hold to clear all project reports">
                 <HoldConfirmButton
                   onConfirm={onClearAllRuns}
                   disabled={running || projectRuns.length === 0}
-                  title="Hold to clear all project runs"
+                  title="Click twice or hold to clear all project reports"
                   label="Clear all"
+                  confirmLabel="Clear all?"
                   holdingLabel="Hold…"
                 />
               </Tooltip>
