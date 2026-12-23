@@ -1,7 +1,7 @@
 ---
 external_changes_pending: no
 last_updated_by: antigravity
-last_updated_at: 2026-12-23T16:26:00+05:30
+last_updated_at: 2026-12-23T21:51:00+05:30
 pending_review_for: none
 status: v2.0.0_release_ready
 ---
@@ -113,7 +113,7 @@ status: v2.0.0_release_ready
   - Live HelpPulse QA audit (`run_1798022619322`, `helppulse-qa/aether-breaker-run_1797804539542.md`): **16/17 (94.1%)** planted bugs caught (newly catching **H-07** concurrent credit race `min remaining=-1` alongside **H-06** AI DOM XSS `data-qa-render`), **3/3 accuracy controls clean**, **0 agent/runner errors**, **2 honest inconclusives**, and **0 config/prompt corruptions**.
   - `npm run typecheck` (`tsc --noEmit`): passed (exit `0`).
   - `npm test` (`tests/core.test.ts`): **59/59 passing** (`0` failed, `0` skipped).
-  - `npm run dist:win`: built `release/VibeBreaker-2.0.0-Portable.exe` (`94,112,194` bytes) and `release/VibeBreaker Setup 2.0.0.exe` (`106,699,792` bytes) cleanly.
+  - `npm run dist:win`: built `release/VibeBreaker-2.0.0-Portable.exe` (`94,120,951` bytes) and `release/VibeBreaker Setup 2.0.0.exe` (`106,698,393` bytes) cleanly after `f66e596`.
 
 - **2026-12-23 (post-`run_1798020091511` — recon 404 pruning & AI RPM pacing)**:
   - `npm run typecheck` (`tsc --noEmit`): passed (exit `0`).
@@ -132,6 +132,10 @@ status: v2.0.0_release_ready
 ---
 
 ## Recent Changes
+
+- **2026-12-23 (`f66e596`) — Delete/Clear Confirmation & Continue-from-Errors Dismissal**:
+  - `src/renderer/MotionPrimitives.tsx` & `src/renderer/styles.css`: Upgraded `HoldConfirmButton` to support immediate click-to-arm inline confirmation (`data-armed="true"`, 3.5s auto-reset, `Confirm?` / `Delete?` / `Clear all?` label swap) alongside press-and-hold, removing fragile `setPointerCapture` cancellation.
+  - `src/renderer/ReportsView.tsx` & `src/renderer/App.tsx`: Aligned `Delete`/`Clear all` disabled states, cleared Live Monitor cleanly on active run deletion, and persisted per-project `resumeCutoffByProject` so launching a fresh audit via `Start audit` (not `Continue from errors`), running an audit, dismissing the card, or completing without executor/profile errors removes the stale `Continue from errors` banner.
 
 - **2026-12-23 — Recon Multi-Line Method Extraction, `404` Route Pruning & AI RPM Cooldown Pacing**:
   - `src/core/agents.ts`: Updated `extractJsApiCalls` to scan across newlines in multi-line `fetch('/api/...', { method: 'POST' })` calls without crossing statement boundaries, skipped fallback `GET` entries when `explicitMethod === false` and another method exists, marked `404` unauthenticated `GET` probes (`observedStatus: 404`) and deleted them when a non-`GET` sibling exists (both in probe loop and `enriched.routes` merge), and skipped unconfirmed/`404` phantom `GET` routes in `designTestCases`.
