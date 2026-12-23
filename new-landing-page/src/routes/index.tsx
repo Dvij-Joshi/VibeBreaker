@@ -33,7 +33,7 @@ export const Route = createFileRoute("/")({
               logo: "https://vibebreaker.vercel.app/icon-512.png",
               downloadUrl: "https://vibebreaker.vercel.app/download",
               codeRepository: "https://github.com/Dvij-Joshi/VibeBreaker",
-              softwareVersion: "0.3.0",
+              softwareVersion: "2.0.0",
               author: { "@type": "Person", name: "Dvij Joshi" },
               description: "Local-first desktop workbench to test vibe-coded websites in real environments across HTTP APIs, Chrome DevTools, Locust load simulation, Toxiproxy Slow-3G networks, and Lighthouse.",
               featureList: [

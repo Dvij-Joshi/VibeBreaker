@@ -16,7 +16,7 @@ VibeBreaker attacks your running application locally across HTTP APIs, live Chro
 <br />
 
 [![Website](https://img.shields.io/badge/WEBSITE-vibebreaker.vercel.app-222831?style=flat-square&labelColor=FFD369)](https://vibebreaker.vercel.app)
-[![Version](https://img.shields.io/badge/RELEASE-v0.1.1-222831?style=flat-square&labelColor=EEEEEE)](report.md)
+[![Version](https://img.shields.io/badge/RELEASE-v2.0.0-222831?style=flat-square&labelColor=EEEEEE)](report.md)
 [![Stack](https://img.shields.io/badge/DESKTOP-Electron%20%2B%20React%20%2B%20Docker-222831?style=flat-square&labelColor=EEEEEE)](#quick-start)
 [![BYOM](https://img.shields.io/badge/MODELS-Bring%20Your%20Own%20LLM-222831?style=flat-square&labelColor=EEEEEE)](#bring-your-own-intelligence)
 

@@ -1,9 +1,9 @@
 ---
 external_changes_pending: no
 last_updated_by: antigravity
-last_updated_at: 2026-12-23T15:56:00+05:30
+last_updated_at: 2026-12-23T16:26:00+05:30
 pending_review_for: none
-status: v0.3.0_desktop_sim_gateway_and_accuracy_hardened
+status: v2.0.0_release_ready
 ---
 
 # VibeBreaker (Aether-Breaker) — Multi-Agent Coordination Context
@@ -24,7 +24,7 @@ status: v0.3.0_desktop_sim_gateway_and_accuracy_hardened
 
 ## Project Overview
 
-- **Project**: VibeBreaker (`aether-breaker` v0.3.0) — Standalone Autonomous Multi-Agent Chaos, Simulation, AI Safety & Security Testing Desktop Application (Electron 35 + React 19 + TypeScript + Vite 6).
+- **Project**: VibeBreaker (`aether-breaker` v2.0.0) — Standalone Autonomous Multi-Agent Chaos, Simulation, AI Safety & Security Testing Desktop Application (Electron 35 + React 19 + TypeScript + Vite 6).
 - **Independence**: Zero runtime dependency on an external gateway. Agents support independent per-role configuration (`openai-compatible`, `groq`, `local`, `anthropic`) or pooled virtual routing through the built-in **LLM Gateway Pool** (`src/core/llm.ts`, `src/shared/gateway.ts`, `src/renderer/GatewayView.tsx`).
 - **Completed**:
   - Core safety guardrails, atomic persistence store (`projects.json`, `settings.json`, `runs/`, `artifacts/`), multi-provider LLM client + integrated **LLM Gateway Pool** with virtual agent keys, failover, rate-limit header capture, and token analytics.
@@ -108,6 +108,12 @@ status: v0.3.0_desktop_sim_gateway_and_accuracy_hardened
 ---
 
 ## Verification Status
+
+- **2026-12-23 (`v2.0.0` release build & `run_1798022619322` verification)**:
+  - Live HelpPulse QA audit (`run_1798022619322`, `helppulse-qa/aether-breaker-run_1797804539542.md`): **16/17 (94.1%)** planted bugs caught (newly catching **H-07** concurrent credit race `min remaining=-1` alongside **H-06** AI DOM XSS `data-qa-render`), **3/3 accuracy controls clean**, **0 agent/runner errors**, **2 honest inconclusives**, and **0 config/prompt corruptions**.
+  - `npm run typecheck` (`tsc --noEmit`): passed (exit `0`).
+  - `npm test` (`tests/core.test.ts`): **59/59 passing** (`0` failed, `0` skipped).
+  - `npm run dist:win`: built `release/VibeBreaker-2.0.0-Portable.exe` (`94,112,194` bytes) and `release/VibeBreaker Setup 2.0.0.exe` (`106,699,792` bytes) cleanly.
 
 - **2026-12-23 (post-`run_1798020091511` — recon 404 pruning & AI RPM pacing)**:
   - `npm run typecheck` (`tsc --noEmit`): passed (exit `0`).
