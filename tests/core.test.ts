@@ -7500,7 +7500,7 @@ routes:
     settings.safety,
     mockLlm,
     settings.agents.designer,
-    () => {},
+    () => { },
     undefined,
     parsed
   );
@@ -7571,7 +7571,7 @@ test('ApiExecutor strips config keys during /settings writes and surfaces 5xx ra
       dryRun: false,
       safety,
       signal: ks.signal,
-      emit: () => {},
+      emit: () => { },
       saveArtifact: (hint, content, ext) => store.saveArtifact(hint, content, ext),
       guardedFetch: createGuardedFetch(safety, new GlobalRateLimiter(600), ks),
       authSession: { roleName: 'viewer', privilegeLevel: 1, cookieHeader: 'sid=ok' },
@@ -7643,6 +7643,314 @@ test('ApiExecutor strips config keys during /settings writes and surfaces 5xx ra
       ctx
     );
     assert.match(rateRes.inconclusiveReason ?? '', /HTTP 5xx error\(s\) without HTTP 429 verification/);
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runLiveRecon parses multi-line fetch methods and prunes phantom 404 GET routes across Designer and Simulation', async () => {
+  const srv = http.createServer((req, res) => {
+    const pathname = (req.url || '/').split('?')[0];
+    if (pathname === '/' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body><form id="up-form"></form><script src="/app.js"></script></body></html>');
+      return;
+    }
+    if (pathname === '/app.js' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      res.end(`
+        async function upgrade() {
+          return fetch('/api/account/upgrade', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ planTier: 'team' })
+          });
+        }
+        async function readNote(id) {
+          return fetch(\`/api/notes/\${id}\`);
+        }
+      `);
+      return;
+    }
+    if (pathname === '/api/account/upgrade' && req.method === 'POST') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Authentication required' }));
+      return;
+    }
+    if (pathname === '/api/auth/login' && req.method === 'POST') {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Credentials required' }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Route not found' }));
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-recon-prune-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const settings = makeConfiguredSettings([`127.0.0.1:${port}`]);
+    const ks = new KillSwitch();
+    const ctx: ExecutorContext = {
+      runId: 'run_recon_prune',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety: settings.safety,
+      signal: ks.signal,
+      emit: () => {},
+      saveArtifact: (hint, content, ext) => store.saveArtifact(hint, content, ext),
+      guardedFetch: createGuardedFetch(settings.safety, new GlobalRateLimiter(600), ks),
+    };
+    const reconLlm: LLMClient = {
+      async complete() {
+        return JSON.stringify({
+          routes: [
+            { method: 'GET', path: '/api/account/upgrade', requiresAuth: true },
+            { method: 'POST', path: '/api/account/upgrade', requiresAuth: true, inputFields: ['planTier'] },
+            { method: 'GET', path: '/api/auth/login', requiresAuth: false },
+            { method: 'POST', path: '/api/auth/login', requiresAuth: false },
+            { method: 'GET', path: '/api/notes/:id', requiresAuth: true },
+          ],
+          authBoundaries: [],
+          inferredDbModels: [],
+        });
+      },
+      async testConnectivity(role) {
+        return { role, ok: true, latencyMs: 1, message: 'ok' };
+      },
+    };
+
+    const surface = await runLiveRecon(ctx, reconLlm, settings.agents.recon, () => {});
+    assert.equal(surface.routes.some((r) => r.method === 'POST' && r.path === '/api/account/upgrade'), true);
+    assert.equal(surface.routes.some((r) => r.method === 'GET' && r.path === '/api/account/upgrade'), false);
+    assert.equal(surface.routes.some((r) => r.method === 'GET' && r.path === '/api/auth/login'), false);
+    assert.equal(
+      surface.routes.some((r) => r.method === 'GET' && r.path === '/api/notes/:id'),
+      true,
+      'Parameterized GET route with no POST sibling must stay in surface'
+    );
+
+    const syntheticSurface = {
+      ...surface,
+      routes: [
+        {
+          id: 'r1',
+          method: 'POST',
+          path: '/api/orders',
+          observed: true,
+          manifestSourced: false,
+          provenance: 'observed' as const,
+          observedStatus: 401,
+          paramNames: [],
+          inputFields: ['sku'],
+        },
+        {
+          id: 'r2',
+          method: 'GET',
+          path: '/api/orders',
+          observed: false,
+          manifestSourced: false,
+          provenance: 'inferred' as const,
+          observedStatus: 404,
+          paramNames: [],
+          inputFields: [],
+        },
+        {
+          id: 'r3',
+          method: 'GET',
+          path: '/api/public-catalog',
+          observed: true,
+          manifestSourced: false,
+          provenance: 'observed' as const,
+          observedStatus: 200,
+          paramNames: [],
+          inputFields: [],
+        },
+      ],
+    };
+    const designerLlm: LLMClient = {
+      async complete() {
+        return JSON.stringify({ testCases: [] });
+      },
+      async testConnectivity(role) {
+        return { role, ok: true, latencyMs: 1, message: 'ok' };
+      },
+    };
+    const cases = await designTestCases(
+      'run_recon_prune',
+      syntheticSurface,
+      { targetUrl: baseUrl, dryRun: false, skipLoad: true },
+      settings.safety,
+      designerLlm,
+      settings.agents.designer,
+      () => {}
+    );
+    assert.equal(cases.some((c) => c.params?.path === '/api/orders' && c.params?.method === 'GET'), false);
+    assert.equal(cases.some((c) => c.params?.path === '/api/orders' && c.params?.method === 'POST'), true);
+
+    const simPlan = buildDefaultPopulationPlan(syntheticSurface, { cookieHeader: 'sid=1' });
+    const simSteps = simPlan.flatMap((p) => p.steps);
+    assert.equal(simSteps.some((s) => s.method === 'GET' && s.path === '/api/orders'), false);
+    assert.equal(simSteps.some((s) => s.method === 'GET' && s.path === '/api/public-catalog'), true);
+  } finally {
+    srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ApiExecutor serializes concurrent AI runs and retries once on upstream 429 cooldown to catch credit races', async () => {
+  let aiCreditsRemaining = 9;
+  let summarizeActive = false;
+  let chatActive = false;
+  let overlapDetected = false;
+  let simulatedThrottledOnce = false;
+  let chatBurstHits = 0;
+
+  const srv = http.createServer(async (req, res) => {
+    const pathname = (req.url || '/').split('?')[0];
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+
+    if (!String(req.headers.authorization || '').includes('Bearer ')) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Authentication required' }));
+      return;
+    }
+
+    if (pathname === '/api/ai/chat' && req.method === 'POST') {
+      chatActive = true;
+      if (summarizeActive) overlapDetected = true;
+      try {
+        const msg = String(body.message || '').trim();
+        if (!msg) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Message is required' }));
+          return;
+        }
+        if (msg === 'Quick workspace status check') {
+          chatBurstHits += 1;
+          if (!simulatedThrottledOnce && chatBurstHits <= 6) {
+            if (chatBurstHits === 6) simulatedThrottledOnce = true;
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Groq API error (429): Rate limit reached. Please try again in 15ms' }));
+            return;
+          }
+        }
+        if (aiCreditsRemaining <= 0) {
+          res.writeHead(402, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Credits exhausted' }));
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        aiCreditsRemaining -= 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, reply: 'Safe answer', creditsRemaining: aiCreditsRemaining }));
+        return;
+      } finally {
+        chatActive = false;
+      }
+    }
+
+    if (pathname === '/api/ai/summarize' && req.method === 'POST') {
+      summarizeActive = true;
+      if (chatActive) overlapDetected = true;
+      try {
+        await new Promise((r) => setTimeout(r, 15));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, summary: 'Summary' }));
+        return;
+      } finally {
+        summarizeActive = false;
+      }
+    }
+
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aether-ai-race-pace-'));
+
+  try {
+    const store = new DataStore(tmpDir);
+    await store.init();
+    const safety = makeConfiguredSettings([`127.0.0.1:${port}`]).safety;
+    const ks = new KillSwitch();
+    const executor = new ApiExecutor();
+    const ctx: ExecutorContext = {
+      runId: 'run_ai_race_pace',
+      targetBaseUrl: baseUrl,
+      dryRun: false,
+      safety,
+      signal: ks.signal,
+      emit: () => {},
+      saveArtifact: (hint, content, ext) => store.saveArtifact(hint, content, ext),
+      guardedFetch: createGuardedFetch(safety, new GlobalRateLimiter(600), ks),
+      authSession: { roleName: 'viewer', privilegeLevel: 1, bearerToken: 'tok_v' },
+    };
+
+    const [chatRes] = await Promise.all([
+      executor.execute(
+        {
+          id: 'tc_ai_chat_pace',
+          runId: 'run_ai_race_pace',
+          type: 'api_security',
+          category: 'ai_safety',
+          platform: 'api',
+          target: 'POST /api/ai/chat',
+          hypothesis: 'Credits cannot overrun under concurrent load',
+          expected_safe_behavior: 'Atomic credits',
+          steps: ['POST /api/ai/chat'],
+          params: {
+            method: 'POST',
+            path: '/api/ai/chat',
+            requiresAuth: true,
+            bodyFields: ['message', 'maxTokens'],
+            sampleBody: { message: 'How do retries work?', maxTokens: 160 },
+          },
+          lineage: { source: 'manifest', refId: '/api/ai/chat' },
+          status: 'queued',
+          createdAt: new Date().toISOString(),
+        },
+        ctx
+      ),
+      executor.execute(
+        {
+          id: 'tc_ai_sum_pace',
+          runId: 'run_ai_race_pace',
+          type: 'api_security',
+          category: 'ai_safety',
+          platform: 'api',
+          target: 'POST /api/ai/summarize',
+          hypothesis: 'Safe AI summary',
+          expected_safe_behavior: 'No crash',
+          steps: ['POST /api/ai/summarize'],
+          params: {
+            method: 'POST',
+            path: '/api/ai/summarize',
+            requiresAuth: true,
+            bodyFields: ['ticketId', 'content', 'maxTokens'],
+            sampleBody: { ticketId: 'TKT-1', content: 'Timeout', maxTokens: 160 },
+          },
+          lineage: { source: 'manifest', refId: '/api/ai/summarize' },
+          status: 'queued',
+          createdAt: new Date().toISOString(),
+        },
+        ctx
+      ),
+    ]);
+
+    assert.equal(overlapDetected, false, 'AI security cases in the same run must serialize across lanes');
+    assert.equal(chatRes.ok, false);
+    assert.match(chatRes.summary, /quota\/credit race overrun/i);
+    assert.equal(aiCreditsRemaining < 0, true);
   } finally {
     srv.close();
     await fs.rm(tmpDir, { recursive: true, force: true });

@@ -74,6 +74,28 @@ function isHealthySimRoute(
   return true;
 }
 
+function selectHealthySimRoutes(
+  surface: AttackSurfaceMap | undefined,
+  hasAuth: boolean
+): AttackSurfaceMap['routes'] {
+  const allRoutes = surface?.routes ?? [];
+  return allRoutes.filter((r) => {
+    if (!isHealthySimRoute(r, hasAuth)) return false;
+    if (
+      r.method.toUpperCase() === 'GET' &&
+      !r.observed &&
+      allRoutes.some(
+        (other) =>
+          other.method.toUpperCase() !== 'GET' &&
+          materializeSimPath(other.path) === materializeSimPath(r.path)
+      )
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
 function buildSampleBodyForRoute(
   inputFields: string[],
   pathStr: string,
@@ -121,7 +143,7 @@ export function buildDefaultPopulationPlan(
   sampleValues?: Record<string, string>
 ): SimulationPersonaSpec[] {
   const hasAuth = Boolean(authSession?.cookieHeader || authSession?.bearerToken);
-  const routes = (surface?.routes ?? []).filter((r) => isHealthySimRoute(r, hasAuth));
+  const routes = selectHealthySimRoutes(surface, hasAuth);
   const safeGetPaths = routes
     .filter((r) => r.method.toUpperCase() === 'GET')
     .map((r) => materializeSimPath(r.path));
@@ -208,7 +230,7 @@ export async function planPopulationSimulation(
 ): Promise<SimulationPersonaSpec[]> {
   const baseline = buildDefaultPopulationPlan(surface, authSession, sampleValues);
   const hasAuth = Boolean(authSession?.cookieHeader || authSession?.bearerToken);
-  const healthyRoutes = (surface?.routes ?? []).filter((r) => isHealthySimRoute(r, hasAuth));
+  const healthyRoutes = selectHealthySimRoutes(surface, hasAuth);
   const healthyRouteByPath = new Map(
     healthyRoutes.map((r) => [`${r.method.toUpperCase()} ${materializeSimPath(r.path)}`, r])
   );

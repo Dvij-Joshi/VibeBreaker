@@ -341,9 +341,13 @@ function extractJsApiCalls(source: string): Array<{ method: string; path: string
     const rawLit = m[1].split('?')[0].replace(/\$\{[^}]+\}/g, ':id');
     const apiPath = normalizeRoutePath(rawLit);
     const start = Math.max(0, (m.index ?? 0) - 24);
-    const window = source.slice(start, (m.index ?? 0) + m[0].length + 120);
-    const stmt = window.split(/[;\n]/)[0] ?? window;
-    const methodMatch = stmt.match(/method\s*:\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']/i);
+    const window = source.slice(start, (m.index ?? 0) + m[0].length + 180);
+    const relOffset = (m.index ?? 0) - start + m[0].length;
+    const afterPath = window.slice(relOffset);
+    // Scan past line breaks inside multi-line fetch('/api/...', {\n method: 'POST' }) options without crossing into the next call
+    const nextCallIdx = afterPath.search(/\b(?:fetch|axios)\s*[.(]/i);
+    const scopedWindow = (nextCallIdx >= 0 ? window.slice(0, relOffset + nextCallIdx) : window).split(';')[0] ?? window;
+    const methodMatch = scopedWindow.match(/method\s*:\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']/i);
     const method = (methodMatch?.[1] ?? 'GET').toUpperCase();
     const explicitMethod = Boolean(methodMatch);
     const k = `${method} ${apiPath}`;
@@ -542,7 +546,17 @@ export async function runLiveRecon(
             }
             if (!visitedPages.has(p) && !p.startsWith('/api/')) pagesToCrawl.push(p);
           }
-          for (const call of parsed.apiCalls) recordRoute(call.method, call.path);
+          const recordExtractedCall = (call: { method: string; path: string; explicitMethod: boolean }) => {
+            if (!call.explicitMethod && call.method === 'GET') {
+              const hasOther = [...discoveredRoutes.values()].some(
+                (r) => r.method !== 'GET' && routesMatch(r.path, call.path)
+              );
+              if (hasOther) return;
+            }
+            recordRoute(call.method, call.path);
+          };
+
+          for (const call of parsed.apiCalls) recordExtractedCall(call);
 
           for (const scriptSrc of parsed.scripts.slice(0, 5)) {
             try {
@@ -550,7 +564,7 @@ export async function runLiveRecon(
               if (sRes.ok) {
                 const js = await sRes.text();
                 for (const call of extractJsApiCalls(js)) {
-                  recordRoute(call.method, call.path);
+                  recordExtractedCall(call);
                 }
               }
             } catch {
@@ -603,7 +617,17 @@ export async function runLiveRecon(
             samples.push({ path: concrete, status: 405, snippet: `405 Allow: ${allowHeader}` });
             continue;
           }
-          if (res.status !== 404) {
+          if (res.status === 404) {
+            rt.observedStatus = 404;
+            rt.observed = false;
+            rt.provenance = 'inferred';
+            const hasOtherMethod = [...discoveredRoutes.values()].some(
+              (d) => d.method !== 'GET' && routesMatch(d.path, rt.path)
+            );
+            if (hasOtherMethod) {
+              discoveredRoutes.delete(routeKey);
+            }
+          } else {
             rt.observedStatus = res.status;
             rt.observed = res.ok || res.status === 401 || res.status === 403;
             rt.provenance = rt.observed ? 'observed' : 'inferred';
@@ -760,6 +784,18 @@ Return strict JSON:
     } else {
       const samePathOtherMethod = [...discoveredRoutes.values()].some((d) => routesMatch(d.path, normPath));
       if (method === 'GET' && samePathOtherMethod) continue;
+      if (method !== 'GET') {
+        for (const [dk, dr] of [...discoveredRoutes.entries()]) {
+          if (
+            dr.method === 'GET' &&
+            !dr.observed &&
+            (dr.observedStatus === undefined || dr.observedStatus === 404) &&
+            routesMatch(dr.path, normPath)
+          ) {
+            discoveredRoutes.delete(dk);
+          }
+        }
+      }
       discoveredRoutes.set(key, {
         id: `rt_${discoveredRoutes.size + 1}`,
         method,
@@ -1798,11 +1834,21 @@ Return strict JSON: {"testCases":[{
             : c.target.includes(rt.path)) &&
         (!c.params?.method || c.params.method.toUpperCase() === rt.method.toUpperCase())
     );
+    const hasSiblingNonGet =
+      rt.method.toUpperCase() === 'GET' &&
+      (surface.routes.some((o) => o.method.toUpperCase() !== 'GET' && routesMatch(o.path, rt.path)) ||
+        (parsedManifest?.routes ?? []).some(
+          (mr) => mr.method !== 'GET' && routesMatch(mr.path, rt.path)
+        )) &&
+      !manifestRouteByKey('GET', rt.path);
+    const skipUnconfirmedPhantomGet =
+      hasSiblingNonGet && (!rt.observed || rt.observedStatus === 404);
     const shouldCover =
-      rt.path.startsWith('/api') ||
-      rt.path === '/' ||
-      rt.inputFields.length > 0 ||
-      /support|review|redirect/i.test(rt.path);
+      !skipUnconfirmedPhantomGet &&
+      (rt.path.startsWith('/api') ||
+        rt.path === '/' ||
+        rt.inputFields.length > 0 ||
+        /support|review|redirect/i.test(rt.path));
     if (!isCovered && shouldCover) {
       const matchedManifest = manifestRouteByKey(rt.method, rt.path);
       const bodyFields = matchedManifest?.bodyFields ?? (rt.method !== 'GET' ? rt.inputFields : []);

@@ -1,7 +1,7 @@
 ---
 external_changes_pending: no
 last_updated_by: antigravity
-last_updated_at: 2026-12-23T01:44:00+05:30
+last_updated_at: 2026-12-23T15:56:00+05:30
 pending_review_for: none
 status: v0.3.0_desktop_sim_gateway_and_accuracy_hardened
 ---
@@ -77,7 +77,7 @@ status: v0.3.0_desktop_sim_gateway_and_accuracy_hardened
 - `aethermart-qa/`: Intermediate e-commerce QA target (`127.0.0.1:4020`, `security_audit.breaker`, `answer-key.md`, `tests/acceptance.test.mjs`).
 - `helppulse-qa/`: Groq-integrated multi-role SaaS Copilot QA target (`127.0.0.1:4030`, default model `qwen/qwen3.8-27b`, `maxTokensPerMessage: 160`, `security_audit.breaker`, `answer-key.md`, `tests/acceptance.test.mjs`).
 - `new-landing-page/` & `vibekiller-landing/`: Web marketing/demo landing pages.
-- `tests/core.test.ts`: Automated core unit & regression suite (`57/57` passing).
+- `tests/core.test.ts`: Automated core unit & regression suite (`59/59` passing).
 
 ---
 
@@ -97,7 +97,7 @@ status: v0.3.0_desktop_sim_gateway_and_accuracy_hardened
 - `npm run dev` — Launch Electron desktop app with Vite hot-reload (`scripts/dev.mjs`)
 - `npm start` — Build renderer + Electron bundles and launch production desktop app
 - `npm run typecheck` — Run `tsc --noEmit`
-- `npm test` — Bundle and run `tests/core.test.ts` (`57` tests) via `node --test`
+- `npm test` — Bundle and run `tests/core.test.ts` (`59` tests) via `node --test`
 - `npm run build` — Build Vite renderer (`dist/`) + esbuild Electron (`dist-electron/main.cjs`, `dist-electron/preload.cjs`)
 - `npm run dist:win` — Build Windows installer & portable EXE (`release/`)
 - `docker compose -p vibebreaker-browser -f compose.yaml up -d --build browser-check` — Rebuild Playwright CDP container
@@ -109,16 +109,29 @@ status: v0.3.0_desktop_sim_gateway_and_accuracy_hardened
 
 ## Verification Status
 
+- **2026-12-23 (post-`run_1798020091511` — recon 404 pruning & AI RPM pacing)**:
+  - `npm run typecheck` (`tsc --noEmit`): passed (exit `0`).
+  - `npm test` (`tests/core.test.ts`): **59/59 passing** (`0` failed, `0` skipped).
+  - `npm run build`: Vite renderer (`887 modules transformed`) + Electron (`dist-electron/main.cjs 1.5mb`, `dist-electron/preload.cjs 4.0kb`) passed (exit `0`).
+  - `docker compose -p vibebreaker-browser -f compose.yaml up -d --build browser-check`: rebuilt & started `vibebreaker-browser-browser-check-1`.
+  - HelpPulse QA (`helppulse-qa/app/state.json` reset preserving local `groqApiKey` -> `aiCreditsRemaining: 9`, `orgName: "Northstar Ops"`) + `npm --prefix helppulse-qa test`: **1/1 passing**.
+  - Live HelpPulse QA benchmark progress: `run_1798020091511` (`helppulse-qa/aether-breaker-run_1797804539542.md`) detected **15/17 (88.2%)** planted vulnerabilities (`H-06` newly caught in Chromium `#ai-chat-form`) with **3/3 accuracy controls clean** and **0 agent errors** before applying today's recon pruning + AI pacing fixes.
+
 - **2026-12-22 (`5a50e15` — latest code & HelpPulse accuracy hardening)**:
   - `npm run typecheck` (`tsc --noEmit`): passed (exit `0`).
   - `npm test` (`tests/core.test.ts`): **57/57 passing** (`0` failed, `0` skipped).
   - `npm run build`: Vite renderer (`887 modules transformed`) + Electron (`dist-electron/main.cjs 1.5mb`, `dist-electron/preload.cjs 4.0kb`) passed (exit `0`).
   - `npm --prefix helppulse-qa run reset` + `npm --prefix helppulse-qa test`: **1/1 passing** (preserving local `groqApiKey`).
-  - Pending user/environment action after `5a50e15`: restart running `helppulse-qa` server process if already active, rebuild Docker `browser-check` container when Docker Desktop is running, and re-run HelpPulse QA live audit to measure updated detection rate (prior baseline in `helppulse-qa/aether-breaker-run_1797804539542.md` scored `14/17` bugs detected with `3/3` accuracy controls clean).
 
 ---
 
 ## Recent Changes
+
+- **2026-12-23 — Recon Multi-Line Method Extraction, `404` Route Pruning & AI RPM Cooldown Pacing**:
+  - `src/core/agents.ts`: Updated `extractJsApiCalls` to scan across newlines in multi-line `fetch('/api/...', { method: 'POST' })` calls without crossing statement boundaries, skipped fallback `GET` entries when `explicitMethod === false` and another method exists, marked `404` unauthenticated `GET` probes (`observedStatus: 404`) and deleted them when a non-`GET` sibling exists (both in probe loop and `enriched.routes` merge), and skipped unconfirmed/`404` phantom `GET` routes in `designTestCases`.
+  - `src/core/population.ts`: Extracted `selectHealthySimRoutes` so `buildDefaultPopulationPlan` and `planPopulationSimulation` filter unconfirmed `GET` routes that duplicate mutating handlers on the same path (preventing fake `404` Locust requests).
+  - `src/core/executors.ts`: Added per-run AI route mutex (`withAiRunLock`) so parallel API lanes serialize AI endpoints (`/api/ai/chat`, `/api/ai/summarize`), trimmed `runGarakAiSafetyProbes` to 4–5 probes fitting a 10 RPM window alongside `auth_race_burst`, and added single-retry upstream `429` cooldown backoff (`parseUpstreamRateLimitDelayMs` + `sleepWithAbort`) while preserving partial Attempt 1 quota overruns.
+  - `tests/core.test.ts`: Added two regression tests covering Recon/Designer/Simulation phantom `GET` pruning and `ApiExecutor` AI serialization + `429` cooldown retry race detection (`59/59` total).
 
 - **2026-12-22 (`5a50e15`) — Manifest Method Snapping, Settings Protection & AI Token Cap**:
   - `src/core/agents.ts`: Snapped hallucinated LLM HTTP methods on `/api` routes to declared `.breaker` methods when missing from discovered routes/methods, prioritized `.breaker` `bodyFields`/`sampleBody` over LLM guesses, and deduplicated repeated non-functional `api_security` cases per `METHOD + path`.
