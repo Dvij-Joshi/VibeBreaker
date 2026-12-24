@@ -18,6 +18,7 @@ release-docker-setup/
 !.env.example
 .data/
 *.log
+temp.txt
 security_audit.breaker
 !helppulse-qa/security_audit.breaker
 
