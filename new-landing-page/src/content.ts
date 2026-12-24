@@ -128,7 +128,7 @@ export const landing = {
   safetyTitle: "Your app.\nYour rules.",
   downloadTitle: "Break it here.\nNot out there.",
   github: "https://github.com/Dvij-Joshi/VibeBreaker",
-  downloadUrl: "https://github.com/Dvij-Joshi/VibeBreaker/releases/download/Version/VibeBreaker.Setup.0.1.0.exe",
+  downloadUrl: "https://github.com/Dvij-Joshi/VibeBreaker/releases/download/Version_2.0.0/VibeBreaker.Setup.2.0.0.exe",
 };
 export const stages = ["Discover", "Design", "Approve", "Execute", "Understand", "Report"];
 export const colophonRules = [
